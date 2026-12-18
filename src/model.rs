@@ -1,0 +1,1260 @@
+//! 数据模型与本地 JSON 持久化（v3）。
+//!
+//! v3 相比 v2 的变化：
+//! - 清单与任务都可以挂附件（文件 / 目录），附件实体存放在 `files/` 目录下；
+//! - 顶层新增 `next_attachment_id` 计数器。
+//!
+//! v2 相比 v1 的变化：
+//! - 顶层从「任务数组」升级为 [`AppData`]，包含清单、标签、任务三部分；
+//! - 任务新增所属清单、开始时间、备注、子任务、完成时间；
+//! - 优先级新增「无」档，共四档。
+//!
+//! 所有新增字段都带 `serde(default)`，且 [`parse_data`] 会自动识别 v1 的
+//! 裸数组格式并迁移，旧数据不会丢失。
+
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use crate::files::Attachment;
+
+/// 当前数据格式版本号。
+pub const DATA_VERSION: u32 = 3;
+
+/// 收集箱清单的固定 ID：迁移旧数据时所有任务都归入这里。
+pub const INBOX_LIST_ID: u64 = 1;
+
+/// 优先级。按枚举顺序 derive Ord：High < Medium < Low < None，
+/// 因此升序排列时高优先级自然排在前面，「无」优先级沉底。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Priority {
+    High,
+    Medium,
+    Low,
+    #[default]
+    None,
+}
+
+impl Priority {
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::High => "高",
+            Priority::Medium => "中",
+            Priority::Low => "低",
+            Priority::None => "无",
+        }
+    }
+
+    pub fn all() -> [Priority; 4] {
+        [Priority::High, Priority::Medium, Priority::Low, Priority::None]
+    }
+
+    /// 从中文或英文文本解析优先级，解析失败返回 `None`。
+    pub fn parse(text: &str) -> Option<Priority> {
+        match text.trim() {
+            "高" | "high" | "High" => Some(Priority::High),
+            "中" | "medium" | "Medium" => Some(Priority::Medium),
+            "低" | "low" | "Low" => Some(Priority::Low),
+            "无" | "none" | "None" => Some(Priority::None),
+            _ => None,
+        }
+    }
+}
+
+/// 子任务（检查项）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Subtask {
+    pub id: u64,
+    pub title: String,
+    #[serde(default)]
+    pub completed: bool,
+}
+
+impl Subtask {
+    pub fn new(id: u64, title: String) -> Self {
+        Self {
+            id,
+            title,
+            completed: false,
+        }
+    }
+}
+
+/// 清单：任务归属的分组，可自定义名称、颜色与图标。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskList {
+    pub id: u64,
+    pub name: String,
+    /// 主题色，0xRRGGBB
+    #[serde(default = "default_list_color")]
+    pub color: u32,
+    /// 图标名（对应 gpui-kit 的 Lucide 图标，如 `inbox`、`briefcase`）
+    #[serde(default = "default_list_icon")]
+    pub icon: String,
+    /// 是否已归档；归档后不在侧边栏常规区域显示
+    #[serde(default)]
+    pub archived: bool,
+    /// 排序权重，越小越靠前
+    #[serde(default)]
+    pub order: i64,
+    /// 挂在清单上的附件（文件 / 目录）
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+}
+
+fn default_list_color() -> u32 {
+    0x4A7BF7
+}
+
+fn default_list_icon() -> String {
+    "list-todo".to_string()
+}
+
+impl TaskList {
+    pub fn new(id: u64, name: String, color: u32, icon: String, order: i64) -> Self {
+        Self {
+            id,
+            name,
+            color,
+            icon,
+            archived: false,
+            order,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// 收集箱：系统内置清单，不可删除。
+    pub fn inbox() -> Self {
+        Self {
+            id: INBOX_LIST_ID,
+            name: "收集箱".to_string(),
+            color: 0x4A7BF7,
+            icon: "inbox".to_string(),
+            archived: false,
+            order: 0,
+            attachments: Vec::new(),
+        }
+    }
+
+    pub fn is_inbox(&self) -> bool {
+        self.id == INBOX_LIST_ID
+    }
+}
+
+/// 标签定义：标签本身是自由文本，这里额外记录它的颜色。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TagDef {
+    pub name: String,
+    #[serde(default = "default_tag_color")]
+    pub color: u32,
+}
+
+fn default_tag_color() -> u32 {
+    0x8A8F99
+}
+
+impl TagDef {
+    pub fn new(name: String, color: u32) -> Self {
+        Self { name, color }
+    }
+}
+
+/// 单条待办事项。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Todo {
+    pub id: u64,
+    /// 任务标题
+    pub title: String,
+    /// 是否已完成
+    pub completed: bool,
+    /// 所属清单 ID
+    #[serde(default = "default_list_id")]
+    pub list_id: u64,
+    /// 开始时间（Unix 时间戳秒）；None 表示未设置
+    #[serde(default)]
+    pub start_at: Option<i64>,
+    /// 截止时间（本地时区，Unix 时间戳秒）；None 表示无截止时间
+    #[serde(default)]
+    pub due_at: Option<i64>,
+    /// 优先级
+    #[serde(default)]
+    pub priority: Priority,
+    /// 标签（自由文本）
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// 备注 / 详细描述
+    #[serde(default)]
+    pub notes: String,
+    /// 子任务清单
+    #[serde(default)]
+    pub subtasks: Vec<Subtask>,
+    /// 挂在任务上的附件（文件 / 目录）
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    /// 创建时间（Unix 时间戳秒）
+    pub created_at: i64,
+    /// 完成时间（Unix 时间戳秒）；未完成时为 None
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+}
+
+fn default_list_id() -> u64 {
+    INBOX_LIST_ID
+}
+
+impl Todo {
+    pub fn new(
+        id: u64,
+        title: String,
+        list_id: u64,
+        due_at: Option<i64>,
+        priority: Priority,
+    ) -> Self {
+        Self {
+            id,
+            title,
+            completed: false,
+            list_id,
+            start_at: None,
+            due_at,
+            priority,
+            tags: Vec::new(),
+            notes: String::new(),
+            subtasks: Vec::new(),
+            attachments: Vec::new(),
+            created_at: Local::now().timestamp(),
+            completed_at: None,
+        }
+    }
+
+    /// 是否已到期：未完成且截止时间早于当前时刻。
+    pub fn is_overdue(&self) -> bool {
+        if self.completed {
+            return false;
+        }
+        match self.due_at {
+            Some(ts) => ts < Local::now().timestamp(),
+            None => false,
+        }
+    }
+
+    /// 是否已开工：设置了开始时间且已到点，但尚未完成。
+    pub fn is_in_progress(&self) -> bool {
+        if self.completed {
+            return false;
+        }
+        match self.start_at {
+            Some(ts) => ts <= Local::now().timestamp(),
+            None => false,
+        }
+    }
+
+    /// 任务跨度（秒）。只有截止时间时视为一小时的短任务。
+    pub fn span_secs(&self) -> Option<i64> {
+        let due = self.due_at?;
+        let start = self.start_at.unwrap_or(due - 3600);
+        Some((due - start).max(60))
+    }
+
+    /// 进度百分比（0-100）。按子任务完成度计算；没有子任务时按完成状态取 0 或 100。
+    pub fn progress(&self) -> u8 {
+        if self.subtasks.is_empty() {
+            return if self.completed { 100 } else { 0 };
+        }
+        let done = self.subtasks.iter().filter(|s| s.completed).count();
+        ((done as f64 / self.subtasks.len() as f64) * 100.0).round() as u8
+    }
+
+    /// 将截止时间格式化为 `YYYY-MM-DD HH:MM`。
+    pub fn due_text(&self) -> Option<String> {
+        self.due_at.map(format_datetime)
+    }
+}
+
+/// 把时间戳格式化为 `YYYY-MM-DD HH:MM`（本地时区）。
+pub fn format_datetime(ts: i64) -> String {
+    DateTime::from_timestamp(ts, 0)
+        .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// 应用全部持久化状态。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppData {
+    #[serde(default = "current_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub lists: Vec<TaskList>,
+    #[serde(default)]
+    pub tags: Vec<TagDef>,
+    #[serde(default)]
+    pub todos: Vec<Todo>,
+    #[serde(default)]
+    pub next_id: u64,
+    #[serde(default)]
+    pub next_list_id: u64,
+    #[serde(default)]
+    pub next_subtask_id: u64,
+    /// 附件 ID 计数器
+    #[serde(default)]
+    pub next_attachment_id: u64,
+}
+
+fn current_version() -> u32 {
+    DATA_VERSION
+}
+
+impl Default for AppData {
+    fn default() -> Self {
+        Self {
+            version: DATA_VERSION,
+            lists: vec![TaskList::inbox()],
+            tags: Vec::new(),
+            todos: Vec::new(),
+            next_id: 1,
+            next_list_id: INBOX_LIST_ID + 1,
+            next_subtask_id: 1,
+            next_attachment_id: 1,
+        }
+    }
+}
+
+impl AppData {
+    /// 补齐缺失字段并修正 ID 计数器，保证结构自洽。幂等。
+    pub fn normalize(&mut self) {
+        if !self.lists.iter().any(|l| l.is_inbox()) {
+            self.lists.insert(0, TaskList::inbox());
+        }
+        if let Some(inbox) = self.lists.iter_mut().find(|l| l.is_inbox()) {
+            inbox.archived = false;
+            inbox.order = 0;
+        }
+        self.lists.sort_by_key(|l| l.order);
+
+        // 任务必须归属到存在的清单，否则回落到收集箱
+        let valid: Vec<u64> = self.lists.iter().map(|l| l.id).collect();
+        for t in &mut self.todos {
+            if !valid.contains(&t.list_id) {
+                t.list_id = INBOX_LIST_ID;
+            }
+            // 完成状态与完成时间保持一致
+            if t.completed && t.completed_at.is_none() {
+                t.completed_at = Some(Local::now().timestamp());
+            } else if !t.completed {
+                t.completed_at = None;
+            }
+        }
+
+        let max_todo = self.todos.iter().map(|t| t.id).max().unwrap_or(0);
+        self.next_id = self.next_id.max(max_todo + 1);
+
+        let max_list = self.lists.iter().map(|l| l.id).max().unwrap_or(0);
+        self.next_list_id = self.next_list_id.max(max_list + 1);
+
+        let max_sub = self
+            .todos
+            .iter()
+            .flat_map(|t| t.subtasks.iter())
+            .map(|s| s.id)
+            .max()
+            .unwrap_or(0);
+        self.next_subtask_id = self.next_subtask_id.max(max_sub + 1);
+
+        // 附件 ID 在清单与任务两侧共用一个计数器
+        let max_att = self
+            .lists
+            .iter()
+            .flat_map(|l| l.attachments.iter())
+            .chain(self.todos.iter().flat_map(|t| t.attachments.iter()))
+            .map(|a| a.id)
+            .max()
+            .unwrap_or(0);
+        self.next_attachment_id = self.next_attachment_id.max(max_att + 1);
+
+        self.version = DATA_VERSION;
+    }
+
+    /// 找出任务实际用到的标签并补齐颜色定义，同时清理无人引用的定义。
+    pub fn sync_tags(&mut self) {
+        let mut known: Vec<String> = self.tags.iter().map(|t| t.name.clone()).collect();
+        let used: Vec<String> = self
+            .todos
+            .iter()
+            .flat_map(|t| t.tags.iter().cloned())
+            .collect();
+        for name in used {
+            if !name.trim().is_empty() && !known.contains(&name) {
+                self.tags.push(TagDef::new(name.clone(), default_tag_color()));
+                known.push(name);
+            }
+        }
+        let used_set: std::collections::HashSet<&str> = self
+            .todos
+            .iter()
+            .flat_map(|t| t.tags.iter().map(|s| s.as_str()))
+            .collect();
+        self.tags.retain(|t| used_set.contains(t.name.as_str()));
+    }
+
+    pub fn list_by_id(&self, id: u64) -> Option<&TaskList> {
+        self.lists.iter().find(|l| l.id == id)
+    }
+
+    pub fn todo_by_id(&self, id: u64) -> Option<&Todo> {
+        self.todos.iter().find(|t| t.id == id)
+    }
+
+    pub fn todo_by_id_mut(&mut self, id: u64) -> Option<&mut Todo> {
+        self.todos.iter_mut().find(|t| t.id == id)
+    }
+
+    /// 某清单下未完成任务数。
+    pub fn open_count_in_list(&self, list_id: u64) -> usize {
+        self.todos
+            .iter()
+            .filter(|t| t.list_id == list_id && !t.completed)
+            .count()
+    }
+
+    /// 某标签下未完成任务数。
+    pub fn open_count_in_tag(&self, tag: &str) -> usize {
+        self.todos
+            .iter()
+            .filter(|t| !t.completed && t.tags.iter().any(|x| x == tag))
+            .count()
+    }
+
+    /// 重命名标签，同时更新所有引用它的任务。
+    pub fn rename_tag(&mut self, from: &str, to: &str) {
+        let to = to.trim();
+        if to.is_empty() || from == to {
+            return;
+        }
+        for t in &mut self.todos {
+            for tag in &mut t.tags {
+                if tag == from {
+                    *tag = to.to_string();
+                }
+            }
+            t.tags.dedup();
+        }
+        for def in &mut self.tags {
+            if def.name == from {
+                def.name = to.to_string();
+            }
+        }
+        self.sync_tags();
+    }
+
+    /// 删除标签，同时从所有任务上移除。
+    pub fn remove_tag(&mut self, name: &str) {
+        for t in &mut self.todos {
+            t.tags.retain(|x| x != name);
+        }
+        self.tags.retain(|t| t.name != name);
+    }
+
+    /// 删除清单；清单下的任务回落到收集箱。收集箱本身不可删除。
+    /// 返回是否真的删除了。
+    ///
+    /// 注意：只移除元数据。清单上附件的磁盘文件由调用方通过
+    /// `files::remove` 清理，避免模型层产生 I/O 副作用。
+    pub fn remove_list(&mut self, list_id: u64) -> bool {
+        if list_id == INBOX_LIST_ID {
+            return false;
+        }
+        let before = self.lists.len();
+        self.lists.retain(|l| l.id != list_id);
+        if self.lists.len() == before {
+            return false;
+        }
+        for t in &mut self.todos {
+            if t.list_id == list_id {
+                t.list_id = INBOX_LIST_ID;
+            }
+        }
+        true
+    }
+
+    /// 取出清单上全部附件并从清单上移除（用于删除清单时清理磁盘）。
+    pub fn take_list_attachments(&mut self, list_id: u64) -> Vec<Attachment> {
+        self.lists
+            .iter_mut()
+            .find(|l| l.id == list_id)
+            .map(|l| std::mem::take(&mut l.attachments))
+            .unwrap_or_default()
+    }
+
+    /// 取出任务上全部附件并从任务上移除（用于删除任务时清理磁盘）。
+    pub fn take_todo_attachments(&mut self, todo_id: u64) -> Vec<Attachment> {
+        self.todos
+            .iter_mut()
+            .find(|t| t.id == todo_id)
+            .map(|t| std::mem::take(&mut t.attachments))
+            .unwrap_or_default()
+    }
+
+    /// 删除任务，返回被删任务（便于撤销）。
+    pub fn remove_todo(&mut self, id: u64) -> Option<Todo> {
+        let idx = self.todos.iter().position(|t| t.id == id)?;
+        Some(self.todos.remove(idx))
+    }
+}
+
+/// 解析标准绝对时间：
+/// - `YYYY-MM-DD HH:MM`
+/// - `YYYY-MM-DD`（视为当天 23:59）
+///
+/// 自然语言表达（今天10点等）由 `nl_time` 模块负责，其内部会先调用本函数。
+pub fn parse_due(input: &str) -> Option<i64> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let parsed = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(&format!("{} 23:59", s), "%Y-%m-%d %H:%M"))
+        .ok()?;
+    Local.from_local_datetime(&parsed).single().map(|dt| dt.timestamp())
+}
+
+/// 通过 `--data=<路径>` 指定的数据文件；只允许设置一次，之后读写都走它。
+static DATA_PATH_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// 覆盖数据文件路径。必须在读取数据之前调用，且只能生效一次；
+/// 重复调用会被忽略（返回 `false`），避免运行中途被换掉数据源。
+pub fn set_data_path(path: impl Into<PathBuf>) -> bool {
+    DATA_PATH_OVERRIDE.set(path.into()).is_ok()
+}
+
+/// 应用数据目录名（改名前叫 `dida-gpui`）。
+pub const APP_DIR: &str = "todo-bufan";
+
+/// 改名前的旧数据目录名。启动时若新目录里还没有数据，会把旧目录搬过来。
+pub const LEGACY_APP_DIR: &str = "dida-gpui";
+
+/// 数据文件名。
+pub const DATA_FILE: &str = "todos.json";
+
+/// 数据文件所在路径：优先使用平台配置目录，例如
+/// - Windows: %APPDATA%\todo-bufan\todos.json
+/// - macOS:   ~/Library/Application Support/todo-bufan/todos.json
+/// - Linux:   ~/.config/todo-bufan/todos.json
+///
+/// 若启动时用 `--data=` 指定过路径，则直接使用该路径（不会创建目录）。
+pub fn data_path() -> PathBuf {
+    if let Some(p) = DATA_PATH_OVERRIDE.get() {
+        return p.clone();
+    }
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    migrate_legacy_dir(&base);
+    let dir = base.join(APP_DIR);
+    let _ = fs::create_dir_all(&dir);
+    dir.join(DATA_FILE)
+}
+
+/// 把旧目录 `dida-gpui` 里的数据搬到新目录 `todo-bufan`。
+///
+/// 规则：
+/// - 旧目录不存在，或新目录里已经有 `todos.json` 时什么都不做（绝不覆盖用户数据）；
+/// - 优先整目录改名（同一卷上最快）；失败再退化为逐项复制 `todos.json` 与 `files/`；
+/// - 任何失败都静默忽略：迁移失败最多是读不到旧数据，不会破坏新目录里的内容。
+pub fn migrate_legacy_dir(base: &Path) {
+    let legacy = base.join(LEGACY_APP_DIR);
+    if !legacy.is_dir() {
+        return;
+    }
+    let new_dir = base.join(APP_DIR);
+    if new_dir.join(DATA_FILE).exists() {
+        return; // 新目录已有数据，以新目录为准
+    }
+
+    // 目标目录不存在时直接改名，一步到位
+    if !new_dir.exists() && fs::rename(&legacy, &new_dir).is_ok() {
+        return;
+    }
+
+    // 退化路径：目标目录已存在（或是跨卷），逐项复制
+    if fs::create_dir_all(&new_dir).is_err() {
+        return;
+    }
+    let src_data = legacy.join(DATA_FILE);
+    if src_data.is_file() {
+        let _ = fs::copy(&src_data, new_dir.join(DATA_FILE));
+    }
+    let src_files = legacy.join("files");
+    if src_files.is_dir() {
+        copy_dir_recursive(&src_files, &new_dir.join("files"));
+    }
+}
+
+/// 递归复制目录；符号链接一律跳过，避免环状引用。
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    if fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else if meta.is_file() {
+            let _ = fs::copy(entry.path(), &target);
+        }
+    }
+}
+
+/// 数据目录：数据文件所在目录。附件实体存放在它的 `files/` 子目录下。
+///
+/// 用 `--data=` 指向别处时，附件目录跟着走，保证「数据文件 + 附件」始终成套。
+/// 数据文件路径没有父目录（裸文件名）时回落到当前目录。
+pub fn data_dir() -> PathBuf {
+    data_path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 解析 JSON 文本，兼容 v1（裸任务数组）与 v2/v3（[`AppData`] 对象）。
+pub fn parse_data(text: &str) -> AppData {
+    if let Ok(mut data) = serde_json::from_str::<AppData>(text) {
+        data.normalize();
+        data.sync_tags();
+        return data;
+    }
+    if let Ok(todos) = serde_json::from_str::<Vec<Todo>>(text) {
+        let mut data = AppData {
+            version: DATA_VERSION,
+            lists: vec![TaskList::inbox()],
+            tags: Vec::new(),
+            todos,
+            next_id: 1,
+            next_list_id: INBOX_LIST_ID + 1,
+            next_subtask_id: 1,
+            next_attachment_id: 1,
+        };
+        data.normalize();
+        data.sync_tags();
+        return data;
+    }
+    AppData::default()
+}
+
+/// 加载全部数据；文件不存在或损坏时返回带收集箱的空数据。
+pub fn load_data() -> AppData {
+    match fs::read_to_string(data_path()) {
+        Ok(text) => parse_data(&text),
+        Err(_) => AppData::default(),
+    }
+}
+
+/// 保存全部数据到本地 JSON 文件。
+pub fn save_data(data: &AppData) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let path = data_path();
+    // 用 --data= 指向新位置时，父目录可能还不存在
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(dir);
+        }
+    }
+    fs::write(path, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::AttachmentKind;
+
+    fn ts(text: &str) -> i64 {
+        parse_due(text).expect("测试用时间应可解析")
+    }
+
+    #[test]
+    fn parse_due_datetime() {
+        let t = ts("2026-12-20 18:00");
+        let dt = DateTime::from_timestamp(t, 0).unwrap().with_timezone(&Local);
+        assert_eq!(dt.format("%Y-%m-%d %H:%M").to_string(), "2026-12-20 18:00");
+    }
+
+    #[test]
+    fn parse_due_date_only_defaults_to_end_of_day() {
+        let t = ts("2026-12-20");
+        let dt = DateTime::from_timestamp(t, 0).unwrap().with_timezone(&Local);
+        assert_eq!(dt.format("%Y-%m-%d %H:%M").to_string(), "2026-12-20 23:59");
+    }
+
+    #[test]
+    fn parse_due_invalid_returns_none() {
+        assert!(parse_due("不是时间").is_none());
+        assert!(parse_due("  ").is_none());
+    }
+
+    #[test]
+    fn overdue_logic() {
+        let mut t = Todo::new(
+            1,
+            "过期任务".into(),
+            INBOX_LIST_ID,
+            Some(Local::now().timestamp() - 10),
+            Priority::High,
+        );
+        assert!(t.is_overdue());
+        t.completed = true;
+        assert!(!t.is_overdue(), "已完成的任务不应算作逾期");
+    }
+
+    #[test]
+    fn no_due_is_not_overdue() {
+        let t = Todo::new(2, "无截止时间".into(), INBOX_LIST_ID, None, Priority::None);
+        assert!(!t.is_overdue());
+    }
+
+    #[test]
+    fn priority_order_high_first_none_last() {
+        let mut v = vec![Priority::None, Priority::Low, Priority::High, Priority::Medium];
+        v.sort();
+        assert_eq!(
+            v,
+            vec![Priority::High, Priority::Medium, Priority::Low, Priority::None]
+        );
+    }
+
+    #[test]
+    fn priority_parse_roundtrip() {
+        for p in Priority::all() {
+            assert_eq!(Priority::parse(p.label()), Some(p));
+        }
+        assert_eq!(Priority::parse("乱写"), None);
+    }
+
+    #[test]
+    fn v1_bare_array_migrates_into_inbox() {
+        let old = r#"[
+            {"id":1,"title":"旧任务","completed":false,"due_at":null,"created_at":1},
+            {"id":2,"title":"第二条","completed":true,"due_at":1797516000,"priority":"Medium","tags":["工作"],"created_at":2}
+        ]"#;
+        let data = parse_data(old);
+        assert_eq!(data.version, DATA_VERSION);
+        assert_eq!(data.todos.len(), 2);
+        assert!(data.lists.iter().any(|l| l.is_inbox()), "迁移后应有收集箱");
+        for t in &data.todos {
+            assert_eq!(t.list_id, INBOX_LIST_ID, "旧任务应归入收集箱");
+        }
+        assert_eq!(data.todos[1].priority, Priority::Medium);
+        assert_eq!(data.todos[1].tags, vec!["工作".to_string()]);
+        assert_eq!(data.todos[1].due_at, Some(1797516000));
+        assert!(data.todos[0].subtasks.is_empty());
+        assert_eq!(data.todos[0].notes, "");
+        assert_eq!(data.todos[0].start_at, None);
+        assert!(data.tags.iter().any(|t| t.name == "工作"));
+        assert_eq!(data.next_id, 3);
+    }
+
+    #[test]
+    fn v2_object_roundtrip() {
+        let mut data = AppData::default();
+        data.lists
+            .push(TaskList::new(2, "工作".into(), 0xFF9A2E, "briefcase".into(), 1));
+        let mut t = Todo::new(1, "写周报".into(), 2, Some(1797516000), Priority::High);
+        t.notes = "周五前发出".into();
+        t.subtasks.push(Subtask::new(1, "收集数据".into()));
+        t.subtasks.push(Subtask::new(2, "撰写".into()));
+        data.todos.push(t);
+        data.normalize();
+        data.sync_tags();
+
+        let text = serde_json::to_string(&data).unwrap();
+        let back = parse_data(&text);
+        assert_eq!(back.todos.len(), 1);
+        assert_eq!(back.todos[0].notes, "周五前发出");
+        assert_eq!(back.todos[0].subtasks.len(), 2);
+        assert_eq!(back.lists.len(), 2);
+        assert_eq!(back.next_subtask_id, 3);
+    }
+
+    #[test]
+    fn broken_json_falls_back_to_empty() {
+        let data = parse_data("{ 这不是 JSON");
+        assert!(data.todos.is_empty());
+        assert!(data.lists.iter().any(|l| l.is_inbox()));
+    }
+
+    #[test]
+    fn normalize_is_idempotent() {
+        let mut data = AppData::default();
+        data.lists
+            .push(TaskList::new(5, "临时".into(), 0x4A7BF7, "folder".into(), 2));
+        data.todos
+            .push(Todo::new(9, "孤儿任务".into(), 999, None, Priority::None));
+        data.normalize();
+        let once = data.clone();
+        data.normalize();
+        assert_eq!(data, once, "normalize 应幂等");
+        assert_eq!(
+            data.todos[0].list_id, INBOX_LIST_ID,
+            "不存在的清单应回落到收集箱"
+        );
+        assert_eq!(data.next_id, 10);
+    }
+
+    #[test]
+    fn completed_at_is_consistent() {
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "已完成".into(), INBOX_LIST_ID, None, Priority::None);
+        t.completed = true;
+        data.todos.push(t);
+        data.normalize();
+        assert!(data.todos[0].completed_at.is_some(), "已完成任务应记录完成时间");
+
+        data.todos[0].completed = false;
+        data.normalize();
+        assert!(data.todos[0].completed_at.is_none(), "取消完成应清空完成时间");
+    }
+
+    #[test]
+    fn progress_reflects_subtasks() {
+        let mut t = Todo::new(1, "带子任务".into(), INBOX_LIST_ID, None, Priority::None);
+        assert_eq!(t.progress(), 0, "无子任务且未完成应为 0");
+        t.subtasks.push(Subtask::new(1, "a".into()));
+        t.subtasks.push(Subtask::new(2, "b".into()));
+        assert_eq!(t.progress(), 0);
+        t.subtasks[0].completed = true;
+        assert_eq!(t.progress(), 50);
+        t.subtasks[1].completed = true;
+        assert_eq!(t.progress(), 100);
+    }
+
+    #[test]
+    fn progress_without_subtasks_uses_completion() {
+        let mut t = Todo::new(1, "无子任务".into(), INBOX_LIST_ID, None, Priority::None);
+        t.completed = true;
+        assert_eq!(t.progress(), 100);
+    }
+
+    #[test]
+    fn span_uses_start_and_due() {
+        let mut t = Todo::new(1, "跨度".into(), INBOX_LIST_ID, Some(2000), Priority::None);
+        t.start_at = Some(1000);
+        assert_eq!(t.span_secs(), Some(1000));
+        let t2 = Todo::new(2, "仅截止".into(), INBOX_LIST_ID, Some(2000), Priority::None);
+        assert_eq!(t2.span_secs(), Some(3600));
+        let t3 = Todo::new(3, "无时间".into(), INBOX_LIST_ID, None, Priority::None);
+        assert_eq!(t3.span_secs(), None);
+    }
+
+    #[test]
+    fn span_never_negative() {
+        let mut t = Todo::new(1, "倒挂".into(), INBOX_LIST_ID, Some(1000), Priority::None);
+        t.start_at = Some(5000);
+        assert_eq!(t.span_secs(), Some(60), "开始晚于截止时应兜底为最小跨度");
+    }
+
+    #[test]
+    fn in_progress_requires_start_time() {
+        let mut t = Todo::new(1, "进行中".into(), INBOX_LIST_ID, None, Priority::None);
+        assert!(!t.is_in_progress(), "无开始时间不算进行中");
+        t.start_at = Some(Local::now().timestamp() - 60);
+        assert!(t.is_in_progress());
+        t.completed = true;
+        assert!(!t.is_in_progress(), "已完成不算进行中");
+    }
+
+    #[test]
+    fn remove_list_moves_tasks_to_inbox() {
+        let mut data = AppData::default();
+        data.lists
+            .push(TaskList::new(2, "工作".into(), 0xFF9A2E, "briefcase".into(), 1));
+        data.todos
+            .push(Todo::new(1, "任务".into(), 2, None, Priority::None));
+        data.normalize();
+
+        assert!(data.remove_list(2));
+        assert_eq!(data.todos[0].list_id, INBOX_LIST_ID, "任务应回落到收集箱");
+        assert!(!data.lists.iter().any(|l| l.id == 2));
+    }
+
+    #[test]
+    fn inbox_cannot_be_removed() {
+        let mut data = AppData::default();
+        assert!(!data.remove_list(INBOX_LIST_ID), "收集箱不可删除");
+        assert!(data.lists.iter().any(|l| l.is_inbox()));
+    }
+
+    #[test]
+    fn remove_missing_list_returns_false() {
+        let mut data = AppData::default();
+        assert!(!data.remove_list(999));
+    }
+
+    #[test]
+    fn rename_tag_updates_all_todos() {
+        let mut data = AppData::default();
+        let mut t1 = Todo::new(1, "甲".into(), INBOX_LIST_ID, None, Priority::None);
+        t1.tags = vec!["旧名".into()];
+        let mut t2 = Todo::new(2, "乙".into(), INBOX_LIST_ID, None, Priority::None);
+        t2.tags = vec!["旧名".into(), "其他".into()];
+        data.todos.push(t1);
+        data.todos.push(t2);
+        data.sync_tags();
+
+        data.rename_tag("旧名", "新名");
+        assert_eq!(data.todos[0].tags, vec!["新名".to_string()]);
+        assert_eq!(data.todos[1].tags, vec!["新名".to_string(), "其他".to_string()]);
+        assert!(data.tags.iter().any(|t| t.name == "新名"));
+        assert!(!data.tags.iter().any(|t| t.name == "旧名"));
+    }
+
+    #[test]
+    fn rename_tag_ignores_empty_target() {
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "甲".into(), INBOX_LIST_ID, None, Priority::None);
+        t.tags = vec!["保留".into()];
+        data.todos.push(t);
+        data.sync_tags();
+        data.rename_tag("保留", "   ");
+        assert_eq!(data.todos[0].tags, vec!["保留".to_string()]);
+    }
+
+    #[test]
+    fn remove_tag_clears_from_todos() {
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "甲".into(), INBOX_LIST_ID, None, Priority::None);
+        t.tags = vec!["待删".into(), "保留".into()];
+        data.todos.push(t);
+        data.sync_tags();
+        data.remove_tag("待删");
+        assert_eq!(data.todos[0].tags, vec!["保留".to_string()]);
+        assert!(!data.tags.iter().any(|x| x.name == "待删"));
+    }
+
+    #[test]
+    fn sync_tags_drops_unused_definitions() {
+        let mut data = AppData::default();
+        data.tags.push(TagDef::new("没人用".into(), 0x123456));
+        data.sync_tags();
+        assert!(data.tags.is_empty(), "未被引用的标签定义应被清理");
+    }
+
+    #[test]
+    fn counts_only_open_tasks() {
+        let mut data = AppData::default();
+        data.lists
+            .push(TaskList::new(2, "工作".into(), 0xFF9A2E, "briefcase".into(), 1));
+        data.todos
+            .push(Todo::new(1, "未完成".into(), 2, None, Priority::None));
+        let mut done = Todo::new(2, "已完成".into(), 2, None, Priority::None);
+        done.completed = true;
+        data.todos.push(done);
+        data.normalize();
+
+        assert_eq!(data.open_count_in_list(2), 1, "已完成任务不计入未完成数");
+        assert_eq!(data.open_count_in_list(INBOX_LIST_ID), 0);
+    }
+
+    #[test]
+    fn tag_counts_only_open_tasks() {
+        let mut data = AppData::default();
+        let mut t1 = Todo::new(1, "未完成".into(), INBOX_LIST_ID, None, Priority::None);
+        t1.tags = vec!["工作".into()];
+        let mut t2 = Todo::new(2, "已完成".into(), INBOX_LIST_ID, None, Priority::None);
+        t2.tags = vec!["工作".into()];
+        t2.completed = true;
+        data.todos.push(t1);
+        data.todos.push(t2);
+        data.normalize();
+        assert_eq!(data.open_count_in_tag("工作"), 1);
+        assert_eq!(data.open_count_in_tag("不存在"), 0);
+    }
+
+    #[test]
+    fn remove_todo_returns_removed() {
+        let mut data = AppData::default();
+        data.todos
+            .push(Todo::new(7, "待删".into(), INBOX_LIST_ID, None, Priority::None));
+        let removed = data.remove_todo(7).expect("应返回被删任务");
+        assert_eq!(removed.title, "待删");
+        assert!(data.todos.is_empty());
+        assert!(data.remove_todo(7).is_none(), "重复删除应返回 None");
+    }
+
+    #[test]
+    fn normalize_sorts_lists_by_order() {
+        let mut data = AppData::default();
+        data.lists
+            .push(TaskList::new(2, "B".into(), 0x4A7BF7, "folder".into(), 5));
+        data.lists
+            .push(TaskList::new(3, "A".into(), 0x4A7BF7, "folder".into(), 1));
+        data.normalize();
+        assert_eq!(data.lists[0].id, INBOX_LIST_ID, "收集箱应始终排第一");
+        assert_eq!(data.lists[1].name, "A");
+        assert_eq!(data.lists[2].name, "B");
+    }
+
+    #[test]
+    fn todo_lookup_helpers() {
+        let mut data = AppData::default();
+        data.todos
+            .push(Todo::new(3, "目标".into(), INBOX_LIST_ID, None, Priority::None));
+        assert_eq!(data.todo_by_id(3).map(|t| t.title.as_str()), Some("目标"));
+        assert!(data.todo_by_id(99).is_none());
+        data.todo_by_id_mut(3).unwrap().title = "改过".into();
+        assert_eq!(data.todo_by_id(3).unwrap().title, "改过");
+        assert!(data.list_by_id(INBOX_LIST_ID).is_some());
+        assert!(data.list_by_id(999).is_none());
+    }
+
+    #[test]
+    fn format_datetime_handles_bad_timestamp() {
+        assert_eq!(format_datetime(i64::MAX), "", "非法时间戳应返回空串");
+        assert!(!format_datetime(1797516000).is_empty());
+    }
+
+    // ── 附件（v3）──
+
+    fn att(id: u64, name: &str, dir: bool) -> Attachment {
+        Attachment {
+            id,
+            name: name.into(),
+            kind: if dir {
+                AttachmentKind::Dir
+            } else {
+                AttachmentKind::File
+            },
+            rel: format!("{id}/{name}"),
+            size: 10,
+            added_at: 1,
+            source: String::new(),
+        }
+    }
+
+    #[test]
+    fn v2_data_without_attachments_still_parses() {
+        // v2 数据里没有 attachments / next_attachment_id，应靠 serde(default) 补齐
+        let v2 = r#"{
+            "version": 2,
+            "lists": [{"id":1,"name":"收集箱","color":4885495,"icon":"inbox","archived":false,"order":0}],
+            "tags": [],
+            "todos": [{"id":1,"title":"旧任务","completed":false,"list_id":1,"created_at":1}],
+            "next_id": 2, "next_list_id": 2, "next_subtask_id": 1
+        }"#;
+        let data = parse_data(v2);
+        assert_eq!(data.version, DATA_VERSION, "应升级到当前版本号");
+        assert_eq!(data.todos.len(), 1);
+        assert!(data.todos[0].attachments.is_empty());
+        assert!(data.lists[0].attachments.is_empty());
+        assert_eq!(data.next_attachment_id, 1);
+    }
+
+    #[test]
+    fn attachments_roundtrip() {
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "带附件".into(), INBOX_LIST_ID, None, Priority::None);
+        t.attachments.push(att(1, "a.txt", false));
+        t.attachments.push(att(2, "dir", true));
+        data.todos.push(t);
+        data.lists[0].attachments.push(att(3, "list.doc", false));
+        data.normalize();
+
+        let text = serde_json::to_string(&data).unwrap();
+        let back = parse_data(&text);
+        assert_eq!(back.todos[0].attachments.len(), 2);
+        assert_eq!(back.todos[0].attachments[1].kind, AttachmentKind::Dir);
+        assert_eq!(back.lists[0].attachments.len(), 1);
+        assert_eq!(back.lists[0].attachments[0].name, "list.doc");
+    }
+
+    #[test]
+    fn normalize_bumps_attachment_counter() {
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "t".into(), INBOX_LIST_ID, None, Priority::None);
+        t.attachments.push(att(9, "x", false));
+        data.todos.push(t);
+        data.normalize();
+        assert_eq!(data.next_attachment_id, 10, "计数器应大于已有最大附件 ID");
+    }
+
+    #[test]
+    fn normalize_keeps_attachment_counter_when_larger() {
+        let mut data = AppData::default();
+        data.next_attachment_id = 500;
+        let mut t = Todo::new(1, "t".into(), INBOX_LIST_ID, None, Priority::None);
+        t.attachments.push(att(9, "x", false));
+        data.todos.push(t);
+        data.normalize();
+        assert_eq!(data.next_attachment_id, 500, "不应把计数器改小");
+    }
+
+    #[test]
+    fn normalize_counts_list_attachments_too() {
+        let mut data = AppData::default();
+        data.lists[0].attachments.push(att(42, "x", false));
+        data.normalize();
+        assert_eq!(data.next_attachment_id, 43);
+    }
+
+    #[test]
+    fn take_list_attachments_empties_list() {
+        let mut data = AppData::default();
+        data.lists[0].attachments.push(att(1, "a", false));
+        data.lists[0].attachments.push(att(2, "b", true));
+
+        let taken = data.take_list_attachments(INBOX_LIST_ID);
+        assert_eq!(taken.len(), 2);
+        assert!(data.lists[0].attachments.is_empty(), "取走后清单上应为空");
+    }
+
+    #[test]
+    fn take_list_attachments_of_missing_list_is_empty() {
+        let mut data = AppData::default();
+        assert!(data.take_list_attachments(999).is_empty());
+    }
+
+    #[test]
+    fn take_todo_attachments_empties_todo() {
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "t".into(), INBOX_LIST_ID, None, Priority::None);
+        t.attachments.push(att(5, "a", false));
+        data.todos.push(t);
+
+        let taken = data.take_todo_attachments(1);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].id, 5);
+        assert!(data.todos[0].attachments.is_empty());
+    }
+
+    #[test]
+    fn take_todo_attachments_of_missing_todo_is_empty() {
+        let mut data = AppData::default();
+        assert!(data.take_todo_attachments(999).is_empty());
+    }
+
+    #[test]
+    fn new_todo_and_inbox_have_no_attachments() {
+        let t = Todo::new(1, "t".into(), INBOX_LIST_ID, None, Priority::None);
+        assert!(t.attachments.is_empty());
+        assert!(TaskList::inbox().attachments.is_empty());
+        assert!(TaskList::new(2, "l".into(), 0, "folder".into(), 1)
+            .attachments
+            .is_empty());
+    }
+
+    // ── 数据目录迁移（dida-gpui → todo-bufan）──────────────
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "todo-bufan-migrate-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("应能创建临时目录");
+        dir
+    }
+
+    #[test]
+    fn migrate_moves_legacy_dir_when_new_dir_absent() {
+        let base = temp_base("move");
+        let legacy = base.join(LEGACY_APP_DIR);
+        fs::create_dir_all(legacy.join("files").join("3")).unwrap();
+        fs::write(legacy.join(DATA_FILE), "{}").unwrap();
+        fs::write(legacy.join("files").join("3").join("a.txt"), "hi").unwrap();
+
+        migrate_legacy_dir(&base);
+
+        let new_dir = base.join(APP_DIR);
+        assert!(new_dir.join(DATA_FILE).is_file(), "数据文件应搬过来");
+        assert!(
+            new_dir.join("files").join("3").join("a.txt").is_file(),
+            "附件目录应一并搬过来"
+        );
+        assert!(!legacy.exists(), "整目录改名后旧目录应消失");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_copies_when_new_dir_exists_without_data() {
+        let base = temp_base("copy");
+        let legacy = base.join(LEGACY_APP_DIR);
+        fs::create_dir_all(legacy.join("files")).unwrap();
+        fs::write(legacy.join(DATA_FILE), "{}").unwrap();
+        fs::write(legacy.join("files").join("b.txt"), "b").unwrap();
+        let new_dir = base.join(APP_DIR);
+        fs::create_dir_all(&new_dir).unwrap(); // 目标已存在 → 走逐项复制
+
+        migrate_legacy_dir(&base);
+
+        assert!(new_dir.join(DATA_FILE).is_file());
+        assert!(new_dir.join("files").join("b.txt").is_file());
+        assert!(legacy.join(DATA_FILE).is_file(), "复制路径下旧目录应保留");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_never_overwrites_new_data() {
+        let base = temp_base("keep");
+        let new_dir = base.join(APP_DIR);
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::write(new_dir.join(DATA_FILE), "{\"version\":3}").unwrap();
+        let legacy = base.join(LEGACY_APP_DIR);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(DATA_FILE), "{}").unwrap();
+
+        migrate_legacy_dir(&base);
+
+        let text = fs::read_to_string(new_dir.join(DATA_FILE)).unwrap();
+        assert!(text.contains("\"version\":3"), "新目录数据不应被覆盖");
+        assert!(legacy.join(DATA_FILE).is_file(), "旧目录不应被搬走");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_is_noop_without_legacy_dir() {
+        let base = temp_base("none");
+        migrate_legacy_dir(&base);
+        assert!(!base.join(APP_DIR).exists(), "没有旧目录时不应凭空建目录");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_skips_symlinks() {
+        let base = temp_base("symlink");
+        let legacy = base.join(LEGACY_APP_DIR);
+        fs::create_dir_all(legacy.join("files")).unwrap();
+        fs::write(legacy.join(DATA_FILE), "{}").unwrap();
+        fs::write(legacy.join("files").join("real.txt"), "real").unwrap();
+
+        #[cfg(windows)]
+        let link = legacy.join("files").join("link.txt");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(legacy.join("files").join("real.txt"), &link);
+        #[cfg(not(windows))]
+        let made: std::io::Result<()> = {
+            let link = legacy.join("files").join("link.txt");
+            std::os::unix::fs::symlink(legacy.join("files").join("real.txt"), &link)
+        };
+
+        let new_dir = base.join(APP_DIR);
+        fs::create_dir_all(&new_dir).unwrap(); // 强制走复制路径
+        migrate_legacy_dir(&base);
+
+        assert!(new_dir.join("files").join("real.txt").is_file());
+        if made.is_ok() {
+            assert!(
+                !new_dir.join("files").join("link.txt").exists(),
+                "符号链接不应被复制"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+}

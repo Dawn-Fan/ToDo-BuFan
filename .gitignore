@@ -1,0 +1,13 @@
+# 构建产物
+/target/
+**/*.rs.bk
+
+# 调试日志与临时文件
+*.log
+panic.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

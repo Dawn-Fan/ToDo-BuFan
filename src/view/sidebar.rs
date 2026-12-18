@@ -1,0 +1,590 @@
+//! 清单导航栏：智能清单、自定义清单、标签。
+//!
+//! 对应滴答清单左二栏：顶部智能清单（所有 / 今天 / 最近 7 天 / 收集箱 / 已完成），
+//! 中部自定义清单（可新建、改名、改色、归档、删除），底部标签（可改色、删除）。
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use super::palette::{LIST_COLORS, Palette, TAG_COLORS};
+use super::widgets::{color_picker, icon_for_name, section_label};
+use crate::model::INBOX_LIST_ID;
+use crate::{Nav, SmartList, TodoApp, truncate};
+
+/// 一个导航行：图标 + 名称 + 计数，选中时品牌色高亮。
+fn nav_row(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    icon_color: Hsla,
+    label: String,
+    count: usize,
+    active: bool,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+    on_click: impl Fn(&mut TodoApp, &mut Window, &mut Context<TodoApp>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w_full()
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .flex()
+        .items_center()
+        .gap(px(9.0))
+        .cursor_pointer()
+        .bg(if active {
+            pal.brand_soft
+        } else {
+            rgba(0x00000000).into()
+        })
+        .hover(|s| s.bg(if active { pal.brand_soft } else { pal.hover }))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_click(this, window, cx);
+        }))
+        .child(
+            svg()
+                .path(icon.path())
+                .size(px(16.0))
+                .flex_none()
+                .text_color(if active { pal.brand } else { icon_color }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { pal.brand } else { pal.text })
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(label),
+        )
+        .when(count > 0, |d| {
+            d.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(if active { pal.brand } else { pal.text_tertiary })
+                    .child(count.to_string()),
+            )
+        })
+}
+
+/// 小按钮：清单编辑态里的保存 / 取消 / 归档 / 删除。
+fn mini_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    filled: bool,
+    danger: bool,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+    on_click: impl Fn(&mut TodoApp, &mut Window, &mut Context<TodoApp>) + 'static,
+) -> impl IntoElement {
+    let text_color = if filled {
+        rgb(0xFFFFFF).into()
+    } else if danger {
+        pal.danger
+    } else {
+        pal.text_secondary
+    };
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(26.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if filled {
+            pal.brand
+        } else {
+            rgba(0x00000000).into()
+        })
+        .border_1()
+        .border_color(if filled {
+            pal.brand
+        } else {
+            pal.border
+        })
+        .hover(|s| {
+            s.bg(if filled {
+                rgb(super::palette::BRAND_HOVER).into()
+            } else if danger {
+                pal.danger_soft
+            } else {
+                pal.hover
+            })
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_click(this, window, cx);
+        }))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(if filled {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(text_color)
+                .child(label),
+        )
+}
+
+pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
+    let mut col = div()
+        .w(px(216.0))
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .bg(pal.sidebar_bg)
+        .border_r_1()
+        .border_color(pal.separator);
+
+    // ── 智能清单 ──
+    col = col.child(
+        div()
+            .px(px(8.0))
+            .pt(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .children(SmartList::all().into_iter().map(|s| {
+                let count = app.smart_count(s);
+                nav_row(
+                    ("smart", s as usize),
+                    icon_for_name(s.icon_name()),
+                    pal.text_secondary,
+                    s.title().to_string(),
+                    count,
+                    app.nav == Nav::Smart(s),
+                    pal,
+                    cx,
+                    move |this, _, cx| this.set_nav(Nav::Smart(s), cx),
+                )
+            })),
+    );
+
+    // ── 自定义清单 ──
+    let mut list_section = div().flex().flex_col().gap(px(1.0)).px(px(8.0));
+
+    for l in app.data.lists.iter().filter(|l| !l.archived) {
+        let id = l.id;
+        let active = app.nav == Nav::List(id);
+        let count = app.data.open_count_in_list(id);
+        let icon = icon_for_name(&l.icon);
+        let color: Hsla = rgb(l.color).into();
+        let editing = app.editing_list == Some(id);
+        let name = l.name.clone();
+
+        if editing {
+            list_section = list_section.child(
+                div()
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(pal.panel_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .h(px(26.0))
+                            .px(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(pal.input_bg)
+                            .flex()
+                            .items_center()
+                            .child(
+                                Input::new(&app.list_name_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h_full(),
+                            ),
+                    )
+                    .child(color_picker(
+                        "list_color",
+                        &LIST_COLORS,
+                        l.color,
+                        cx,
+                        move |this, c, cx| this.recolor_list(id, c, cx),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(mini_button(
+                                ("list_save", id),
+                                "保存",
+                                true,
+                                false,
+                                pal,
+                                cx,
+                                move |this, window, cx| {
+                                    let n = this.list_name_input.read(cx).value().to_string();
+                                    this.rename_list(id, &n, window, cx);
+                                },
+                            ))
+                            .child(mini_button(
+                                ("list_cancel", id),
+                                "取消",
+                                false,
+                                false,
+                                pal,
+                                cx,
+                                |this, window, cx| this.cancel_list_form(window, cx),
+                            )),
+                    )
+                    .when(id != INBOX_LIST_ID, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(mini_button(
+                                    ("list_archive", id),
+                                    "归档",
+                                    false,
+                                    false,
+                                    pal,
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.toggle_archive_list(id, window, cx)
+                                    },
+                                ))
+                                .child(mini_button(
+                                    ("list_delete", id),
+                                    "删除",
+                                    false,
+                                    true,
+                                    pal,
+                                    cx,
+                                    move |this, window, cx| this.delete_list(id, window, cx),
+                                )),
+                        )
+                    }),
+            );
+        } else {
+            list_section = list_section.child(
+                // 编辑按钮作为 flex 兄弟节点排在行尾，不与导航行重叠：
+                // 绝对定位叠在行上时，点击会被下层的导航行抢走
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .group("list_row")
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(nav_row(
+                                ("list", id),
+                                icon,
+                                color,
+                                name.clone(),
+                                count,
+                                active,
+                                pal,
+                                cx,
+                                move |this, _, cx| this.set_nav(Nav::List(id), cx),
+                            )),
+                    )
+                    // 悬停时显示「编辑」按钮
+                    .child(
+                        div()
+                            .id(("list_edit", id))
+                            .size(px(24.0))
+                            .flex_none()
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .opacity(0.0)
+                            .group_hover("list_row", |s| s.opacity(1.0).bg(pal.panel_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.list_name_input.update(cx, |state, cx| {
+                                    state.set_value(name.clone(), window, cx)
+                                });
+                                this.editing_list = Some(id);
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::PencilLine.path())
+                                    .size(px(13.0))
+                                    .text_color(pal.text_tertiary),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    // 新建清单表单
+    if app.show_new_list {
+        list_section = list_section.child(
+            div()
+                .w_full()
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .bg(pal.panel_bg)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(pal.input_bg)
+                        .flex()
+                        .items_center()
+                        .child(
+                            Input::new(&app.list_name_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h_full(),
+                        ),
+                )
+                .child(color_picker(
+                    "new_list_color",
+                    &LIST_COLORS,
+                    app.new_list_color,
+                    cx,
+                    |this, c, cx| {
+                        this.new_list_color = c;
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(mini_button(
+                            "new_list_save",
+                            "创建",
+                            true,
+                            false,
+                            pal,
+                            cx,
+                            |this, window, cx| this.create_list(window, cx),
+                        ))
+                        .child(mini_button(
+                            "new_list_cancel",
+                            "取消",
+                            false,
+                            false,
+                            pal,
+                            cx,
+                            |this, window, cx| this.cancel_list_form(window, cx),
+                        )),
+                ),
+        );
+    }
+
+    col = col.child(
+        div()
+            .px(px(12.0))
+            .pt(px(14.0))
+            .pb(px(4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.text_tertiary)
+                    .child("清单"),
+            )
+            .child(
+                div()
+                    .id("add_list_btn")
+                    .size(px(20.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.list_name_input
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        this.show_new_list = !this.show_new_list;
+                        this.editing_list = None;
+                        if !this.show_new_list {
+                            // 收起表单会卸载输入框，先让它失焦
+                            this.blur_inputs(window, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::Plus.path())
+                            .size(px(14.0))
+                            .text_color(pal.text_tertiary),
+                    ),
+            ),
+    );
+    col = col.child(list_section);
+
+    // ── 标签 ──
+    if !app.data.tags.is_empty() {
+        col = col.child(section_label("标签", pal));
+        let mut tag_section = div().flex().flex_col().gap(px(1.0)).px(px(8.0));
+        for (i, t) in app.data.tags.iter().enumerate() {
+            let name = t.name.clone();
+            let count = app.data.open_count_in_tag(&name);
+            let active = app.nav == Nav::Tag(name.clone());
+            let color = t.color;
+            let nav_name = name.clone();
+            let edit_name = name.clone();
+            let del_name = name.clone();
+            tag_section = tag_section.child(
+                // 改色 / 删除按钮作为 flex 兄弟节点排在行尾，避免与导航行抢点击
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .group("tag_row")
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(nav_row(
+                                ("tag", i),
+                                IconName::Tag,
+                                rgb(color).into(),
+                                name.clone(),
+                                count,
+                                active,
+                                pal,
+                                cx,
+                                move |this, _, cx| this.set_nav(Nav::Tag(nav_name.clone()), cx),
+                            )),
+                    )
+                    // 悬停显示改色与删除
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .opacity(0.0)
+                            .group_hover("tag_row", |s| s.opacity(1.0))
+                            .child(
+                                div()
+                                    .id(("tag_color", i))
+                                    .size(px(22.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(pal.panel_bg)
+                                    .hover(|s| s.bg(pal.hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        // 轮换到下一个颜色
+                                        let cur = this.tag_color(&edit_name);
+                                        let idx = TAG_COLORS.iter().position(|c| *c == cur);
+                                        let next = TAG_COLORS
+                                            .get(
+                                                idx.map(|i| (i + 1) % TAG_COLORS.len())
+                                                    .unwrap_or(0),
+                                            )
+                                            .copied()
+                                            .unwrap_or(TAG_COLORS[0]);
+                                        this.recolor_tag(&edit_name, next, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Palette.path())
+                                            .size(px(12.0))
+                                            .text_color(pal.text_tertiary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("tag_del", i))
+                                    .size(px(22.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(pal.panel_bg)
+                                    .hover(|s| s.bg(pal.danger_soft))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_tag(&del_name, cx)
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::X.path())
+                                            .size(px(12.0))
+                                            .text_color(pal.danger),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+        col = col.child(tag_section);
+    }
+
+    // 已归档清单
+    let archived: Vec<_> = app.data.lists.iter().filter(|l| l.archived).collect();
+    if !archived.is_empty() {
+        col = col.child(section_label("已归档的清单", pal));
+        let mut arc = div().flex().flex_col().gap(px(1.0)).px(px(8.0));
+        for l in archived {
+            let id = l.id;
+            let count = app.data.open_count_in_list(id);
+            arc = arc.child(nav_row(
+                ("archived", id),
+                IconName::Archive,
+                pal.text_tertiary,
+                truncate(&l.name, 14),
+                count,
+                app.nav == Nav::List(id),
+                pal,
+                cx,
+                move |this, _, cx| this.set_nav(Nav::List(id), cx),
+            ));
+        }
+        col = col.child(arc);
+    }
+
+    // 底部：任务总数
+    col = col.child(div().flex_1()).child(
+        div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(pal.separator)
+            .text_size(px(11.5))
+            .text_color(pal.text_tertiary)
+            .child(format!(
+                "共 {} 个任务 · {} 个未完成",
+                app.data.todos.len(),
+                app.data.todos.iter().filter(|t| !t.completed).count()
+            )),
+    );
+
+    col
+}

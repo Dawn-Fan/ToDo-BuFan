@@ -1,0 +1,1147 @@
+#![windows_subsystem = "windows"]
+
+//! dida-gpui（应用名「Todo不烦」）—— 用 Rust + GPUI 构建的四栏待办应用。
+//!
+//! 四栏布局：
+//! 1. 最左窄图标栏：视图切换（任务 / 甘特图 / 统计）与全局操作；
+//! 2. 清单导航栏：智能清单、自定义清单、标签；
+//! 3. 任务列表：分组、优先级色条、圆形复选框；
+//! 4. 任务详情：标题、子任务、时间、优先级、标签、备注。
+//!
+//! 支持中文自然语言时间（如「今天10点」）、子任务进度、开始时间与本地 JSON 持久化。
+//! 清单与任务都可以挂附件：按钮选择、Ctrl+V 粘贴、文件拖入三种方式。
+
+mod cli;
+mod files;
+mod gantt;
+mod logic;
+mod model;
+mod nl_time;
+mod view;
+
+use std::path::PathBuf;
+use std::time::Duration as StdDuration;
+
+use chrono::Local;
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::TitleBar;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use gpui_apple_hig::{MacAccentColor, apply_apple_theme};
+use cli::{LaunchArgs, NavArg, ViewArg};
+use files::Attachment;
+use model::{AppData, INBOX_LIST_ID, Priority, Subtask, TaskList, Todo, load_data, save_data};
+use nl_time::parse_natural;
+
+pub use logic::{Group, SmartList, due_label, group_of, start_of_day, truncate};
+use view::palette::Palette;
+
+/// 附件挂在哪一级上。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachTarget {
+    /// 挂在清单上
+    List(u64),
+    /// 挂在任务上
+    Todo(u64),
+}
+
+/// 自己实现 u_strlen（计算以 0 结尾的 UTF-16 字符串长度），覆盖 GPUI 上游
+/// 经 windows crate 引入的同名导入。
+#[no_mangle]
+pub unsafe extern "system" fn u_strlen(s: *const u16) -> i32 {
+    let mut p = s;
+    let mut len: i32 = 0;
+    while *p != 0 {
+        len += 1;
+        p = p.add(1);
+    }
+    len
+}
+
+/// 主视图：任务列表 / 甘特图 / 统计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Tasks,
+    Gantt,
+    Stats,
+}
+
+/// 左侧导航选中项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Nav {
+    /// 智能清单
+    Smart(SmartList),
+    /// 自定义清单
+    List(u64),
+    /// 标签
+    Tag(String),
+}
+
+
+/// 优先级对应的旗子颜色。
+pub fn priority_color(p: Priority) -> u32 {
+    match p {
+        Priority::High => view::palette::FLAG_HIGH,
+        Priority::Medium => view::palette::FLAG_MEDIUM,
+        Priority::Low => view::palette::FLAG_LOW,
+        Priority::None => view::palette::FLAG_NONE,
+    }
+}
+
+/// 应用主状态。
+pub struct TodoApp {
+    pub data: AppData,
+    pub view_mode: ViewMode,
+    pub nav: Nav,
+    /// 新建任务输入框
+    pub title_input: Entity<InputState>,
+    /// 详情面板：备注输入框
+    pub notes_input: Entity<InputState>,
+    /// 详情面板：新增子任务输入框
+    pub subtask_input: Entity<InputState>,
+    /// 详情面板：新增标签输入框
+    pub tag_input: Entity<InputState>,
+    /// 新建任务时选中的优先级
+    pub new_priority: Priority,
+    /// 「添加任务」下方是否展开时间/标签设置
+    pub add_expanded: bool,
+    /// 右侧详情面板当前选中的任务
+    pub selected: Option<u64>,
+    /// 清单管理：正在编辑的清单 ID；None 表示未在编辑
+    pub editing_list: Option<u64>,
+    /// 新建清单的名称输入框
+    pub list_name_input: Entity<InputState>,
+    /// 新建清单时选中的颜色
+    pub new_list_color: u32,
+    /// 是否显示「新建清单」表单
+    pub show_new_list: bool,
+    /// 甘特图缩放档位：0=日 1=周 2=月
+    pub gantt_zoom: u8,
+    /// 侧边栏是否收起
+    pub sidebar_collapsed: bool,
+    /// 已展开的目录型附件 ID
+    pub expanded_attachments: Vec<u64>,
+    pub focus_handle: FocusHandle,
+    /// 到期提醒横幅文本；None 表示当前无到期事项。
+    pub reminder: Option<SharedString>,
+    /// 输入解析反馈（成功/失败提示）。
+    pub hint: Option<SharedString>,
+    pub is_dark: bool,
+    /// 当前时间戳缓存，避免一次渲染内多次系统调用导致分组不一致。
+    pub now: i64,
+}
+
+impl Focusable for TodoApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl TodoApp {
+    fn new(window: &mut Window, cx: &mut Context<Self>, args: &LaunchArgs) -> Self {
+        let data = load_data();
+        let title_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("添加任务，例如：今天10点开会")
+        });
+        let notes_input = cx.new(|cx| InputState::new(window, cx).placeholder("添加备注…"));
+        let subtask_input = cx.new(|cx| InputState::new(window, cx).placeholder("添加子任务"));
+        let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("添加标签"));
+        let list_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("清单名称"));
+
+        // 启动参数里的导航项可能已经不存在（比如清单被删了），降级到「所有」并给出提示
+        let mut hint: Option<SharedString> = None;
+        let nav = match &args.nav {
+            None => Nav::Smart(SmartList::All),
+            Some(NavArg::Smart(name)) => match SmartList::from_name(name) {
+                Some(s) => Nav::Smart(s),
+                None => {
+                    hint = Some(SharedString::from(format!(
+                        "未知的智能清单「{name}」，已改为「所有」"
+                    )));
+                    Nav::Smart(SmartList::All)
+                }
+            },
+            Some(NavArg::List(id)) => {
+                if data.list_by_id(*id).is_some() {
+                    Nav::List(*id)
+                } else {
+                    hint = Some(SharedString::from(format!(
+                        "找不到清单 #{id}，已改为「所有」"
+                    )));
+                    Nav::Smart(SmartList::All)
+                }
+            }
+            Some(NavArg::Tag(name)) => Nav::Tag(name.clone()),
+        };
+
+        let mut app = Self {
+            data,
+            view_mode: match args.view {
+                Some(ViewArg::Gantt) => ViewMode::Gantt,
+                Some(ViewArg::Stats) => ViewMode::Stats,
+                _ => ViewMode::Tasks,
+            },
+            nav,
+            title_input,
+            notes_input,
+            subtask_input,
+            tag_input,
+            new_priority: Priority::None,
+            add_expanded: false,
+            selected: None,
+            editing_list: None,
+            list_name_input,
+            new_list_color: view::palette::LIST_COLORS[0],
+            show_new_list: false,
+            gantt_zoom: 1,
+            sidebar_collapsed: false,
+            expanded_attachments: Vec::new(),
+            focus_handle: cx.focus_handle(),
+            reminder: None,
+            hint,
+            is_dark: args.dark,
+            now: Local::now().timestamp(),
+        };
+        app.refresh_reminder(cx);
+        app
+    }
+
+    /// 持久化当前数据；失败时把错误写进提示条。
+    pub fn persist(&mut self) {
+        if let Err(e) = save_data(&self.data) {
+            self.hint = Some(SharedString::from(format!("保存失败：{e}")));
+        }
+    }
+
+    /// 刷新时间戳缓存。
+    pub fn touch_now(&mut self) {
+        self.now = Local::now().timestamp();
+    }
+
+    /// 当前导航下可见的任务（已按分组与优先级排序）。
+    pub fn visible_todos(&self) -> Vec<&Todo> {
+        let mut v: Vec<&Todo> = self
+            .data
+            .todos
+            .iter()
+            .filter(|t| self.nav_matches(t))
+            .collect();
+        logic::sort_todos(&mut v, self.now);
+        v
+    }
+
+    fn nav_matches(&self, t: &Todo) -> bool {
+        match &self.nav {
+            Nav::Smart(s) => s.matches(t, self.now),
+            Nav::List(id) => t.list_id == *id && !t.completed,
+            Nav::Tag(name) => !t.completed && t.tags.iter().any(|x| x == name),
+        }
+    }
+
+    /// 当前导航的标题。
+    pub fn nav_title(&self) -> String {
+        match &self.nav {
+            Nav::Smart(s) => s.title().to_string(),
+            Nav::List(id) => self
+                .data
+                .list_by_id(*id)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "未知清单".to_string()),
+            Nav::Tag(name) => format!("#{name}"),
+        }
+    }
+
+    /// 智能清单的未完成计数。
+    pub fn smart_count(&self, s: SmartList) -> usize {
+        self.data.todos.iter().filter(|t| s.matches(t, self.now)).count()
+    }
+
+    /// 添加任务。标题里若含可识别的时间，会自动设为截止时间。
+    pub fn add_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.title_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        // 标题里的时间表达式会被识别为截止时间
+        let (due_at, hint) = match parse_natural(&title) {
+            Some(ts) => (
+                Some(ts),
+                Some(format!("已智能识别时间：{}", due_label(ts, self.now))),
+            ),
+            None => (None, None),
+        };
+
+        let list_id = match &self.nav {
+            Nav::List(id) => *id,
+            Nav::Smart(SmartList::Inbox) => INBOX_LIST_ID,
+            _ => INBOX_LIST_ID,
+        };
+
+        let id = self.data.next_id;
+        self.data.next_id += 1;
+        let mut todo = Todo::new(id, title, list_id, due_at, self.new_priority);
+        if let Some(ts) = due_at {
+            todo.start_at = Some(ts - 3600);
+        }
+        self.data.todos.push(todo);
+        self.data.normalize();
+        self.persist();
+
+        self.title_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.hint = hint.map(SharedString::from);
+        self.add_expanded = false;
+        self.selected = Some(id);
+        self.touch_now();
+        cx.notify();
+    }
+
+    pub fn toggle_todo(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            t.completed = !t.completed;
+            t.completed_at = if t.completed {
+                Some(Local::now().timestamp())
+            } else {
+                None
+            };
+        }
+        self.persist();
+        self.refresh_reminder(cx);
+        cx.notify();
+    }
+
+    pub fn remove_todo(&mut self, id: u64, cx: &mut Context<Self>) {
+        // 任务上的附件实体一并清掉，避免数据目录里堆孤儿文件
+        for att in self.data.take_todo_attachments(id) {
+            let _ = files::remove(&att);
+            self.expanded_attachments.retain(|x| *x != att.id);
+        }
+        self.data.remove_todo(id);
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        self.data.sync_tags();
+        self.persist();
+        cx.notify();
+    }
+
+    pub fn set_nav(&mut self, nav: Nav, cx: &mut Context<Self>) {
+        self.sync_notes(cx);
+        self.nav = nav;
+        self.selected = None;
+        self.show_new_list = false;
+        self.editing_list = None;
+        self.hint = None;
+        cx.notify();
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.view_mode = mode;
+        self.hint = None;
+        cx.notify();
+    }
+
+    pub fn set_new_priority(&mut self, p: Priority, cx: &mut Context<Self>) {
+        self.new_priority = p;
+        cx.notify();
+    }
+
+    /// 修改已存在任务的优先级。
+    pub fn set_todo_priority(&mut self, id: u64, p: Priority, cx: &mut Context<Self>) {
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            t.priority = p;
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// 修改任务所属清单。
+    pub fn set_todo_list(&mut self, id: u64, list_id: u64, cx: &mut Context<Self>) {
+        if self.data.list_by_id(list_id).is_none() {
+            return;
+        }
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            t.list_id = list_id;
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// 给任务增删标签。
+    pub fn toggle_todo_tag(&mut self, id: u64, tag: &str, cx: &mut Context<Self>) {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return;
+        }
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            if let Some(pos) = t.tags.iter().position(|x| x == tag) {
+                t.tags.remove(pos);
+            } else {
+                t.tags.push(tag.to_string());
+            }
+        }
+        self.data.sync_tags();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 新增子任务。
+    pub fn add_subtask(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.subtask_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let sub_id = self.data.next_subtask_id;
+        self.data.next_subtask_id += 1;
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            t.subtasks.push(Subtask::new(sub_id, title));
+        }
+        self.subtask_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.persist();
+        cx.notify();
+    }
+
+    /// 给任务新增标签（已存在时不重复添加）。新标签会自动出现在侧边栏。
+    pub fn add_tag(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.tag_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            if !t.tags.iter().any(|x| *x == name) {
+                t.tags.push(name.clone());
+            }
+        }
+        self.data.sync_tags();
+        self.tag_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.persist();
+        cx.notify();
+    }
+
+    pub fn toggle_subtask(&mut self, todo_id: u64, sub_id: u64, cx: &mut Context<Self>) {
+        if let Some(t) = self.data.todo_by_id_mut(todo_id) {
+            if let Some(s) = t.subtasks.iter_mut().find(|s| s.id == sub_id) {
+                s.completed = !s.completed;
+            }
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    pub fn remove_subtask(&mut self, todo_id: u64, sub_id: u64, cx: &mut Context<Self>) {
+        if let Some(t) = self.data.todo_by_id_mut(todo_id) {
+            t.subtasks.retain(|s| s.id != sub_id);
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// 把备注输入框的内容同步回当前选中的任务。
+    ///
+    /// 输入组件没有 on_change / on_blur 回调，所以每次渲染都做一次比对：
+    /// 内容有变化才写盘，这样即使直接关窗口也不会丢备注。
+    pub fn sync_notes(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else { return };
+        let text = self.notes_input.read(cx).value().to_string();
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            if t.notes != text {
+                t.notes = text;
+                self.persist();
+            }
+        }
+    }
+
+    /// 让所有输入框失去焦点。
+    ///
+    /// 输入组件在仍持有焦点时被卸载，会在原位置留下一块擦不掉的空白，
+    /// 所以在卸载输入框（关闭表单、收起详情面板）之前先把焦点移走。
+    pub fn blur_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+    }
+
+    /// 关闭详情面板（先把备注落盘，避免编辑内容随选中态一起消失）。
+    pub fn close_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_notes(cx);
+        self.blur_inputs(window, cx);
+        self.selected = None;
+        cx.notify();
+    }
+
+    /// 设置任务的开始 / 截止时间。传 None 表示清除。
+    pub fn set_todo_time(
+        &mut self,
+        id: u64,
+        start_at: Option<i64>,
+        due_at: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            t.start_at = start_at;
+            t.due_at = due_at;
+        }
+        self.touch_now();
+        self.persist();
+        self.refresh_reminder(cx);
+        cx.notify();
+    }
+
+    /// 新建清单。
+    pub fn create_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.list_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let id = self.data.next_list_id;
+        self.data.next_list_id += 1;
+        let order = self.data.lists.iter().map(|l| l.order).max().unwrap_or(0) + 1;
+        self.data.lists.push(TaskList::new(
+            id,
+            name,
+            self.new_list_color,
+            "folder".to_string(),
+            order,
+        ));
+        self.data.normalize();
+        self.persist();
+
+        self.list_name_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.show_new_list = false;
+        self.nav = Nav::List(id);
+        self.hint = None;
+        // 表单连同输入框一起卸载，先让输入框失焦，否则会留下擦不掉的空白
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 重命名清单。
+    pub fn rename_list(
+        &mut self,
+        id: u64,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(l) = self.data.lists.iter_mut().find(|l| l.id == id) {
+            l.name = name.to_string();
+        }
+        self.editing_list = None;
+        self.persist();
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 取消清单编辑 / 新建表单。
+    pub fn cancel_list_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_list = None;
+        self.show_new_list = false;
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 修改清单颜色。
+    pub fn recolor_list(&mut self, id: u64, color: u32, cx: &mut Context<Self>) {
+        if let Some(l) = self.data.lists.iter_mut().find(|l| l.id == id) {
+            l.color = color;
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// 归档 / 取消归档清单。
+    pub fn toggle_archive_list(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if id == INBOX_LIST_ID {
+            return;
+        }
+        if let Some(l) = self.data.lists.iter_mut().find(|l| l.id == id) {
+            l.archived = !l.archived;
+        }
+        if matches!(self.nav, Nav::List(n) if n == id) {
+            self.nav = Nav::Smart(SmartList::All);
+        }
+        self.editing_list = None;
+        self.persist();
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 删除清单，任务回落到收集箱。
+    pub fn delete_list(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.data.remove_list(id) {
+            self.hint = Some(SharedString::from("收集箱不可删除"));
+            cx.notify();
+            return;
+        }
+        // 清单上的附件实体一并清掉
+        for att in self.data.take_list_attachments(id) {
+            let _ = files::remove(&att);
+            self.expanded_attachments.retain(|x| *x != att.id);
+        }
+        if matches!(self.nav, Nav::List(n) if n == id) {
+            self.nav = Nav::Smart(SmartList::All);
+        }
+        self.editing_list = None;
+        self.persist();
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 删除标签。
+    pub fn delete_tag(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.data.remove_tag(name);
+        if matches!(&self.nav, Nav::Tag(n) if n == name) {
+            self.nav = Nav::Smart(SmartList::All);
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// 给标签换色。
+    pub fn recolor_tag(&mut self, name: &str, color: u32, cx: &mut Context<Self>) {
+        if let Some(t) = self.data.tags.iter_mut().find(|t| t.name == name) {
+            t.color = color;
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// 标签颜色（找不到定义时返回默认灰）。
+    pub fn tag_color(&self, name: &str) -> u32 {
+        self.data
+            .tags
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| t.color)
+            .unwrap_or(view::palette::FLAG_NONE)
+    }
+
+    /// 重新计算到期提醒文本。
+    pub fn refresh_reminder(&mut self, cx: &mut Context<Self>) {
+        let overdue: Vec<&Todo> = self.data.todos.iter().filter(|t| t.is_overdue()).collect();
+        let text = match overdue.len() {
+            0 => None,
+            1 => Some(SharedString::from(format!(
+                "「{}」已到期",
+                truncate(&overdue[0].title, 18)
+            ))),
+            n => Some(SharedString::from(format!("有 {n} 个任务已到期"))),
+        };
+        if text != self.reminder {
+            self.reminder = text;
+            cx.notify();
+        }
+    }
+
+    pub fn switch_theme(&mut self, cx: &mut Context<Self>) {
+        self.is_dark = !self.is_dark;
+        apply_apple_theme(self.is_dark, MacAccentColor::Blue, cx);
+        cx.notify();
+    }
+
+    // ── 附件 ──────────────────────────────────────────────
+
+    /// 取出某个挂载点上的全部附件（只读）。
+    pub fn attachments_of(&self, target: AttachTarget) -> &[Attachment] {
+        match target {
+            AttachTarget::List(id) => self
+                .data
+                .list_by_id(id)
+                .map(|l| l.attachments.as_slice())
+                .unwrap_or(&[]),
+            AttachTarget::Todo(id) => self
+                .data
+                .todo_by_id(id)
+                .map(|t| t.attachments.as_slice())
+                .unwrap_or(&[]),
+        }
+    }
+
+    /// 按 ID 找一个附件（清单与任务两侧共用同一个 ID 空间）。
+    pub fn find_attachment(&self, att_id: u64) -> Option<Attachment> {
+        self.data
+            .lists
+            .iter()
+            .flat_map(|l| l.attachments.iter())
+            .chain(self.data.todos.iter().flat_map(|t| t.attachments.iter()))
+            .find(|a| a.id == att_id)
+            .cloned()
+    }
+
+    /// 弹出系统对话框选文件 / 目录，选中后导入并挂到 `target` 上。
+    ///
+    /// 对话框与文件复制都跑在后台线程，不阻塞界面。
+    pub fn pick_attachment(&mut self, target: AttachTarget, dir: bool, cx: &mut Context<Self>) {
+        let title = if dir { "选择要插入的文件夹" } else { "选择要插入的文件" };
+        // 先分配 ID：即使导入失败也只是浪费一个编号，不影响正确性
+        let att_id = self.data.next_attachment_id;
+        self.data.next_attachment_id += 1;
+        let now = Local::now().timestamp();
+
+        cx.spawn(async move |this, cx| {
+            let dialog = rfd::AsyncFileDialog::new().set_title(title);
+            let picked = if dir {
+                dialog.pick_folder().await
+            } else {
+                dialog.pick_file().await
+            };
+            let Some(handle) = picked else {
+                return; // 用户取消
+            };
+            let src: PathBuf = handle.path().to_path_buf();
+
+            // 复制可能很慢（大目录），放后台线程
+            let imported = cx
+                .background_executor()
+                .spawn(async move { files::import(&src, att_id, now) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.finish_add_attachment(target, imported, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// 当前可以把附件挂到哪里：优先挂在选中的任务上，其次是当前自定义清单。
+    ///
+    /// 智能清单（所有 / 今天 / 最近 7 天 / 已完成）与标签视图没有对应的清单实体，
+    /// 这时返回 `None`，粘贴时提示用户先选一个任务或清单。
+    pub fn current_attach_target(&self) -> Option<AttachTarget> {
+        if let Some(id) = self.selected {
+            if self.data.todo_by_id(id).is_some() {
+                return Some(AttachTarget::Todo(id));
+            }
+        }
+        match self.nav {
+            Nav::List(id) => Some(AttachTarget::List(id)),
+            _ => None,
+        }
+    }
+
+    /// 把一批本地路径导入为附件（粘贴 / 拖入共用）。
+    ///
+    /// ID 先一次性分配好，复制放到后台线程，导入期间界面不会被卡住。
+    pub fn import_paths(
+        &mut self,
+        target: AttachTarget,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let now = Local::now().timestamp();
+        let first_id = self.data.next_attachment_id;
+        self.data.next_attachment_id += paths.len() as u64;
+
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| files::import(p, first_id + i as u64, now))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_add_attachments(target, results, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// 一批导入结果落地到数据里，只给一条汇总提示。
+    fn finish_add_attachments(
+        &mut self,
+        target: AttachTarget,
+        results: Vec<std::io::Result<Attachment>>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut ok = 0usize;
+        let mut last_err: Option<String> = None;
+        for result in results {
+            match result {
+                Ok(att) => {
+                    let attached = match target {
+                        AttachTarget::List(id) => self
+                            .data
+                            .lists
+                            .iter_mut()
+                            .find(|l| l.id == id)
+                            .map(|l| l.attachments.push(att))
+                            .is_some(),
+                        AttachTarget::Todo(id) => self
+                            .data
+                            .todo_by_id_mut(id)
+                            .map(|t| t.attachments.push(att))
+                            .is_some(),
+                    };
+                    if attached {
+                        ok += 1;
+                    }
+                }
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+
+        self.hint = Some(SharedString::from(match (ok, last_err) {
+            (0, Some(e)) => format!("插入附件失败：{e}"),
+            (0, None) => "插入失败：目标已不存在".to_string(),
+            (n, Some(e)) => format!("已插入 {n} 个附件，另有失败：{e}"),
+            (1, None) => "已插入 1 个附件".to_string(),
+            (n, None) => format!("已插入 {n} 个附件"),
+        }));
+        self.data.normalize();
+        self.persist();
+        cx.notify();
+    }
+
+    /// Ctrl+V：剪贴板里是文件 / 目录时导入为附件。
+    ///
+    /// 剪贴板里只有文本时什么都不做，文本粘贴照常交给输入框。
+    pub fn paste_attachments(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = item
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(p) => Some(p.paths().to_vec()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+
+        let Some(target) = self.current_attach_target() else {
+            self.hint = Some(SharedString::from(
+                "请先选中一个任务，或进入一个自定义清单，再粘贴附件",
+            ));
+            cx.notify();
+            return;
+        };
+        self.import_paths(target, paths, cx);
+    }
+
+    /// 系统文件被拖进附件区时调用。
+    pub fn drop_attachments(
+        &mut self,
+        target: AttachTarget,
+        paths: &ExternalPaths,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_paths(target, paths.paths().to_vec(), cx);
+    }
+
+    /// 导入结果落地到数据里。导入失败时把原因写进提示条。
+    fn finish_add_attachment(
+        &mut self,
+        target: AttachTarget,
+        result: std::io::Result<Attachment>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(att) => {
+                let name = att.name.clone();
+                let attached = match target {
+                    AttachTarget::List(id) => self
+                        .data
+                        .lists
+                        .iter_mut()
+                        .find(|l| l.id == id)
+                        .map(|l| l.attachments.push(att))
+                        .is_some(),
+                    AttachTarget::Todo(id) => self
+                        .data
+                        .todo_by_id_mut(id)
+                        .map(|t| t.attachments.push(att))
+                        .is_some(),
+                };
+                self.hint = Some(SharedString::from(if attached {
+                    format!("已插入「{name}」")
+                } else {
+                    "插入失败：目标已不存在".to_string()
+                }));
+            }
+            Err(e) => {
+                self.hint = Some(SharedString::from(format!("插入附件失败：{e}")));
+            }
+        }
+        self.data.normalize();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 移除附件：同时删掉磁盘上的副本。
+    pub fn remove_attachment(&mut self, target: AttachTarget, att_id: u64, cx: &mut Context<Self>) {
+        let removed = match target {
+            AttachTarget::List(id) => self
+                .data
+                .lists
+                .iter_mut()
+                .find(|l| l.id == id)
+                .and_then(|l| {
+                    let pos = l.attachments.iter().position(|a| a.id == att_id)?;
+                    Some(l.attachments.remove(pos))
+                }),
+            AttachTarget::Todo(id) => self.data.todo_by_id_mut(id).and_then(|t| {
+                let pos = t.attachments.iter().position(|a| a.id == att_id)?;
+                Some(t.attachments.remove(pos))
+            }),
+        };
+        let Some(att) = removed else { return };
+
+        if let Err(e) = files::remove(&att) {
+            self.hint = Some(SharedString::from(format!("删除附件文件失败：{e}")));
+        }
+        self.expanded_attachments.retain(|id| *id != att_id);
+        self.data.normalize();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 展开 / 收起目录型附件。
+    pub fn toggle_attachment(&mut self, att_id: u64, cx: &mut Context<Self>) {
+        if let Some(pos) = self.expanded_attachments.iter().position(|x| *x == att_id) {
+            self.expanded_attachments.remove(pos);
+        } else {
+            self.expanded_attachments.push(att_id);
+        }
+        cx.notify();
+    }
+
+    pub fn is_attachment_expanded(&self, att_id: u64) -> bool {
+        self.expanded_attachments.contains(&att_id)
+    }
+
+    /// 用系统默认程序打开附件。
+    pub fn open_attachment(&mut self, att_id: u64, cx: &mut Context<Self>) {
+        let Some(att) = self.find_attachment(att_id) else {
+            return;
+        };
+        if !att.exists() {
+            self.hint = Some(SharedString::from(format!(
+                "「{}」已不在磁盘上",
+                att.name
+            )));
+            cx.notify();
+            return;
+        }
+        if let Err(e) = files::open_with_system(&att.path()) {
+            self.hint = Some(SharedString::from(format!("打开失败：{e}")));
+        }
+        cx.notify();
+    }
+
+    /// 选中任务时把它的备注同步进输入框。
+    pub fn select_todo(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        // 先把上一个任务的备注落盘，否则输入框被覆盖后就找不回来了
+        self.sync_notes(cx);
+        // 详情面板会整体重建成另一个任务的表单，带着焦点的输入框必须先失焦
+        self.blur_inputs(window, cx);
+        self.selected = id;
+        if let Some(id) = id {
+            let notes = self
+                .data
+                .todo_by_id(id)
+                .map(|t| t.notes.clone())
+                .unwrap_or_default();
+            self.notes_input
+                .update(cx, |state, cx| state.set_value(notes, window, cx));
+        }
+        cx.notify();
+    }
+}
+
+impl Render for TodoApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 输入组件没有变更回调，渲染时顺手把备注写回任务
+        self.sync_notes(cx);
+        let pal = if self.is_dark {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
+
+        // 标题栏必须真的渲染出来：窗口用的是自绘标题栏（appears_transparent），
+        // 只设置 WindowOptions 而不渲染 TitleBar 元素的话，系统标题栏被隐藏后
+        // 就再也没有最小化 / 最大化 / 关闭按钮了。
+        let title_bar = TitleBar::new().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .size(px(18.0))
+                        .rounded_full()
+                        .bg(pal.brand)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .child("T"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_secondary)
+                        .child("Todo不烦"),
+                ),
+        );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family(view::palette::UI_FONT)
+            .bg(pal.window_bg)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        let title_focused =
+                            this.title_input.read(cx).focus_handle(cx).is_focused(window);
+                        let sub_focused = this
+                            .subtask_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        let list_focused = this
+                            .list_name_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        let tag_focused =
+                            this.tag_input.read(cx).focus_handle(cx).is_focused(window);
+                        if title_focused {
+                            this.add_todo(window, cx);
+                        } else if sub_focused {
+                            if let Some(id) = this.selected {
+                                this.add_subtask(id, window, cx);
+                            }
+                        } else if tag_focused {
+                            if let Some(id) = this.selected {
+                                this.add_tag(id, window, cx);
+                            }
+                        } else if list_focused {
+                            this.create_list(window, cx);
+                        }
+                    }
+                    "escape" => {
+                        this.close_detail(window, cx);
+                        this.add_expanded = false;
+                        this.show_new_list = false;
+                        this.editing_list = None;
+                        cx.notify();
+                    }
+                    // Ctrl+V：剪贴板里是文件 / 目录时导入为附件。
+                    // 纯文本不受影响，照常由输入框处理。
+                    "v" if event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => {
+                        this.paste_attachments(cx);
+                    }
+                    _ => {}
+                }
+            }))
+            .child(title_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .child(view::rail::render(self, &pal, cx))
+                    .when(!self.sidebar_collapsed, |d| {
+                        d.child(view::sidebar::render(self, &pal, cx))
+                    })
+                    .child(view::main_area::render(self, &pal, cx))
+                    .when(self.view_mode == ViewMode::Tasks, |d| {
+                        d.child(view::detail::render(self, &pal, cx))
+                    }),
+            )
+    }
+}
+
+fn main() {
+    // 解析启动参数。解析失败不阻断启动：降级为默认行为并把原因显示在提示条里。
+    let (args, parse_error) = match cli::parse(std::env::args().skip(1)) {
+        Ok(args) => (args, None),
+        Err(e) => (LaunchArgs::default(), Some(e)),
+    };
+    if let Some(path) = &args.data {
+        model::set_data_path(path);
+    }
+    let startup_hint: Option<SharedString> = if args.help {
+        Some(SharedString::from(cli::USAGE))
+    } else if let Some(e) = parse_error {
+        Some(SharedString::from(format!("启动参数无效：{e}")))
+    } else {
+        args.view
+            .map(|v| SharedString::from(format!("已按启动参数进入「{}」视图", v.label())))
+    };
+
+    application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            init(cx);
+            apply_apple_theme(args.dark, MacAccentColor::Blue, cx);
+            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+            let mut titlebar = TitleBar::title_bar_options();
+            titlebar.title = Some("Todo不烦".into());
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(1040.0), px(620.0))),
+                window_background: WindowBackgroundAppearance::Opaque,
+                titlebar: Some(titlebar),
+                app_id: Some("dida-todo".into()),
+                focus: true,
+                show: true,
+                ..TitleBar::window_options()
+            };
+            open_window(options, cx, |window, cx| {
+                let view = cx.new(|cx| TodoApp::new(window, cx, &args));
+                if let Some(hint) = startup_hint {
+                    view.update(cx, |this, cx| {
+                        this.hint = Some(hint);
+                        cx.notify();
+                    });
+                }
+                let ticker = view.clone();
+                // 每 30 秒刷新一次时间缓存与到期提醒。
+                window
+                    .spawn(cx, async move |cx: &mut AsyncWindowContext| {
+                        loop {
+                            cx.background_executor()
+                                .timer(StdDuration::from_secs(30))
+                                .await;
+                            let _ = ticker.update_in(cx, |this, _win, cx| {
+                                this.touch_now();
+                                this.refresh_reminder(cx);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                view
+            })
+            .expect("无法创建窗口");
+            cx.activate(true);
+        });
+}

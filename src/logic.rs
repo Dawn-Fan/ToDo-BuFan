@@ -1,0 +1,483 @@
+//! 界面无关的应用逻辑：导航筛选、分组排序、时间格式化。
+//!
+//! 抽出来是为了能在不启动 GPUI 的情况下做单元测试（`dida-core-test`）。
+
+use chrono::{DateTime, Datelike, Local};
+
+use crate::model::{INBOX_LIST_ID, Todo};
+
+/// 智能清单：按时间或状态自动筛选，无需用户维护。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmartList {
+    All,
+    Today,
+    Next7Days,
+    Inbox,
+    Done,
+}
+
+impl SmartList {
+    pub fn title(self) -> &'static str {
+        match self {
+            SmartList::All => "所有",
+            SmartList::Today => "今天",
+            SmartList::Next7Days => "最近 7 天",
+            SmartList::Inbox => "收集箱",
+            SmartList::Done => "已完成",
+        }
+    }
+
+    pub fn all() -> [SmartList; 5] {
+        [
+            SmartList::All,
+            SmartList::Today,
+            SmartList::Next7Days,
+            SmartList::Inbox,
+            SmartList::Done,
+        ]
+    }
+
+    /// 导航图标名（kebab-case），由界面层映射为具体图标。
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            SmartList::All => "list-todo",
+            SmartList::Today => "calendar-days",
+            SmartList::Next7Days => "calendar-range",
+            SmartList::Inbox => "inbox",
+            SmartList::Done => "circle-check",
+        }
+    }
+
+    /// 命令行里使用的短名。
+    pub fn key(self) -> &'static str {
+        match self {
+            SmartList::All => "all",
+            SmartList::Today => "today",
+            SmartList::Next7Days => "next7",
+            SmartList::Inbox => "inbox",
+            SmartList::Done => "done",
+        }
+    }
+
+    /// 按短名反查智能清单；未知名称返回 `None`。
+    pub fn from_name(name: &str) -> Option<SmartList> {
+        let name = name.trim().to_ascii_lowercase();
+        Self::all().into_iter().find(|s| s.key() == name)
+    }
+
+    /// 判断任务是否属于该智能清单。`now` 为当前时间戳，便于测试。
+    pub fn matches(self, t: &Todo, now: i64) -> bool {
+        match self {
+            SmartList::All => !t.completed,
+            SmartList::Today => {
+                if t.completed {
+                    return false;
+                }
+                match t.due_at {
+                    // 今天及之前逾期未完成的都算
+                    Some(ts) => ts < start_of_day(now) + 86400,
+                    None => false,
+                }
+            }
+            SmartList::Next7Days => {
+                if t.completed {
+                    return false;
+                }
+                match t.due_at {
+                    Some(ts) => {
+                        let from = start_of_day(now);
+                        ts >= from && ts < from + 7 * 86400
+                    }
+                    None => false,
+                }
+            }
+            SmartList::Inbox => t.list_id == INBOX_LIST_ID && !t.completed,
+            SmartList::Done => t.completed,
+        }
+    }
+}
+
+/// 当天 00:00:00 的时间戳（本地时区）。
+pub fn start_of_day(ts: i64) -> i64 {
+    let Some(dt) = DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&Local)) else {
+        return ts;
+    };
+    dt.date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|nd| nd.and_local_timezone(Local).single())
+        .map(|d| d.timestamp())
+        .unwrap_or(ts)
+}
+
+/// 列表分组：按截止时间把任务归入不同区块。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    Overdue,
+    Today,
+    Tomorrow,
+    Next7,
+    Later,
+    NoDate,
+    Done,
+}
+
+impl Group {
+    pub fn title(self) -> &'static str {
+        match self {
+            Group::Overdue => "已过期",
+            Group::Today => "今天",
+            Group::Tomorrow => "明天",
+            Group::Next7 => "最近 7 天",
+            Group::Later => "以后",
+            Group::NoDate => "无日期",
+            Group::Done => "已完成",
+        }
+    }
+
+    pub fn all() -> [Group; 7] {
+        [
+            Group::Overdue,
+            Group::Today,
+            Group::Tomorrow,
+            Group::Next7,
+            Group::Later,
+            Group::NoDate,
+            Group::Done,
+        ]
+    }
+}
+
+/// 依据截止时间判断任务所属分组。
+pub fn group_of(t: &Todo, now: i64) -> Group {
+    if t.completed {
+        return Group::Done;
+    }
+    let Some(ts) = t.due_at else {
+        return Group::NoDate;
+    };
+    let Some(dt) = DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&Local)) else {
+        return Group::NoDate;
+    };
+    let today = DateTime::from_timestamp(now, 0)
+        .map(|d| d.with_timezone(&Local).date_naive())
+        .unwrap_or_else(|| Local::now().date_naive());
+    let date = dt.date_naive();
+    if date < today {
+        Group::Overdue
+    } else if date == today {
+        Group::Today
+    } else if Some(date) == today.succ_opt() {
+        Group::Tomorrow
+    } else if date <= today + chrono::Duration::days(7) {
+        Group::Next7
+    } else {
+        Group::Later
+    }
+}
+
+/// 把时间戳格式化成「今天 10:00」这类贴近滴答清单的写法。
+pub fn due_label(ts: i64, now: i64) -> String {
+    let Some(dt) = DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&Local)) else {
+        return String::new();
+    };
+    let today = DateTime::from_timestamp(now, 0)
+        .map(|d| d.with_timezone(&Local).date_naive())
+        .unwrap_or_else(|| Local::now().date_naive());
+    let date = dt.date_naive();
+    let day = if date == today {
+        "今天".to_string()
+    } else if Some(date) == today.succ_opt() {
+        "明天".to_string()
+    } else if Some(date) == today.pred_opt() {
+        "昨天".to_string()
+    } else if date.year() == today.year() {
+        dt.format("%m月%d日").to_string()
+    } else {
+        dt.format("%Y年%m月%d日").to_string()
+    };
+    format!("{} {}", day, dt.format("%H:%M"))
+}
+
+/// 截断过长文本并加省略号（按字符计，不切断多字节字符）。
+pub fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max_chars).collect();
+    format!("{head}…")
+}
+
+/// 排序：先按分组，再按优先级、截止时间、ID，保证结果稳定。
+pub fn sort_todos(todos: &mut [&Todo], now: i64) {
+    todos.sort_by(|a, b| {
+        group_of(a, now)
+            .cmp(&group_of(b, now))
+            .then(a.priority.cmp(&b.priority))
+            .then(a.due_at.cmp(&b.due_at))
+            .then(a.id.cmp(&b.id))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Priority, parse_due};
+
+    fn ts(text: &str) -> i64 {
+        parse_due(text).expect("测试用时间应可解析")
+    }
+
+    fn todo(id: u64, due: Option<i64>, completed: bool) -> Todo {
+        let mut t = Todo::new(id, format!("任务{id}"), INBOX_LIST_ID, due, Priority::None);
+        t.completed = completed;
+        t
+    }
+
+    #[test]
+    fn smart_list_key_roundtrip() {
+        for s in SmartList::all() {
+            assert_eq!(
+                SmartList::from_name(s.key()),
+                Some(s),
+                "短名应能反查回自身：{}",
+                s.key()
+            );
+        }
+    }
+
+    #[test]
+    fn smart_list_from_name_is_case_insensitive() {
+        assert_eq!(SmartList::from_name(" TODAY "), Some(SmartList::Today));
+        assert_eq!(SmartList::from_name("Next7"), Some(SmartList::Next7Days));
+    }
+
+    #[test]
+    fn smart_list_from_name_rejects_unknown() {
+        assert_eq!(SmartList::from_name("kanban"), None);
+        assert_eq!(SmartList::from_name(""), None);
+    }
+
+    #[test]
+    fn start_of_day_is_midnight() {
+        let t = ts("2026-12-17 15:30");
+        let d = start_of_day(t);
+        let dt = DateTime::from_timestamp(d, 0).unwrap().with_timezone(&Local);
+        assert_eq!(dt.format("%H:%M:%S").to_string(), "00:00:00");
+    }
+
+    #[test]
+    fn start_of_day_is_idempotent() {
+        let t = ts("2026-12-17 15:30");
+        let once = start_of_day(t);
+        assert_eq!(start_of_day(once), once, "对当天零点再取一次应不变");
+    }
+
+    #[test]
+    fn start_of_day_handles_bad_timestamp() {
+        assert_eq!(start_of_day(i64::MAX), i64::MAX, "非法时间戳应原样返回");
+    }
+
+    #[test]
+    fn smart_all_excludes_completed() {
+        let now = ts("2026-12-17 10:00");
+        assert!(SmartList::All.matches(&todo(1, None, false), now));
+        assert!(!SmartList::All.matches(&todo(2, None, true), now));
+    }
+
+    #[test]
+    fn smart_today_includes_overdue_and_today() {
+        let now = ts("2026-12-17 10:00");
+        assert!(
+            SmartList::Today.matches(&todo(1, Some(ts("2026-12-16 09:00")), false), now),
+            "逾期任务应出现在今天"
+        );
+        assert!(SmartList::Today.matches(&todo(2, Some(ts("2026-12-17 20:00")), false), now));
+        assert!(
+            !SmartList::Today.matches(&todo(3, Some(ts("2026-12-18 09:00")), false), now),
+            "明天的不算今天"
+        );
+        assert!(!SmartList::Today.matches(&todo(4, None, false), now), "无日期不算今天");
+    }
+
+    #[test]
+    fn smart_today_excludes_completed() {
+        let now = ts("2026-12-17 10:00");
+        assert!(!SmartList::Today.matches(&todo(1, Some(ts("2026-12-17 09:00")), true), now));
+    }
+
+    #[test]
+    fn smart_next7_window() {
+        let now = ts("2026-12-17 10:00");
+        assert!(SmartList::Next7Days.matches(&todo(1, Some(ts("2026-12-17 09:00")), false), now));
+        assert!(SmartList::Next7Days.matches(&todo(2, Some(ts("2026-12-23 09:00")), false), now));
+        assert!(
+            !SmartList::Next7Days.matches(&todo(3, Some(ts("2026-12-25 09:00")), false), now),
+            "超出 7 天的不算"
+        );
+        assert!(
+            !SmartList::Next7Days.matches(&todo(4, Some(ts("2026-12-16 09:00")), false), now),
+            "过去的不算最近 7 天"
+        );
+    }
+
+    #[test]
+    fn smart_inbox_only_inbox_open_tasks() {
+        let now = ts("2026-12-17 10:00");
+        let mut other = todo(2, None, false);
+        other.list_id = 99;
+        assert!(SmartList::Inbox.matches(&todo(1, None, false), now));
+        assert!(!SmartList::Inbox.matches(&other, now), "非收集箱任务不算");
+        assert!(!SmartList::Inbox.matches(&todo(3, None, true), now), "已完成不算");
+    }
+
+    #[test]
+    fn smart_done_only_completed() {
+        let now = ts("2026-12-17 10:00");
+        assert!(SmartList::Done.matches(&todo(1, None, true), now));
+        assert!(!SmartList::Done.matches(&todo(2, None, false), now));
+    }
+
+    #[test]
+    fn group_of_completed_goes_to_done() {
+        let now = ts("2026-12-17 10:00");
+        assert_eq!(group_of(&todo(1, Some(ts("2026-12-16 09:00")), true), now), Group::Done);
+    }
+
+    #[test]
+    fn group_of_time_buckets() {
+        let now = ts("2026-12-17 10:00");
+        assert_eq!(group_of(&todo(1, Some(ts("2026-12-16 09:00")), false), now), Group::Overdue);
+        assert_eq!(group_of(&todo(2, Some(ts("2026-12-17 20:00")), false), now), Group::Today);
+        assert_eq!(group_of(&todo(3, Some(ts("2026-12-18 09:00")), false), now), Group::Tomorrow);
+        assert_eq!(group_of(&todo(4, Some(ts("2026-12-22 09:00")), false), now), Group::Next7);
+        assert_eq!(group_of(&todo(5, Some(ts("2027-02-01 09:00")), false), now), Group::Later);
+        assert_eq!(group_of(&todo(6, None, false), now), Group::NoDate);
+    }
+
+    #[test]
+    fn group_of_next7_boundary() {
+        let now = ts("2026-12-17 10:00");
+        // 恰好第 7 天
+        assert_eq!(group_of(&todo(1, Some(ts("2026-12-24 23:00")), false), now), Group::Next7);
+        // 第 8 天
+        assert_eq!(group_of(&todo(2, Some(ts("2026-12-25 09:00")), false), now), Group::Later);
+    }
+
+    #[test]
+    fn group_order_is_overdue_first() {
+        let mut v = vec![Group::Done, Group::NoDate, Group::Overdue, Group::Today];
+        v.sort();
+        assert_eq!(v[0], Group::Overdue);
+        assert_eq!(v[3], Group::Done);
+    }
+
+    #[test]
+    fn due_label_relative_days() {
+        let now = ts("2026-12-17 10:00");
+        assert_eq!(due_label(ts("2026-12-17 15:30"), now), "今天 15:30");
+        assert_eq!(due_label(ts("2026-12-18 09:00"), now), "明天 09:00");
+        assert_eq!(due_label(ts("2026-12-16 09:00"), now), "昨天 09:00");
+    }
+
+    #[test]
+    fn due_label_same_year_uses_month_day() {
+        let now = ts("2026-12-17 10:00");
+        assert_eq!(due_label(ts("2026-12-25 09:00"), now), "12月25日 09:00");
+    }
+
+    #[test]
+    fn due_label_other_year_uses_full_date() {
+        let now = ts("2026-12-17 10:00");
+        assert_eq!(due_label(ts("2027-01-05 09:00"), now), "2027年01月05日 09:00");
+    }
+
+    #[test]
+    fn due_label_handles_bad_timestamp() {
+        assert_eq!(due_label(i64::MAX, 0), "", "非法时间戳应返回空串");
+    }
+
+    #[test]
+    fn truncate_short_string_unchanged() {
+        assert_eq!(truncate("短文本", 10), "短文本");
+        assert_eq!(truncate("", 5), "");
+    }
+
+    #[test]
+    fn truncate_long_string_adds_ellipsis() {
+        assert_eq!(truncate("一二三四五六七八九十", 5), "一二三四五…");
+    }
+
+    #[test]
+    fn truncate_counts_chars_not_bytes() {
+        // 每个中文字符 3 字节，按字节截断会切坏 UTF-8
+        let s = "中文测试任务名称";
+        let out = truncate(s, 4);
+        assert_eq!(out, "中文测试…");
+        assert_eq!(out.chars().count(), 5);
+    }
+
+    #[test]
+    fn truncate_does_not_split_emoji() {
+        let s = "🎉🎊🎈🎁🎂🎃";
+        let out = truncate(s, 3);
+        assert_eq!(out, "🎉🎊🎈…");
+    }
+
+    #[test]
+    fn sort_puts_overdue_first_then_priority() {
+        let now = ts("2026-12-17 10:00");
+        let mut low = todo(1, Some(ts("2026-12-17 20:00")), false);
+        low.priority = Priority::Low;
+        let mut high = todo(2, Some(ts("2026-12-17 21:00")), false);
+        high.priority = Priority::High;
+        let overdue = todo(3, Some(ts("2026-12-10 09:00")), false);
+        let no_date = todo(4, None, false);
+
+        let mut v = vec![&no_date, &low, &overdue, &high];
+        sort_todos(&mut v, now);
+
+        assert_eq!(v[0].id, 3, "逾期应排最前");
+        assert_eq!(v[1].id, 2, "同组内高优先级在前");
+        assert_eq!(v[2].id, 1);
+        assert_eq!(v[3].id, 4, "无日期沉底");
+    }
+
+    #[test]
+    fn sort_is_stable_for_equal_keys() {
+        let now = ts("2026-12-17 10:00");
+        let a = todo(1, None, false);
+        let b = todo(2, None, false);
+        let mut v = vec![&b, &a];
+        sort_todos(&mut v, now);
+        assert_eq!(v[0].id, 1, "同条件下按 ID 升序，结果稳定");
+        assert_eq!(v[1].id, 2);
+    }
+
+    #[test]
+    fn sort_puts_completed_last() {
+        let now = ts("2026-12-17 10:00");
+        let open = todo(1, Some(ts("2026-12-20 09:00")), false);
+        let done = todo(2, Some(ts("2026-12-20 09:00")), true);
+        let mut v = vec![&done, &open];
+        sort_todos(&mut v, now);
+        assert_eq!(v[0].id, 1, "未完成应排在已完成之前");
+    }
+
+    #[test]
+    fn smart_list_titles_are_distinct() {
+        let titles: Vec<_> = SmartList::all().into_iter().map(|s| s.title()).collect();
+        let mut sorted = titles.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), titles.len(), "智能清单标题不应重复");
+    }
+
+    #[test]
+    fn group_titles_are_distinct() {
+        let titles: Vec<_> = Group::all().into_iter().map(|g| g.title()).collect();
+        let mut sorted = titles.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), titles.len(), "分组标题不应重复");
+    }
+}

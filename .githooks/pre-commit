@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# pre-commit 钩子：提交前自动跑核心逻辑单元测试，防止带病提交。
+# 可用环境变量 SKIP_TESTS=1 临时跳过（仅限紧急情况）。
+set -euo pipefail
+
+if [[ "${SKIP_TESTS:-0}" == "1" ]]; then
+  echo "[pre-commit] 已按 SKIP_TESTS=1 跳过测试。" >&2
+  exit 0
+fi
+
+repo="$(git rev-parse --show-toplevel)"
+workspace="$(cd "$repo/.." && pwd)"
+tc="$workspace/.toolchain"
+test_proj="$workspace/dida-core-test"
+
+# 没有沙盒工具链或测试工程时（如 CI 或他人克隆）跳过，避免阻塞提交
+if [[ ! -x "$tc/cargo/bin/cargo.exe" || ! -d "$test_proj" ]]; then
+  echo "[pre-commit] 未找到沙盒工具链或测试工程，跳过测试。" >&2
+  exit 0
+fi
+
+export RUSTUP_HOME="$tc/rustup"
+export CARGO_HOME="$tc/cargo"
+export PATH="$tc/mingw-tools/mingw64/bin:$CARGO_HOME/bin:$PATH"
+
+echo "[pre-commit] 运行核心逻辑单元测试…" >&2
+cd "$test_proj"
+# 日志写在仓库内（已被 .gitignore 忽略），避免依赖系统临时目录
+log="$repo/.pre-commit-test.log"
+if ! cargo +stable-x86_64-pc-windows-gnu test --target x86_64-pc-windows-gnu --color never >"$log" 2>&1; then
+  grep -E "^(error|test .* FAILED|failures:|test result:)" "$log" | tail -20 >&2 || true
+  echo "✗ [pre-commit] 单元测试未通过，提交被拒绝。完整日志：$log" >&2
+  exit 1
+fi
+grep -E "^test result:" "$log" >&2 || true

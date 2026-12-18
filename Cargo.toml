@@ -1,0 +1,28 @@
+[package]
+name = "dida-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "A minimal Dida365-style todo app built with Rust, GPUI and Apple HIG components"
+
+[dependencies]
+# Apple HIG 组件库（整套 macOS 风格控件），底层基于跨平台的 gpui-kit
+gpui-apple-hig = { git = "https://github.com/lavs9/hig-gpui", branch = "main" }
+
+# gpui-kit 提供 application()/init()/open_window()/resources 等入口
+gpui-kit = "0.7.3"
+
+# 序列化与本地 JSON 持久化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# 截止时间解析与本地时间处理（新版 chrono 默认提供本地时钟）
+chrono = { version = "0.4", features = ["serde"] }
+
+# 用户配置目录（按平台定位数据文件）
+dirs = "5"
+
+# 中文自然语言时间的正则解析
+regex = "1"
+
+# 原生文件 / 目录选择对话框（Windows 走 Shell API，无需 GTK）
+rfd = { version = "0.18.0", default-features = false }
