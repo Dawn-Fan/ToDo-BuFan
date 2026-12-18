@@ -166,6 +166,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         );
 
     let filters = filter_bar(app, pal, cx);
+    let hint = hint_bar(app, pal);
 
     if rows.is_empty() {
         let reason = crate::gantt::empty_reason(in_window, total_dated, any_dated_at_all);
@@ -176,6 +177,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .flex_col()
             .child(toolbar)
             .child(filters)
+            .when_some(hint, |d, h| d.child(h))
             .child(empty_state(IconName::ChartGantt, reason.message(), pal))
             .into_any_element();
     }
@@ -363,6 +365,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .flex_col()
         .child(toolbar)
         .child(filters)
+        .when_some(hint, |d, h| d.child(h))
         .child(
             div()
                 .flex_1()
@@ -504,6 +507,31 @@ fn group_label(text: &'static str, pal: &Palette) -> impl IntoElement {
         .text_color(pal.text_quaternary)
         .flex_none()
         .child(text)
+}
+
+/// 提示条。跳日期的成功/失败反馈要能在甘特图里看到——`hint` 原本只在任务列表
+/// 视图渲染，导致在甘特图里操作时反馈完全不可见。
+fn hint_bar(app: &TodoApp, pal: &Palette) -> Option<impl IntoElement> {
+    app.hint.clone().map(|text| {
+        div()
+            .h(px(30.0))
+            .flex_none()
+            .px(px(20.0))
+            .flex()
+            .items_center()
+            .bg(pal.brand_soft)
+            .border_b_1()
+            .border_color(pal.separator)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.brand)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(text),
+            )
+    })
 }
 
 /// 甘特图自带的筛选行。状态只在内存，不写数据文件。
