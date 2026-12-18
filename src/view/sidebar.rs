@@ -25,6 +25,22 @@ fn nav_row(
     cx: &mut Context<TodoApp>,
     on_click: impl Fn(&mut TodoApp, &mut Window, &mut Context<TodoApp>) + 'static,
 ) -> impl IntoElement {
+    nav_row_with_count_color(id, icon, icon_color, label, count, active, false, pal, cx, on_click)
+}
+
+/// 可把计数渲染成警示色的导航行（用于「已过期」）。
+fn nav_row_with_count_color(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    icon_color: Hsla,
+    label: String,
+    count: usize,
+    active: bool,
+    danger_count: bool,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+    on_click: impl Fn(&mut TodoApp, &mut Window, &mut Context<TodoApp>) + 'static,
+) -> impl IntoElement {
     div()
         .id(id)
         .w_full()
@@ -71,7 +87,18 @@ fn nav_row(
             d.child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(if active { pal.brand } else { pal.text_tertiary })
+                    .font_weight(if danger_count {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        pal.brand
+                    } else if danger_count {
+                        pal.danger
+                    } else {
+                        pal.text_tertiary
+                    })
                     .child(count.to_string()),
             )
         })
@@ -160,13 +187,19 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .gap(px(1.0))
             .children(SmartList::all().into_iter().map(|s| {
                 let count = app.smart_count(s);
-                nav_row(
+                nav_row_with_count_color(
                     ("smart", s as usize),
                     icon_for_name(s.icon_name()),
-                    pal.text_secondary,
+                    if s == SmartList::Overdue {
+                        pal.danger
+                    } else {
+                        pal.text_secondary
+                    },
                     s.title().to_string(),
                     count,
                     app.nav == Nav::Smart(s),
+                    // 已过期用红色计数，取代原来的顶部横幅
+                    s == SmartList::Overdue,
                     pal,
                     cx,
                     move |this, _, cx| this.set_nav(Nav::Smart(s), cx),

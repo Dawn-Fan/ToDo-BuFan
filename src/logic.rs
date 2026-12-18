@@ -11,6 +11,7 @@ use crate::model::{INBOX_LIST_ID, Todo};
 pub enum SmartList {
     All,
     Today,
+    Overdue,
     Next7Days,
     Inbox,
     Done,
@@ -21,16 +22,18 @@ impl SmartList {
         match self {
             SmartList::All => "所有",
             SmartList::Today => "今天",
+            SmartList::Overdue => "已过期",
             SmartList::Next7Days => "最近 7 天",
             SmartList::Inbox => "收集箱",
             SmartList::Done => "已完成",
         }
     }
 
-    pub fn all() -> [SmartList; 5] {
+    pub fn all() -> [SmartList; 6] {
         [
             SmartList::All,
             SmartList::Today,
+            SmartList::Overdue,
             SmartList::Next7Days,
             SmartList::Inbox,
             SmartList::Done,
@@ -42,6 +45,7 @@ impl SmartList {
         match self {
             SmartList::All => "list-todo",
             SmartList::Today => "calendar-days",
+            SmartList::Overdue => "triangle-alert",
             SmartList::Next7Days => "calendar-range",
             SmartList::Inbox => "inbox",
             SmartList::Done => "circle-check",
@@ -53,22 +57,35 @@ impl SmartList {
         match self {
             SmartList::All => "all",
             SmartList::Today => "today",
+            SmartList::Overdue => "overdue",
             SmartList::Next7Days => "next7",
             SmartList::Inbox => "inbox",
             SmartList::Done => "done",
         }
     }
 
-    /// 按短名反查智能清单；未知名称返回 `None`。
+    /// 按短名反查智能清单；接受英文短名与中文别名，未知名称返回 `None`。
     pub fn from_name(name: &str) -> Option<SmartList> {
-        let name = name.trim().to_ascii_lowercase();
-        Self::all().into_iter().find(|s| s.key() == name)
+        let raw = name.trim();
+        let lower = raw.to_ascii_lowercase();
+        // 中文别名：用户更可能直接打「已过期」而不是 overdue
+        match raw {
+            "所有" => return Some(SmartList::All),
+            "今天" => return Some(SmartList::Today),
+            "已过期" | "过期" | "逾期" => return Some(SmartList::Overdue),
+            "最近7天" | "最近 7 天" | "未来7天" => return Some(SmartList::Next7Days),
+            "收集箱" => return Some(SmartList::Inbox),
+            "已完成" => return Some(SmartList::Done),
+            _ => {}
+        }
+        Self::all().into_iter().find(|s| s.key() == lower)
     }
 
     /// 判断任务是否属于该智能清单。`now` 为当前时间戳，便于测试。
     pub fn matches(self, t: &Todo, now: i64) -> bool {
         match self {
             SmartList::All => !t.completed,
+            SmartList::Overdue => group_of(t, now) == Group::Overdue,
             SmartList::Today => {
                 if t.completed {
                     return false;
@@ -231,6 +248,82 @@ mod tests {
         let mut t = Todo::new(id, format!("任务{id}"), INBOX_LIST_ID, due, Priority::None);
         t.completed = completed;
         t
+    }
+
+    #[test]
+    fn overdue_list_uses_calendar_day_boundary() {
+        let now = ts("2026-12-17 21:00");
+        // 昨天到期 → 已过期
+        let yest = todo(1, Some(ts("2026-12-16 23:00")), false);
+        // 今天很晚到期 → 仍算今天，不算已过期（与列表分组口径一致）
+        let today_late = todo(2, Some(ts("2026-12-17 23:30")), false);
+        // 今天零点到期，时刻上已过，但日期没过 → 不算已过期
+        let today_early = todo(3, Some(ts("2026-12-17 00:30")), false);
+        // 明天 → 不算
+        let tomorrow = todo(4, Some(ts("2026-12-18 09:00")), false);
+        // 已完成即使日期已过也不算
+        let done_old = todo(5, Some(ts("2026-12-10 09:00")), true);
+        // 无截止时间 → 不算
+        let nodue = todo(6, None, false);
+
+        let all = [&yest, &today_late, &today_early, &tomorrow, &done_old, &nodue];
+        let overdue: Vec<u64> = all
+            .iter()
+            .copied()
+            .filter(|t| SmartList::Overdue.matches(t, now))
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(overdue, vec![1], "只有日期真正过去的才算已过期");
+    }
+
+    #[test]
+    fn overdue_count_matches_group() {
+        // 侧边栏计数必须和任务列表的「已过期」分组数量一致，否则看起来像坏了
+        let now = ts("2026-12-17 21:00");
+        let items = [
+            todo(1, Some(ts("2026-12-15 09:00")), false),
+            todo(2, Some(ts("2026-12-17 08:00")), false),
+            todo(3, Some(ts("2026-12-16 18:00")), false),
+            todo(4, Some(ts("2026-12-16 12:00")), true),
+        ];
+        let by_list: Vec<u64> = items
+            .iter()
+            .filter(|t| SmartList::Overdue.matches(t, now))
+            .map(|t| t.id)
+            .collect();
+        let by_group: Vec<u64> = items
+            .iter()
+            .filter(|t| group_of(t, now) == Group::Overdue)
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(by_list, by_group, "两种口径必须给出同一批任务");
+        assert_eq!(by_list, vec![1, 3]);
+    }
+
+    #[test]
+    fn overdue_list_sorts_most_overdue_first() {
+        let now = ts("2026-12-17 21:00");
+        let a = todo(1, Some(ts("2026-12-16 23:00")), false);
+        let b = todo(2, Some(ts("2026-12-10 09:00")), false);
+        let c = todo(3, Some(ts("2026-12-14 09:00")), false);
+        let mut refs: Vec<&Todo> = vec![&a, &b, &c];
+        sort_todos(&mut refs, now);
+        assert_eq!(
+            refs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![2, 3, 1],
+            "逾期越久应越靠前"
+        );
+    }
+
+    #[test]
+    fn overdue_accepts_chinese_aliases() {
+        for name in ["overdue", "OVERDUE", "已过期", "过期", "逾期"] {
+            assert_eq!(
+                SmartList::from_name(name),
+                Some(SmartList::Overdue),
+                "{name} 应能反查到已过期"
+            );
+        }
     }
 
     #[test]

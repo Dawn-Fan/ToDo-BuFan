@@ -144,8 +144,6 @@ pub struct TodoApp {
     /// 已展开的目录型附件 ID
     pub expanded_attachments: Vec<u64>,
     pub focus_handle: FocusHandle,
-    /// 到期提醒横幅文本；None 表示当前无到期事项。
-    pub reminder: Option<SharedString>,
     /// 输入解析反馈（成功/失败提示）。
     pub hint: Option<SharedString>,
     pub is_dark: bool,
@@ -237,7 +235,7 @@ impl TodoApp {
             gantt_filter.priorities = bits;
         }
 
-        let mut app = Self {
+        let app = Self {
             data,
             view_mode: match args.view {
                 Some(ViewArg::Gantt) => ViewMode::Gantt,
@@ -265,12 +263,10 @@ impl TodoApp {
             sidebar_collapsed: false,
             expanded_attachments: Vec::new(),
             focus_handle: cx.focus_handle(),
-            reminder: None,
             hint,
             is_dark: args.dark,
             now: Local::now().timestamp(),
         };
-        app.refresh_reminder(cx);
         app
     }
 
@@ -374,7 +370,6 @@ impl TodoApp {
             };
         }
         self.persist();
-        self.refresh_reminder(cx);
         cx.notify();
     }
 
@@ -551,7 +546,6 @@ impl TodoApp {
         }
         self.touch_now();
         self.persist();
-        self.refresh_reminder(cx);
         cx.notify();
     }
 
@@ -687,23 +681,6 @@ impl TodoApp {
             .find(|t| t.name == name)
             .map(|t| t.color)
             .unwrap_or(view::palette::FLAG_NONE)
-    }
-
-    /// 重新计算到期提醒文本。
-    pub fn refresh_reminder(&mut self, cx: &mut Context<Self>) {
-        let overdue: Vec<&Todo> = self.data.todos.iter().filter(|t| t.is_overdue()).collect();
-        let text = match overdue.len() {
-            0 => None,
-            1 => Some(SharedString::from(format!(
-                "「{}」已到期",
-                truncate(&overdue[0].title, 18)
-            ))),
-            n => Some(SharedString::from(format!("有 {n} 个任务已到期"))),
-        };
-        if text != self.reminder {
-            self.reminder = text;
-            cx.notify();
-        }
     }
 
     pub fn switch_theme(&mut self, cx: &mut Context<Self>) {
@@ -1423,7 +1400,6 @@ fn main() {
                                 .await;
                             let _ = ticker.update_in(cx, |this, _win, cx| {
                                 this.touch_now();
-                                this.refresh_reminder(cx);
                                 cx.notify();
                             });
                         }

@@ -96,7 +96,6 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     cx,
                     |this, _, cx| {
                         this.touch_now();
-                        this.refresh_reminder(cx);
                         cx.notify();
                     },
                 ))
@@ -334,30 +333,6 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .child(h)
     });
 
-    // ── 到期提醒条 ──
-    let reminder = app.reminder.clone().map(|text| {
-        div()
-            .w_full()
-            .px(px(20.0))
-            .py(px(7.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .bg(pal.danger_soft)
-            .child(
-                svg()
-                    .path(IconName::Bell.path())
-                    .size(px(14.0))
-                    .text_color(pal.danger),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(pal.danger)
-                    .child(text),
-            )
-    });
-
     // ── 清单级附件区（仅在导航到某个具体清单时显示）──
     let list_files = match app.nav {
         Nav::List(lid) => Some(
@@ -385,7 +360,6 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .flex()
         .flex_col()
         .child(header)
-        .when_some(reminder, |d, bar| d.child(bar))
         .child(
             div()
                 .flex_1()
