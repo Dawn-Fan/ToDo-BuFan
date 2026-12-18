@@ -1,9 +1,13 @@
 //! 甘特图布局计算（纯逻辑，可单测）。
 //!
-//! 把任务映射到时间轴上的条形区间：给定时间窗口与缩放档位，
-//! 计算每条任务的条形位置、宽度与今天红线位置。
+//! 时间轴用「每天多少像素」这一个量统一三档缩放，日期到像素的换算在
+//! 日 / 周 / 月三档完全一致，不再按 7 天、30 天做近似——那会让 2 月和
+//! 大小月的条形与表头刻度错位。
+//!
+//! 窗口由锚点日推导并对齐到刻度边界（日＝当天、周＝周一、月＝当月 1 日），
+//! 配合 [`Zoom::nav_step`] 实现翻页；表头分上下两层，上层是年 / 月分组。
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Weekday};
 
 use crate::model::Todo;
 
@@ -14,7 +18,7 @@ pub enum Zoom {
     Day,
     /// 按周：每周一格
     Week,
-    /// 按月：每月一格
+    /// 按月：每月一格，格宽＝该月实际天数
     Month,
 }
 
@@ -43,34 +47,108 @@ impl Zoom {
         }
     }
 
-    /// 每格宽度（像素）。
-    pub fn cell_width(self) -> f32 {
+    /// 每天占多少像素。三档共用同一个 `date_to_x` 公式的关键。
+    pub fn px_per_day(self) -> f32 {
         match self {
             Zoom::Day => 44.0,
-            Zoom::Week => 96.0,
-            Zoom::Month => 120.0,
+            Zoom::Week => 14.0,
+            Zoom::Month => 4.2,
         }
     }
 
-    /// 时间窗口跨度（天）。
+    /// 窗口跨度（天数）。月档按锚点所在月向后取满 12 个自然月，
+    /// 实际天数由 [`window_end`] 算出。
     pub fn span_days(self) -> i64 {
         match self {
             Zoom::Day => 21,
             Zoom::Week => 84,
-            Zoom::Month => 180,
+            Zoom::Month => 365,
+        }
+    }
+
+    /// 翻页步长：半个窗口，保证相邻两页有重叠，翻看时不丢上下文。
+    pub fn nav_step(self) -> i64 {
+        match self {
+            Zoom::Day => 10,
+            Zoom::Week => 42,
+            Zoom::Month => 182,
         }
     }
 }
 
-/// 时间轴上的一个刻度（表头单元格）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 把日期对齐到该档位的窗口起点。
+pub fn align_start(anchor: NaiveDate, zoom: Zoom) -> NaiveDate {
+    match zoom {
+        Zoom::Day => anchor,
+        Zoom::Week => {
+            let mut d = anchor;
+            while d.weekday() != Weekday::Mon {
+                d -= Duration::days(1);
+            }
+            d
+        }
+        Zoom::Month => NaiveDate::from_ymd_opt(anchor.year(), anchor.month(), 1).unwrap_or(anchor),
+    }
+}
+
+/// 窗口结束日（含）。月档取满 12 个自然月，因此天数随起止月份变化。
+pub fn window_end(start: NaiveDate, zoom: Zoom) -> NaiveDate {
+    match zoom {
+        Zoom::Day => start + Duration::days(Zoom::Day.span_days() - 1),
+        Zoom::Week => start + Duration::days(Zoom::Week.span_days() - 1),
+        // 起点必为当月 1 日；向后 12 个月的 1 日减一天＝第 12 个月的月末
+        Zoom::Month => add_months(start, 12) - Duration::days(1),
+    }
+}
+
+/// 在日期上加 n 个自然月，日份超出时截到该月末。
+pub fn add_months(date: NaiveDate, n: u32) -> NaiveDate {
+    let total = (date.year() as u64) * 12 + (date.month0() as u64) + n as u64;
+    let year = (total / 12) as i32;
+    let month = (total % 12) as u32 + 1;
+    let day = date.day().min(days_in_month(year, month) as u32);
+    NaiveDate::from_ymd_opt(year, month, day).unwrap_or(date)
+}
+
+/// 某年某月有多少天（含闰年 2 月）。
+pub fn days_in_month(year: i32, month: u32) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// 时间轴上的一个下层刻度（表头单元格）。
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tick {
     /// 该刻度起始日
     pub date: NaiveDate,
-    /// 表头显示文本
+    /// 主文本：日＝「17」，周＝「12/14」，月＝「1月」
     pub label: String,
-    /// 是否为周末（仅按天视图有意义）
+    /// 次要文本：日＝「周四」，其余为空
+    pub sub: String,
+    /// 是否周末（仅日档为真）
     pub is_weekend: bool,
+    /// 左边距（像素）
+    pub x: f32,
+    /// 宽度（像素）：日＝1 天，周＝7 天，月＝该月实际天数
+    pub width: f32,
+}
+
+/// 表头上层的分组单元格（年或月）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadCell {
+    pub label: String,
+    pub x: f32,
+    pub width: f32,
 }
 
 /// 一条任务在时间轴上的条形。
@@ -93,37 +171,32 @@ pub struct Bar {
     pub title: String,
 }
 
-/// 时间窗口与刻度。
+/// 时间窗口、两层表头与今天红线。
 #[derive(Debug, Clone)]
 pub struct Timeline {
-    /// 窗口起始日
     pub start: NaiveDate,
     /// 窗口结束日（含）
     pub end: NaiveDate,
     pub zoom: Zoom,
-    /// 刻度列表
-    pub ticks: Vec<Tick>,
-    /// 今天红线左边距（像素）；今天不在窗口内时为 None
+    /// 窗口总天数（含首尾）
+    pub days: i64,
+    /// 上层分组
+    pub top: Vec<HeadCell>,
+    /// 下层刻度
+    pub bottom: Vec<Tick>,
+    /// 今天红线左边距；今天不在窗口内时为 None
     pub today_x: Option<f32>,
 }
 
 impl Timeline {
-    /// 以 `now` 为基准构建时间窗口：向前留 3 天余量。
-    pub fn build(now: i64, zoom: Zoom) -> Timeline {
-        let today = DateTime::from_timestamp(now, 0)
-            .map(|d| d.with_timezone(&Local).date_naive())
-            .unwrap_or_else(|| Local::now().date_naive());
-
-        let lead = match zoom {
-            Zoom::Day => 3,
-            Zoom::Week => 7,
-            Zoom::Month => 15,
-        };
-        let start = today - Duration::days(lead);
-        let end = start + Duration::days(zoom.span_days());
-
-        let ticks = build_ticks(start, end, zoom);
-        // 今天落在窗口内才画红线
+    /// 以 `anchor` 所在日期构建窗口（自动对齐刻度边界）。
+    pub fn new(anchor: NaiveDate, zoom: Zoom) -> Timeline {
+        let start = align_start(anchor, zoom);
+        let end = window_end(start, zoom);
+        let days = (end - start).num_days() + 1;
+        let bottom = build_ticks(start, end, zoom);
+        let top = build_head_groups(&bottom, zoom);
+        let today = Local::now().date_naive();
         let today_x = if today >= start && today <= end {
             Some(date_to_x(today, start, zoom))
         } else {
@@ -134,14 +207,16 @@ impl Timeline {
             start,
             end,
             zoom,
-            ticks,
+            days,
+            top,
+            bottom,
             today_x,
         }
     }
 
     /// 时间轴总宽度（像素）。
     pub fn total_width(&self) -> f32 {
-        self.ticks.len() as f32 * self.zoom.cell_width()
+        self.days as f32 * self.zoom.px_per_day()
     }
 
     /// 把日期换算成像素位置。
@@ -150,18 +225,35 @@ impl Timeline {
     }
 }
 
-/// 把日期换算成相对窗口起点的像素位置。
-pub fn date_to_x(date: NaiveDate, start: NaiveDate, zoom: Zoom) -> f32 {
-    let days = (date - start).num_days() as f32;
-    match zoom {
-        Zoom::Day => days * zoom.cell_width(),
-        Zoom::Week => (days / 7.0) * zoom.cell_width(),
-        Zoom::Month => (days / 30.0) * zoom.cell_width(),
-    }
+/// 时间戳（秒）→ 本地日期。
+pub fn today_from_ts(now: i64) -> NaiveDate {
+    DateTime::from_timestamp(now, 0)
+        .map(|d| d.with_timezone(&Local).date_naive())
+        .unwrap_or_else(|| Local::now().date_naive())
 }
 
-/// 生成表头刻度。
+/// 把日期换算成相对窗口起点的像素位置。三档同一公式。
+pub fn date_to_x(date: NaiveDate, start: NaiveDate, zoom: Zoom) -> f32 {
+    (date - start).num_days() as f32 * zoom.px_per_day()
+}
+
+/// 像素位置反推日期，四舍五入吸附到整天。
+///
+/// 阶段 3（拖拽改期）才会用到，先随时间轴一起实现并覆盖单测。
+#[allow(dead_code)]
+pub fn x_to_date(x: f32, start: NaiveDate, zoom: Zoom) -> NaiveDate {
+    start + Duration::days(px_to_day_delta(x, zoom))
+}
+
+/// 像素位移换算成整天位移。
+#[allow(dead_code)]
+pub fn px_to_day_delta(delta_px: f32, zoom: Zoom) -> i64 {
+    (delta_px / zoom.px_per_day()).round() as i64
+}
+
+/// 生成下层刻度。
 pub fn build_ticks(start: NaiveDate, end: NaiveDate, zoom: Zoom) -> Vec<Tick> {
+    let pxd = zoom.px_per_day();
     let mut ticks = Vec::new();
     match zoom {
         Zoom::Day => {
@@ -169,67 +261,102 @@ pub fn build_ticks(start: NaiveDate, end: NaiveDate, zoom: Zoom) -> Vec<Tick> {
             while d <= end {
                 let wd = d.weekday();
                 ticks.push(Tick {
+                    x: date_to_x(d, start, zoom),
+                    width: pxd,
                     date: d,
                     label: format!("{}", d.day()),
-                    is_weekend: wd == chrono::Weekday::Sat || wd == chrono::Weekday::Sun,
+                    sub: weekday_label(wd).to_string(),
+                    is_weekend: wd == Weekday::Sat || wd == Weekday::Sun,
                 });
                 d += Duration::days(1);
             }
         }
         Zoom::Week => {
-            // 对齐到周一
-            let mut d = start;
-            while d.weekday() != chrono::Weekday::Mon {
-                d -= Duration::days(1);
-            }
+            let mut d = align_start(start, Zoom::Week);
             while d <= end {
                 ticks.push(Tick {
+                    x: date_to_x(d, start, zoom),
+                    width: 7.0 * pxd,
                     date: d,
-                    label: format!("{}月{}日", d.month(), d.day()),
+                    label: format!("{}/{}", d.month(), d.day()),
+                    sub: String::new(),
                     is_weekend: false,
                 });
                 d += Duration::days(7);
             }
         }
         Zoom::Month => {
-            let mut y = start.year();
-            let mut m = start.month();
-            loop {
-                let Some(d) = NaiveDate::from_ymd_opt(y, m, 1) else {
-                    break;
-                };
-                if d > end {
-                    break;
-                }
+            let mut cur =
+                NaiveDate::from_ymd_opt(start.year(), start.month(), 1).unwrap_or(start);
+            while cur <= end {
+                let len = days_in_month(cur.year(), cur.month());
                 ticks.push(Tick {
-                    date: d,
-                    label: format!("{}年{}月", y, m),
+                    x: date_to_x(cur, start, zoom),
+                    width: len as f32 * pxd,
+                    date: cur,
+                    label: format!("{}月", cur.month()),
+                    sub: String::new(),
                     is_weekend: false,
                 });
-                if m == 12 {
-                    m = 1;
-                    y += 1;
-                } else {
-                    m += 1;
-                }
+                cur = add_months(cur, 1);
             }
         }
     }
     ticks
 }
 
+/// 由下层刻度聚合成上层分组。
+///
+/// 日 / 周档按「月」分组，月档按「年」分组。分组宽度取该组覆盖的实际
+/// 像素跨度，因此窗口两端被截断时宽度依然正确。
+pub fn build_head_groups(bottom: &[Tick], zoom: Zoom) -> Vec<HeadCell> {
+    let mut groups: Vec<HeadCell> = Vec::new();
+    for t in bottom {
+        let label = match zoom {
+            Zoom::Day | Zoom::Week => format!("{}年{}月", t.date.year(), t.date.month()),
+            Zoom::Month => format!("{}年", t.date.year()),
+        };
+        let right = t.x + t.width;
+        match groups.last_mut() {
+            Some(g) if g.label == label => g.width = right - g.x,
+            _ => groups.push(HeadCell {
+                label,
+                x: t.x,
+                width: t.width,
+            }),
+        }
+    }
+    groups
+}
+
+fn weekday_label(wd: Weekday) -> &'static str {
+    match wd {
+        Weekday::Mon => "周一",
+        Weekday::Tue => "周二",
+        Weekday::Wed => "周三",
+        Weekday::Thu => "周四",
+        Weekday::Fri => "周五",
+        Weekday::Sat => "周六",
+        Weekday::Sun => "周日",
+    }
+}
+
 /// 把任务换算成条形。只保留与时间窗口有交集的任务。
 pub fn build_bars(todos: &[&Todo], timeline: &Timeline) -> Vec<Bar> {
+    let pxd = timeline.zoom.px_per_day();
     let mut bars = Vec::new();
     for t in todos {
         let Some(due_ts) = t.due_at else { continue };
-        let Some(due) = DateTime::from_timestamp(due_ts, 0).map(|d| d.with_timezone(&Local).date_naive())
+        let Some(due) =
+            DateTime::from_timestamp(due_ts, 0).map(|d| d.with_timezone(&Local).date_naive())
         else {
             continue;
         };
         let start_date = t
             .start_at
-            .and_then(|s| DateTime::from_timestamp(s, 0).map(|d| d.with_timezone(&Local).date_naive()))
+            .and_then(|s| {
+                DateTime::from_timestamp(s, 0).map(|d| d.with_timezone(&Local).date_naive())
+            })
             .unwrap_or(due);
 
         // 与窗口无交集则跳过
@@ -237,9 +364,12 @@ pub fn build_bars(todos: &[&Todo], timeline: &Timeline) -> Vec<Bar> {
             continue;
         }
 
-        let x0 = timeline.x_of(start_date.max(timeline.start));
-        let x1 = timeline.x_of(due.min(timeline.end)) + timeline.zoom.cell_width() * 0.6;
-        let width = (x1 - x0).max(8.0);
+        let clamped_start = start_date.max(timeline.start);
+        let clamped_end = due.min(timeline.end);
+        let x0 = timeline.x_of(clamped_start);
+        // 条形覆盖 [开始日, 截止日] 整天，右端要补上一天的宽度
+        let span = (clamped_end - clamped_start).num_days() as f32 + 1.0;
+        let width = (span * pxd).max(pxd.min(8.0) + 4.0);
 
         bars.push(Bar {
             todo_id: t.id,
@@ -259,7 +389,10 @@ pub fn build_bars(todos: &[&Todo], timeline: &Timeline) -> Vec<Bar> {
 mod tests {
     use super::*;
     use crate::model::{INBOX_LIST_ID, Priority};
-    use chrono::Datelike;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
 
     fn ts(text: &str) -> i64 {
         crate::model::parse_due(text).expect("测试用时间应可解析")
@@ -287,140 +420,294 @@ mod tests {
     }
 
     #[test]
-    fn day_ticks_cover_whole_window() {
-        let start = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
-        let end = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
-        let ticks = build_ticks(start, end, Zoom::Day);
-        assert_eq!(ticks.len(), 21, "12月1日到21日应共 21 个刻度");
-        assert_eq!(ticks[0].date, start);
-        assert_eq!(ticks[20].date, end);
-    }
-
-    #[test]
-    fn day_ticks_mark_weekends() {
-        let start = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
-        let end = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
-        let ticks = build_ticks(start, end, Zoom::Day);
-        let weekend: Vec<_> = ticks.iter().filter(|t| t.is_weekend).map(|t| t.date).collect();
-        assert_eq!(weekend.len(), 2, "一周内应有 2 个周末日");
-    }
-
-    #[test]
-    fn week_ticks_align_to_monday() {
-        let start = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(); // 周四
-        let end = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
-        let ticks = build_ticks(start, end, Zoom::Week);
-        for t in &ticks {
-            assert_eq!(
-                t.date.weekday(),
-                chrono::Weekday::Mon,
-                "周视图刻度应对齐周一"
+    fn date_to_x_uses_same_formula_for_all_zooms() {
+        // 同一日期差在三档下都应等于「天数 × 每天像素」，不存在 /7 /30 近似
+        let start = d(2026, 12, 1);
+        for z in [Zoom::Day, Zoom::Week, Zoom::Month] {
+            let x = date_to_x(d(2026, 12, 11), start, z);
+            assert!(
+                (x - 10.0 * z.px_per_day()).abs() < 1e-4,
+                "{z:?} 档换算应为天数×每天像素"
             );
         }
-        assert!(ticks[0].date <= start, "首个刻度应不晚于窗口起点");
-    }
-
-    #[test]
-    fn month_ticks_start_at_first_of_month() {
-        let start = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-        let end = NaiveDate::from_ymd_opt(2027, 3, 10).unwrap();
-        let ticks = build_ticks(start, end, Zoom::Month);
-        for t in &ticks {
-            assert_eq!(t.date.day(), 1, "月视图刻度应在每月 1 日");
-        }
-        assert_eq!(ticks.len(), 4, "12月到次年3月应共 4 个刻度");
-    }
-
-    #[test]
-    fn month_ticks_cross_year_boundary() {
-        let start = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
-        let end = NaiveDate::from_ymd_opt(2027, 2, 1).unwrap();
-        let ticks = build_ticks(start, end, Zoom::Month);
-        assert_eq!(ticks[0].label, "2026年11月");
-        assert_eq!(ticks[1].label, "2026年12月");
-        assert_eq!(ticks[2].label, "2027年1月", "跨年应正确进位");
+        assert_eq!(date_to_x(start, start, Zoom::Day), 0.0);
     }
 
     #[test]
     fn date_to_x_is_monotonic() {
-        let start = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
-        let a = date_to_x(NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(), start, Zoom::Day);
-        let b = date_to_x(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), start, Zoom::Day);
+        let start = d(2026, 12, 1);
+        let a = date_to_x(d(2026, 12, 5), start, Zoom::Day);
+        let b = date_to_x(d(2026, 12, 10), start, Zoom::Day);
         assert!(b > a, "日期越靠后像素位置越大");
-        assert_eq!(date_to_x(start, start, Zoom::Day), 0.0, "起点应为 0");
     }
 
     #[test]
-    fn timeline_today_x_within_window() {
-        let now = ts("2026-12-17 10:00");
-        let tl = Timeline::build(now, Zoom::Day);
-        let x = tl.today_x.expect("今天应在窗口内");
-        assert!(x >= 0.0, "今天红线不应为负");
-        assert!(x <= tl.total_width(), "今天红线应在时间轴宽度内");
+    fn x_to_date_round_trips_to_day() {
+        let start = d(2026, 12, 1);
+        for z in [Zoom::Day, Zoom::Week, Zoom::Month] {
+            for offset in 0..40 {
+                let date = start + Duration::days(offset);
+                let x = date_to_x(date, start, z);
+                assert_eq!(x_to_date(x, start, z), date, "{z:?} 档往返应一致");
+            }
+        }
     }
 
     #[test]
-    fn timeline_width_matches_ticks() {
-        let now = ts("2026-12-17 10:00");
-        let tl = Timeline::build(now, Zoom::Day);
+    fn px_to_day_delta_rounds_to_whole_days() {
+        // 日档 44px/天：不到半格算 0 天，超过算 1 天
+        assert_eq!(px_to_day_delta(20.0, Zoom::Day), 0);
+        assert_eq!(px_to_day_delta(24.0, Zoom::Day), 1);
+        assert_eq!(px_to_day_delta(-44.0, Zoom::Day), -1);
+        assert_eq!(px_to_day_delta(-46.0, Zoom::Day), -1);
+        // 月档 4.2px/天：40px 约 9.5 天
+        assert_eq!(px_to_day_delta(40.0, Zoom::Month), 10);
+    }
+
+    #[test]
+    fn days_in_month_handles_leap_years() {
+        assert_eq!(days_in_month(2026, 2), 28, "平年 2 月 28 天");
+        assert_eq!(days_in_month(2024, 2), 29, "闰年 2 月 29 天");
         assert_eq!(
-            tl.total_width(),
-            tl.ticks.len() as f32 * Zoom::Day.cell_width()
+            days_in_month(1900, 2),
+            28,
+            "能被 100 整除但不是 400 倍数的年份不算闰"
         );
+        assert_eq!(days_in_month(2000, 2), 29, "能被 400 整除算闰");
+        assert_eq!(days_in_month(2026, 1), 31);
+        assert_eq!(days_in_month(2026, 4), 30);
+    }
+
+    #[test]
+    fn add_months_keeps_valid_day_and_crosses_year() {
+        assert_eq!(add_months(d(2026, 12, 1), 1), d(2027, 1, 1), "跨年应进位");
+        assert_eq!(
+            add_months(d(2026, 1, 31), 1),
+            d(2026, 2, 28),
+            "日份超出应截到月末"
+        );
+        assert_eq!(add_months(d(2026, 12, 15), 12), d(2027, 12, 15));
+    }
+
+    #[test]
+    fn align_start_snaps_to_cell_boundary() {
+        assert_eq!(align_start(d(2026, 12, 17), Zoom::Day), d(2026, 12, 17));
+        // 2026-12-17 是周四，周档应对齐到 12-14 周一
+        assert_eq!(align_start(d(2026, 12, 17), Zoom::Week), d(2026, 12, 14));
+        assert_eq!(align_start(d(2026, 12, 17), Zoom::Month), d(2026, 12, 1));
+    }
+
+    #[test]
+    fn month_window_spans_exact_twelve_months() {
+        let tl = Timeline::new(d(2026, 12, 17), Zoom::Month);
+        assert_eq!(tl.start, d(2026, 12, 1));
+        assert_eq!(tl.end, d(2027, 11, 30), "12 个自然月应到次年末月");
+        assert_eq!(tl.days, 365);
+        assert_eq!(tl.bottom.len(), 12, "月档应有 12 个月刻度");
+    }
+
+    #[test]
+    fn month_tick_width_uses_real_month_length() {
+        let tl = Timeline::new(d(2026, 1, 15), Zoom::Month);
+        let pxd = Zoom::Month.px_per_day();
+        let feb = tl.bottom.iter().find(|t| t.date == d(2026, 2, 1)).unwrap();
+        let mar = tl.bottom.iter().find(|t| t.date == d(2026, 3, 1)).unwrap();
+        assert!(
+            (feb.width - 28.0 * pxd).abs() < 1e-3,
+            "2 月刻度应按 28 天算，而不是 30 天近似"
+        );
+        assert!(
+            (mar.width - 31.0 * pxd).abs() < 1e-3,
+            "3 月刻度应按 31 天算"
+        );
+        // 刻度首尾相接，因此 3 月起点相对 2 月起点的偏移就是 2 月的真实天数
+        let gap = mar.x - feb.x;
+        assert!(
+            (gap - 28.0 * pxd).abs() < 1e-2,
+            "3 月起点应按 2 月实际 28 天偏移"
+        );
+        assert!(
+            (gap - 30.0 * pxd).abs() > 1.0,
+            "不应再按旧的 30 天近似，否则大小月会累积错位"
+        );
+    }
+
+    #[test]
+    fn day_ticks_cover_window_and_mark_weekends() {
+        let tl = Timeline::new(d(2026, 12, 1), Zoom::Day);
+        assert_eq!(tl.bottom.len(), 21);
+        assert_eq!(tl.bottom[0].date, d(2026, 12, 1));
+        assert_eq!(tl.bottom[20].date, d(2026, 12, 21));
+        let weekend = tl.bottom.iter().filter(|t| t.is_weekend).count();
+        assert!(weekend >= 6, "三周窗口至少 6 个周末日");
+        assert_eq!(tl.bottom[0].sub, "周二");
+    }
+
+    #[test]
+    fn week_ticks_align_to_monday_and_are_seven_days_wide() {
+        let tl = Timeline::new(d(2026, 12, 17), Zoom::Week);
+        for t in &tl.bottom {
+            assert_eq!(t.date.weekday(), Weekday::Mon, "周刻度应对齐周一");
+            assert!(
+                (t.width - 7.0 * Zoom::Week.px_per_day()).abs() < 1e-3,
+                "周刻度宽度应为 7 天"
+            );
+        }
+        assert!(tl.bottom[0].date <= tl.start);
+    }
+
+    #[test]
+    fn ticks_tile_the_window_without_gaps() {
+        for z in [Zoom::Day, Zoom::Week, Zoom::Month] {
+            let tl = Timeline::new(d(2026, 11, 20), z);
+            let mut cursor = 0.0f32;
+            for t in &tl.bottom {
+                assert!(
+                    (t.x - cursor).abs() < 1e-2,
+                    "{z:?} 档刻度应首尾相接，期望 x={cursor} 实际 {}",
+                    t.x
+                );
+                cursor += t.width;
+            }
+            assert!(
+                (cursor - tl.total_width()).abs() < 1.0,
+                "{z:?} 档刻度总宽应等于时间轴总宽"
+            );
+        }
+    }
+
+    #[test]
+    fn top_groups_span_their_children() {
+        let tl = Timeline::new(d(2026, 12, 17), Zoom::Week);
+        assert!(tl.top.len() >= 2, "跨月窗口上层应有多个分组");
+        let first = &tl.top[0];
+        assert_eq!(first.x, 0.0, "首个分组应从 0 开始");
+        let last = tl.top.last().unwrap();
+        assert!(
+            (first.width - last.width).abs() > 1.0,
+            "跨月天数不同，分组宽度应不相等"
+        );
+        for g in &tl.top {
+            assert!(g.width > 0.0);
+        }
+    }
+
+    #[test]
+    fn top_groups_cover_whole_axis_contiguously() {
+        for z in [Zoom::Day, Zoom::Week, Zoom::Month] {
+            let tl = Timeline::new(d(2026, 12, 17), z);
+            assert_eq!(tl.top[0].x, 0.0, "{z:?} 上层首组应从 0 开始");
+            let mut cursor = 0.0f32;
+            for g in &tl.top {
+                assert!((g.x - cursor).abs() < 1e-2, "{z:?} 上层分组应连续");
+                cursor += g.width;
+            }
+            assert!(
+                (cursor - tl.total_width()).abs() < 1.0,
+                "{z:?} 上层总宽应等于时间轴总宽"
+            );
+        }
+    }
+
+    #[test]
+    fn top_groups_cross_year_boundary() {
+        let tl = Timeline::new(d(2026, 11, 1), Zoom::Month);
+        let labels: Vec<_> = tl.top.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels, vec!["2026年", "2027年"], "月档上层按年分组并跨年");
+    }
+
+    #[test]
+    fn nav_step_moves_anchor_and_takes_today_out_of_window() {
+        let anchor = Local::now().date_naive();
+        let tl = Timeline::new(anchor, Zoom::Day);
+        assert!(tl.today_x.is_some(), "默认锚点下今天应在窗口内");
+
+        // 向后翻足够多页，今天应落到窗口外
+        let later = Timeline::new(anchor + Duration::days(Zoom::Day.nav_step() * 4), Zoom::Day);
+        assert!(later.today_x.is_none(), "翻得足够远时今天应离开窗口");
+    }
+
+    #[test]
+    fn today_x_within_window_bounds() {
+        let now = ts("2026-12-17 10:00");
+        let tl = Timeline::new(today_from_ts(now), Zoom::Day);
+        if let Some(x) = tl.today_x {
+            assert!(x >= 0.0 && x <= tl.total_width(), "红线应在轴内");
+        }
+    }
+
+    #[test]
+    fn timeline_width_matches_days_times_px() {
+        for z in [Zoom::Day, Zoom::Week, Zoom::Month] {
+            let tl = Timeline::new(d(2026, 12, 17), z);
+            assert!(
+                (tl.total_width() - tl.days as f32 * z.px_per_day()).abs() < 1e-3,
+                "{z:?} 档总宽应为天数×每天像素"
+            );
+        }
     }
 
     #[test]
     fn bars_skip_tasks_without_due() {
-        let now = ts("2026-12-17 10:00");
-        let tl = Timeline::build(now, Zoom::Day);
+        let tl = Timeline::new(d(2026, 12, 17), Zoom::Day);
         let t = make_todo(1, None, None);
-        let bars = build_bars(&[&t], &tl);
-        assert!(bars.is_empty(), "没有截止时间的任务不应出现在甘特图");
+        assert!(
+            build_bars(&[&t], &tl).is_empty(),
+            "没有截止时间的任务不应出现"
+        );
     }
 
     #[test]
     fn bars_skip_tasks_outside_window() {
-        let now = ts("2026-12-17 10:00");
-        let tl = Timeline::build(now, Zoom::Day);
+        let tl = Timeline::new(d(2026, 12, 17), Zoom::Day);
         let far = make_todo(1, None, Some(ts("2028-06-01 10:00")));
-        let bars = build_bars(&[&far], &tl);
-        assert!(bars.is_empty(), "窗口外的任务应被过滤");
+        assert!(build_bars(&[&far], &tl).is_empty(), "窗口外的任务应被过滤");
     }
 
     #[test]
-    fn bars_have_positive_width() {
-        let now = ts("2026-12-17 10:00");
-        let tl = Timeline::build(now, Zoom::Day);
+    fn single_day_bar_is_one_day_wide() {
+        let tl = Timeline::new(d(2026, 12, 17), Zoom::Day);
+        let t = make_todo(1, None, Some(ts("2026-12-18 18:00")));
+        let bars = build_bars(&[&t], &tl);
+        assert_eq!(bars.len(), 1);
+        assert!(
+            (bars[0].width - Zoom::Day.px_per_day()).abs() < 1e-3,
+            "没有开始时间的单日任务，条形应正好一天宽"
+        );
+    }
+
+    #[test]
+    fn bar_width_counts_inclusive_days() {
+        let tl = Timeline::new(d(2026, 12, 17), Zoom::Day);
         let t = make_todo(
             1,
             Some(ts("2026-12-17 09:00")),
-            Some(ts("2026-12-18 18:00")),
+            Some(ts("2026-12-19 18:00")),
         );
         let bars = build_bars(&[&t], &tl);
-        assert_eq!(bars.len(), 1);
-        assert!(bars[0].width > 0.0, "条形宽度应为正");
-        assert!(bars[0].x >= 0.0, "条形左边距不应为负");
+        assert!(
+            (bars[0].width - 3.0 * Zoom::Day.px_per_day()).abs() < 1e-3,
+            "17→19 共 3 天"
+        );
     }
 
     #[test]
     fn bars_clamp_to_window_edges() {
-        let now = ts("2026-12-17 10:00");
-        let tl = Timeline::build(now, Zoom::Day);
-        // 开始时间早于窗口起点
+        let tl = Timeline::new(d(2026, 12, 17), Zoom::Day);
         let t = make_todo(
             1,
             Some(ts("2020-01-01 09:00")),
             Some(ts("2026-12-18 18:00")),
         );
         let bars = build_bars(&[&t], &tl);
-        assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].x, 0.0, "超出窗口的部分应被裁到起点");
+        assert!(bars[0].width > 0.0);
     }
 
     #[test]
     fn bars_carry_progress_and_flags() {
-        let now = ts("2026-12-17 10:00");
-        let tl = Timeline::build(now, Zoom::Day);
+        // 锚点向前挪几天，让逾期任务的截止日期仍落在窗口内
+        let tl = Timeline::new(d(2026, 12, 10), Zoom::Day);
         let mut t = make_todo(
             1,
             Some(ts("2026-12-17 09:00")),
@@ -430,19 +717,19 @@ mod tests {
         t.subtasks.push(crate::model::Subtask::new(2, "b".into()));
         t.subtasks[0].completed = true;
         let bars = build_bars(&[&t], &tl);
+        assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].progress, 50);
         assert!(!bars[0].completed);
 
-        // 逾期任务应被标记
         let overdue = make_todo(2, None, Some(ts("2026-12-16 10:00")));
         let bars = build_bars(&[&overdue], &tl);
+        assert_eq!(bars.len(), 1, "逾期任务在窗口内，应出现在甘特图上");
         assert!(bars[0].overdue, "早于今天的未完成任务应标记逾期");
     }
 
     #[test]
     fn bars_use_start_when_present() {
-        let now = ts("2026-12-17 10:00");
-        let tl = Timeline::build(now, Zoom::Day);
+        let tl = Timeline::new(d(2026, 12, 17), Zoom::Day);
         let with_start = make_todo(
             1,
             Some(ts("2026-12-17 09:00")),
@@ -451,9 +738,18 @@ mod tests {
         let no_start = make_todo(2, None, Some(ts("2026-12-20 18:00")));
         let b1 = build_bars(&[&with_start], &tl);
         let b2 = build_bars(&[&no_start], &tl);
+        assert!(b1[0].width > b2[0].width, "有开始时间的任务条形应更长");
+    }
+
+    #[test]
+    fn bar_positions_track_month_lengths() {
+        // 跨 2 月的刻度起点必须按 28 天算——旧实现按 30 天近似时正是这里错开
+        let tl = Timeline::new(d(2026, 1, 1), Zoom::Month);
+        let mar = tl.bottom.iter().find(|t| t.date == d(2026, 3, 1)).unwrap();
+        let expected = (31.0 + 28.0) * Zoom::Month.px_per_day();
         assert!(
-            b1[0].width > b2[0].width,
-            "有开始时间的任务条形应更长"
+            (mar.x - expected).abs() < 1e-2,
+            "3 月起点应按 1 月 31 天 + 2 月 28 天计算"
         );
     }
 }

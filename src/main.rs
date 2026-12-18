@@ -22,7 +22,7 @@ mod view;
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
-use chrono::Local;
+use chrono::{Duration, Local, NaiveDate};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder;
@@ -117,6 +117,10 @@ pub struct TodoApp {
     pub show_new_list: bool,
     /// 甘特图缩放档位：0=日 1=周 2=月
     pub gantt_zoom: u8,
+    /// 甘特图窗口锚点日；None 表示跟随今天
+    pub gantt_anchor: Option<NaiveDate>,
+    /// 甘特图「跳到指定日期」输入框
+    pub gantt_jump_input: Entity<InputState>,
     /// 侧边栏是否收起
     pub sidebar_collapsed: bool,
     /// 已展开的目录型附件 ID
@@ -147,6 +151,8 @@ impl TodoApp {
         let subtask_input = cx.new(|cx| InputState::new(window, cx).placeholder("添加子任务"));
         let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("添加标签"));
         let list_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("清单名称"));
+        let gantt_jump_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("跳到：下周一 / 2027-01-05"));
 
         // 启动参数里的导航项可能已经不存在（比如清单被删了），降级到「所有」并给出提示
         let mut hint: Option<SharedString> = None;
@@ -194,6 +200,8 @@ impl TodoApp {
             new_list_color: view::palette::LIST_COLORS[0],
             show_new_list: false,
             gantt_zoom: 1,
+            gantt_anchor: None,
+            gantt_jump_input,
             sidebar_collapsed: false,
             expanded_attachments: Vec::new(),
             focus_handle: cx.focus_handle(),
@@ -644,6 +652,60 @@ impl TodoApp {
         cx.notify();
     }
 
+    // ── 甘特图时间导航 ────────────────────────────────────
+
+    /// 当前窗口锚点日；未翻页时为今天。
+    pub fn gantt_anchor_date(&self) -> NaiveDate {
+        self.gantt_anchor
+            .unwrap_or_else(|| gantt::today_from_ts(self.now))
+    }
+
+    /// 按半个窗口翻页：`dir` 为负向前、为正向后。
+    pub fn gantt_page(&mut self, dir: i32, cx: &mut Context<Self>) {
+        let zoom = gantt::Zoom::from_u8(self.gantt_zoom);
+        let base = self.gantt_anchor_date();
+        self.gantt_anchor = Some(base + Duration::days(zoom.nav_step() * dir as i64));
+        cx.notify();
+    }
+
+    /// 回到今天（清除锚点）。
+    pub fn gantt_back_to_today(&mut self, cx: &mut Context<Self>) {
+        if self.gantt_anchor.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 切换缩放档位，同时把窗口重新对齐到新档位的刻度边界。
+    pub fn set_gantt_zoom(&mut self, level: u8, cx: &mut Context<Self>) {
+        if self.gantt_zoom != level {
+            self.gantt_zoom = level;
+            cx.notify();
+        }
+    }
+
+    /// 解析输入框里的日期并跳转。解析失败只提示，不改变当前窗口。
+    pub fn gantt_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.gantt_jump_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        // 先按自然语言解析（「下周一」「明天」），再退回显式日期格式
+        let ts = parse_natural(&text).or_else(|| model::parse_due(&text));
+        match ts {
+            Some(ts) => {
+                let anchor = gantt::today_from_ts(ts);
+                self.gantt_anchor = Some(anchor);
+                self.gantt_jump_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.hint = Some(format!("已跳转到 {anchor}").into());
+            }
+            None => {
+                self.hint = Some(format!("无法识别「{text}」这个日期").into());
+            }
+        }
+        cx.notify();
+    }
+
     // ── 附件 ──────────────────────────────────────────────
 
     /// 取出某个挂载点上的全部附件（只读）。
@@ -1031,6 +1093,11 @@ impl Render for TodoApp {
                             .is_focused(window);
                         let tag_focused =
                             this.tag_input.read(cx).focus_handle(cx).is_focused(window);
+                        let jump_focused = this
+                            .gantt_jump_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
                         if title_focused {
                             this.add_todo(window, cx);
                         } else if sub_focused {
@@ -1041,6 +1108,8 @@ impl Render for TodoApp {
                             if let Some(id) = this.selected {
                                 this.add_tag(id, window, cx);
                             }
+                        } else if jump_focused {
+                            this.gantt_jump(window, cx);
                         } else if list_focused {
                             this.create_list(window, cx);
                         }
