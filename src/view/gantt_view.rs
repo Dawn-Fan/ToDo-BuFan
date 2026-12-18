@@ -31,11 +31,19 @@ const HEAD_H: f32 = HEAD_TOP + HEAD_BOT;
 pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
     let zoom = Zoom::from_u8(app.gantt_zoom);
     let timeline = Timeline::new(app.gantt_anchor_date(), zoom);
-    let visible = app.visible_todos();
-    let bars = build_bars(&visible, &timeline);
+    // 甘特图不跟随左侧导航，改用自带筛选器（需求 GANTT-16 起）
+    let filtered = app.gantt_todos();
+    let bars = build_bars(&filtered, &timeline);
+    let total_dated = filtered.iter().filter(|t| t.due_at.is_some()).count();
+    // 空态要能区分「被筛掉了」和「不在当前时间窗口里」
+    let timeline_has_window_tasks = filtered.iter().any(|t| {
+        t.due_at
+            .and_then(crate::gantt::date_of_ts_opt)
+            .is_some_and(|d| d >= timeline.start && d <= timeline.end)
+    });
 
     // 参与甘特图的任务（与条形一一对应）
-    let rows: Vec<_> = visible
+    let rows: Vec<_> = filtered
         .iter()
         .filter(|t| bars.iter().any(|b| b.todo_id == t.id))
         .collect();
@@ -156,18 +164,25 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 })),
         );
 
+    let filters = filter_bar(app, pal, cx);
+
     if rows.is_empty() {
+        // 两种空态要说清楚：是真的没有排期，还是被筛选条件挡住了
+        let message = if total_dated == 0 {
+            "还没有带日期的任务，给任务加上截止时间即可生成甘特图"
+        } else if !timeline_has_window_tasks {
+            "当前时间窗口内没有任务，点「今天」或翻页看看别的时段"
+        } else {
+            "当前筛选条件下没有任务，试试放宽筛选或点「重置」"
+        };
         return div()
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
             .child(toolbar)
-            .child(empty_state(
-                IconName::ChartGantt,
-                "还没有带日期的任务，给任务加上截止时间即可生成甘特图",
-                pal,
-            ))
+            .child(filters)
+            .child(empty_state(IconName::ChartGantt, message, pal))
             .into_any_element();
     }
 
@@ -353,6 +368,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .flex()
         .flex_col()
         .child(toolbar)
+        .child(filters)
         .child(
             div()
                 .flex_1()
@@ -449,6 +465,167 @@ fn bar_element(b: &Bar, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoEl
                         .child(truncate(&b.title, 18)),
                 ),
         )
+}
+
+/// 筛选行上的一个小开关。
+fn filter_chip(
+    id: (&'static str, usize),
+    label: String,
+    active: bool,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+    on_click: impl Fn(&mut TodoApp, &mut Context<TodoApp>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(24.0))
+        .px(px(9.0))
+        .rounded(px(12.0))
+        .flex()
+        .items_center()
+        .flex_none()
+        .cursor_pointer()
+        .bg(if active { pal.brand_soft } else { rgba(0x00000000).into() })
+        .border_1()
+        .border_color(if active {
+            Hsla { a: 0.35, ..pal.brand }
+        } else {
+            pal.border
+        })
+        .hover(|s| s.bg(if active { pal.brand_soft } else { pal.hover }))
+        .on_click(cx.listener(move |this, _ev, _window, cx| on_click(this, cx)))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .text_color(if active { pal.brand } else { pal.text_secondary })
+                .child(label),
+        )
+}
+
+/// 分组标题（「优先级」「清单」「标签」）。
+fn group_label(text: &'static str, pal: &Palette) -> impl IntoElement {
+    div()
+        .text_size(px(11.0))
+        .text_color(pal.text_quaternary)
+        .flex_none()
+        .child(text)
+}
+
+/// 甘特图自带的筛选行。状态只在内存，不写数据文件。
+fn filter_bar(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
+    let f = &app.gantt_filter;
+    let mut row = div()
+        .h(px(40.0))
+        .flex_none()
+        .px(px(20.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .overflow_x_scrollbar()
+        .border_b_1()
+        .border_color(pal.separator)
+        .child(group_label("筛选", pal))
+        .child(filter_chip(("hide_done", 0), "隐藏已完成".into(), f.hide_completed, pal, cx, |this, cx| {
+            this.gantt_toggle_hide_completed(cx);
+        }))
+        .child(filter_chip(("only_overdue", 0), "只看逾期".into(), f.only_overdue, pal, cx, |this, cx| {
+            this.gantt_toggle_only_overdue(cx);
+        }))
+        .child(
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .mx(px(4.0))
+                .flex_none()
+                .bg(pal.separator),
+        )
+        .child(group_label("优先级", pal));
+
+    // 四档优先级
+    let prios = [
+        ("高", crate::model::Priority::High),
+        ("中", crate::model::Priority::Medium),
+        ("低", crate::model::Priority::Low),
+        ("无", crate::model::Priority::None),
+    ];
+    for (i, (label, p)) in prios.into_iter().enumerate() {
+        let active = f.accepts_priority(p);
+        row = row.child(filter_chip(("prio", i), label.into(), active, pal, cx, move |this, cx| {
+            this.gantt_toggle_priority(p, cx);
+        }));
+    }
+
+    row = row
+        .child(
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .mx(px(4.0))
+                .flex_none()
+                .bg(pal.separator),
+        )
+        .child(group_label("清单", pal));
+
+    for (i, list) in app.data.lists.iter().filter(|l| !l.archived).enumerate() {
+        let active = f.accepts_list(list.id) && !f.list_ids.is_empty();
+        let name = list.name.clone();
+        let id = list.id;
+        row = row.child(filter_chip(("list", i), name, active, pal, cx, move |this, cx| {
+            this.gantt_toggle_list(id, cx);
+        }));
+    }
+
+    if !app.data.tags.is_empty() {
+        row = row
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(4.0))
+                    .flex_none()
+                    .bg(pal.separator),
+            )
+            .child(group_label("标签", pal));
+        for (i, tag) in app.data.tags.iter().enumerate() {
+            let active = f.tags.contains(&tag.name);
+            let name = tag.name.clone();
+            row = row.child(filter_chip(
+                ("tag", i),
+                name.clone(),
+                active,
+                pal,
+                cx,
+                move |this, cx| {
+                    // 闭包会被反复调用，只能 clone，不能移走捕获的 name
+                    this.gantt_toggle_tag(name.clone(), cx);
+                },
+            ));
+        }
+    }
+
+    row = row
+        .child(
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .mx(px(4.0))
+                .flex_none()
+                .bg(pal.separator),
+        )
+        .child(filter_chip(("reset", 0), "重置".into(), false, pal, cx, |this, cx| {
+            this.gantt_reset_filter(cx);
+        }))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(pal.text_tertiary)
+                .flex_none()
+                .ml(px(4.0))
+                .child(f.summary()),
+        );
+
+    row
 }
 
 /// 工具栏上的小按钮。

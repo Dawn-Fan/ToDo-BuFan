@@ -225,11 +225,21 @@ impl Timeline {
     }
 }
 
+/// 时间戳（秒）→ 本地日期；无法换算时返回 None。
+pub fn date_of_ts_opt(ts: i64) -> Option<NaiveDate> {
+    DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&Local).date_naive())
+}
+
 /// 时间戳（秒）→ 本地日期。
-pub fn today_from_ts(now: i64) -> NaiveDate {
-    DateTime::from_timestamp(now, 0)
+pub fn date_of_ts(ts: i64) -> NaiveDate {
+    DateTime::from_timestamp(ts, 0)
         .map(|d| d.with_timezone(&Local).date_naive())
         .unwrap_or_else(|| Local::now().date_naive())
+}
+
+/// 时间戳（秒）→ 本地日期。
+pub fn today_from_ts(now: i64) -> NaiveDate {
+    date_of_ts(now)
 }
 
 /// 把日期换算成相对窗口起点的像素位置。三档同一公式。
@@ -383,6 +393,149 @@ pub fn build_bars(todos: &[&Todo], timeline: &Timeline) -> Vec<Bar> {
         });
     }
     bars
+}
+
+/// 全部优先级都选中的位图值。
+pub const ALL_PRIORITIES: u8 = 0b1111;
+
+/// 优先级在位图里的位置。
+pub fn priority_bit(p: crate::model::Priority) -> u8 {
+    use crate::model::Priority;
+    match p {
+        Priority::High => 0b0001,
+        Priority::Medium => 0b0010,
+        Priority::Low => 0b0100,
+        Priority::None => 0b1000,
+    }
+}
+
+/// 以 `now` 为参考判断是否逾期。
+///
+/// `Todo::is_overdue()` 读的是真实时钟，无法注入，筛选逻辑要能单测就得自己算。
+pub fn is_overdue_at(todo: &Todo, now: i64) -> bool {
+    !todo.completed && todo.due_at.is_some_and(|ts| ts < now)
+}
+
+/// 甘特图自带的筛选条件。
+///
+/// 甘特图是跨清单的时间视图，不跟随左侧导航，否则依赖连线会断链、切换导航时
+/// 整张图还会跳变（见 `docs/REQUIREMENTS.md` GANTT-16 起的筛选需求）。
+///
+/// 这些状态只在内存里，**不写进数据文件**，重启回到默认值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GanttFilter {
+    /// 隐藏已完成任务（默认开，否则历史任务会长期占行）
+    pub hide_completed: bool,
+    /// 只保留逾期未完成
+    pub only_overdue: bool,
+    /// 勾选的优先级位图
+    pub priorities: u8,
+    /// 为空表示不限清单
+    pub list_ids: Vec<u64>,
+    /// 为空表示不限标签
+    pub tags: Vec<String>,
+}
+
+impl Default for GanttFilter {
+    fn default() -> Self {
+        Self {
+            hide_completed: true,
+            only_overdue: false,
+            priorities: ALL_PRIORITIES,
+            list_ids: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+}
+
+impl GanttFilter {
+    pub fn accepts_priority(&self, p: crate::model::Priority) -> bool {
+        self.priorities & priority_bit(p) != 0
+    }
+
+    pub fn accepts_list(&self, id: u64) -> bool {
+        self.list_ids.is_empty() || self.list_ids.contains(&id)
+    }
+
+    /// 标签为空集合时表示不限；否则任务需命中其中任意一个。
+    pub fn accepts_tag(&self, tags_on_task: &[String]) -> bool {
+        self.tags.is_empty() || self.tags.iter().any(|t| tags_on_task.contains(t))
+    }
+
+    /// 是否处于出厂状态（用于决定「重置」按钮是否可用）。
+    pub fn is_default(&self) -> bool {
+        self == &GanttFilter::default()
+    }
+
+    /// 切换某个优先级的选中状态。全部取消时回落到「全选」，避免出现空视图。
+    pub fn toggle_priority(&mut self, p: crate::model::Priority) {
+        let bit = priority_bit(p);
+        if self.priorities & bit != 0 {
+            self.priorities &= !bit;
+            if self.priorities == 0 {
+                self.priorities = ALL_PRIORITIES;
+            }
+        } else {
+            self.priorities |= bit;
+        }
+    }
+
+    pub fn toggle_list(&mut self, id: u64) {
+        if let Some(pos) = self.list_ids.iter().position(|x| *x == id) {
+            self.list_ids.remove(pos);
+        } else {
+            self.list_ids.push(id);
+        }
+    }
+
+    pub fn toggle_tag(&mut self, tag: &str) {
+        if let Some(pos) = self.tags.iter().position(|x| x == tag) {
+            self.tags.remove(pos);
+        } else {
+            self.tags.push(tag.to_string());
+        }
+    }
+
+    /// 工具栏摘要，例如「3 个清单 · 隐藏已完成」。
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.list_ids.is_empty() {
+            parts.push(format!("{} 个清单", self.list_ids.len()));
+        }
+        if !self.tags.is_empty() {
+            parts.push(format!("{} 个标签", self.tags.len()));
+        }
+        if self.priorities != ALL_PRIORITIES {
+            parts.push(format!(
+                "{} 档优先级",
+                (0..4).filter(|i| self.priorities & (1 << i) != 0).count()
+            ));
+        }
+        if self.hide_completed {
+            parts.push("隐藏已完成".to_string());
+        }
+        if self.only_overdue {
+            parts.push("只看逾期".to_string());
+        }
+        if parts.is_empty() {
+            "全部任务".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+/// 按筛选条件保留任务。
+pub fn filter_todos<'a>(todos: &[&'a Todo], f: &GanttFilter, now: i64) -> Vec<&'a Todo> {
+    todos
+        .iter()
+        .copied()
+        .filter(|t| !(f.hide_completed && t.completed))
+        .filter(|t| !f.only_overdue || is_overdue_at(t, now))
+        .filter(|t| f.accepts_priority(t.priority))
+        .filter(|t| f.accepts_list(t.list_id))
+        .filter(|t| f.accepts_tag(&t.tags))
+        .collect()
 }
 
 #[cfg(test)]
@@ -751,5 +904,162 @@ mod tests {
             (mar.x - expected).abs() < 1e-2,
             "3 月起点应按 1 月 31 天 + 2 月 28 天计算"
         );
+    }
+
+    // ── 筛选 ──────────────────────────────────────────────
+
+    fn todo_with(id: u64, priority: Priority, list_id: u64, tags: &[&str]) -> Todo {
+        let mut t = Todo::new(id, format!("任务{id}"), list_id, None, priority);
+        t.tags = tags.iter().map(|s| s.to_string()).collect();
+        t
+    }
+
+    #[test]
+    fn default_filter_hides_completed_and_keeps_the_rest() {
+        let open = todo_with(1, Priority::None, 1, &[]);
+        let mut done = todo_with(2, Priority::None, 1, &[]);
+        done.completed = true;
+        let out = filter_todos(&[&open, &done], &GanttFilter::default(), 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 1, "默认应隐藏已完成");
+    }
+
+    #[test]
+    fn showing_completed_restores_them() {
+        let open = todo_with(1, Priority::None, 1, &[]);
+        let mut done = todo_with(2, Priority::None, 1, &[]);
+        done.completed = true;
+        let f = GanttFilter { hide_completed: false, ..GanttFilter::default() };
+        assert_eq!(filter_todos(&[&open, &done], &f, 0).len(), 2);
+    }
+
+    #[test]
+    fn only_overdue_keeps_past_due_open_tasks() {
+        let now = 1_000_000i64;
+        let mut overdue = todo_with(1, Priority::None, 1, &[]);
+        overdue.due_at = Some(now - 10);
+        let mut future = todo_with(2, Priority::None, 1, &[]);
+        future.due_at = Some(now + 1000);
+        let mut nodate = todo_with(3, Priority::None, 1, &[]);
+        nodate.due_at = None;
+        // 已完成即使过期也不算逾期
+        let mut done_past = todo_with(4, Priority::None, 1, &[]);
+        done_past.due_at = Some(now - 10);
+        done_past.completed = true;
+
+        let f = GanttFilter { only_overdue: true, hide_completed: false, ..GanttFilter::default() };
+        let out = filter_todos(&[&overdue, &future, &nodate, &done_past], &f, now);
+        assert_eq!(out.len(), 1, "只留逾期未完成");
+        assert_eq!(out[0].id, 1);
+    }
+
+    #[test]
+    fn priority_filter_is_a_bitmap_intersection() {
+        let high = todo_with(1, Priority::High, 1, &[]);
+        let none = todo_with(2, Priority::None, 1, &[]);
+        let f = GanttFilter { priorities: priority_bit(Priority::High), ..GanttFilter::default() };
+        let out = filter_todos(&[&high, &none], &f, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].priority, Priority::High);
+    }
+
+    #[test]
+    fn toggling_off_the_last_priority_falls_back_to_all() {
+        let mut f = GanttFilter::default();
+        for p in [Priority::High, Priority::Medium, Priority::Low, Priority::None] {
+            f.toggle_priority(p);
+        }
+        assert_eq!(
+            f.priorities, ALL_PRIORITIES,
+            "全部取消后应回落全选，而不是留下空视图"
+        );
+    }
+
+    #[test]
+    fn toggling_one_priority_off_narrows_the_set() {
+        let mut f = GanttFilter::default();
+        f.toggle_priority(Priority::Low);
+        assert!(!f.accepts_priority(Priority::Low));
+        assert!(f.accepts_priority(Priority::High));
+        f.toggle_priority(Priority::Low);
+        assert!(f.accepts_priority(Priority::Low), "再点一次应恢复选中");
+    }
+
+    #[test]
+    fn empty_list_selection_means_all_lists() {
+        let a = todo_with(1, Priority::None, 1, &[]);
+        let b = todo_with(2, Priority::None, 7, &[]);
+        let mut f = GanttFilter::default();
+        assert_eq!(filter_todos(&[&a, &b], &f, 0).len(), 2);
+        f.toggle_list(7);
+        let out = filter_todos(&[&a, &b], &f, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].list_id, 7);
+        f.toggle_list(7);
+        assert!(f.list_ids.is_empty(), "取消最后一个应回到不限清单");
+    }
+
+    #[test]
+    fn tag_filter_matches_any_selected_tag() {
+        let x = todo_with(1, Priority::None, 1, &["重要"]);
+        let y = todo_with(2, Priority::None, 1, &["阅读", "汇报"]);
+        let z = todo_with(3, Priority::None, 1, &[]);
+        let mut f = GanttFilter::default();
+        f.toggle_tag("汇报");
+        f.toggle_tag("重要");
+        let out = filter_todos(&[&x, &y, &z], &f, 0);
+        assert_eq!(out.len(), 2, "命中任意一个标签即保留");
+        assert!(out.iter().all(|t| t.id != 3), "无标签任务应被排除");
+    }
+
+    #[test]
+    fn filters_combine_with_and() {
+        let now = 500i64;
+        let keep = todo_with(1, Priority::High, 3, &["工作"]);
+        let keep_ts = {
+            let mut t = keep.clone();
+            t.due_at = Some(now + 10);
+            t
+        };
+        let wrong_list = todo_with(2, Priority::High, 9, &["工作"]);
+        let wrong_priority = todo_with(3, Priority::Low, 3, &["工作"]);
+        let wrong_tag = todo_with(4, Priority::High, 3, &[]);
+
+        let f = GanttFilter {
+            hide_completed: true,
+            only_overdue: false,
+            priorities: priority_bit(Priority::High),
+            list_ids: vec![3],
+            tags: vec!["工作".to_string()],
+        };
+        let out = filter_todos(&[&keep_ts, &wrong_list, &wrong_priority, &wrong_tag], &f, now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 1, "多个条件之间是且的关系");
+        // 没有截止时间的任务虽然能通过筛选，但不会出现在甘特图上（由 build_bars 过滤）
+        assert!(build_bars(&[&keep], &Timeline::new(Local::now().date_naive(), Zoom::Day)).is_empty());
+    }
+
+    #[test]
+    fn is_default_tracks_the_factory_state() {
+        let f = GanttFilter::default();
+        assert!(f.is_default());
+        assert!(!GanttFilter { only_overdue: true, ..GanttFilter::default() }.is_default());
+        assert!(!GanttFilter { hide_completed: false, ..GanttFilter::default() }.is_default());
+    }
+
+    #[test]
+    fn summary_describes_the_active_scope() {
+        assert_eq!(
+            GanttFilter { hide_completed: false, ..GanttFilter::default() }.summary(),
+            "全部任务"
+        );
+        // 默认开着「隐藏已完成」，所以摘要不是「全部任务」
+        assert_eq!(GanttFilter::default().summary(), "隐藏已完成");
+        let mut f = GanttFilter::default();
+        f.toggle_list(1);
+        f.toggle_list(2);
+        f.toggle_tag("重要");
+        f.toggle_priority(Priority::Low);
+        assert_eq!(f.summary(), "2 个清单 · 1 个标签 · 3 档优先级 · 隐藏已完成");
     }
 }

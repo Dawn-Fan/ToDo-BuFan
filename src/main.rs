@@ -119,6 +119,8 @@ pub struct TodoApp {
     pub gantt_zoom: u8,
     /// 甘特图窗口锚点日；None 表示跟随今天
     pub gantt_anchor: Option<NaiveDate>,
+    /// 甘特图自带的筛选条件（仅内存，不写数据文件）
+    pub gantt_filter: gantt::GanttFilter,
     /// 甘特图「跳到指定日期」输入框
     pub gantt_jump_input: Entity<InputState>,
     /// 侧边栏是否收起
@@ -197,6 +199,15 @@ impl TodoApp {
             );
         }
 
+        // 甘特图初始筛选：默认隐藏已完成，两个开关可按启动参数翻转
+        let mut gantt_filter = gantt::GanttFilter::default();
+        if args.show_completed {
+            gantt_filter.hide_completed = false;
+        }
+        if args.only_overdue {
+            gantt_filter.only_overdue = true;
+        }
+
         let mut app = Self {
             data,
             view_mode: match args.view {
@@ -218,6 +229,7 @@ impl TodoApp {
             show_new_list: false,
             gantt_zoom,
             gantt_anchor,
+            gantt_filter,
             gantt_jump_input,
             sidebar_collapsed: false,
             expanded_attachments: Vec::new(),
@@ -696,6 +708,46 @@ impl TodoApp {
     pub fn set_gantt_zoom(&mut self, level: u8, cx: &mut Context<Self>) {
         if self.gantt_zoom != level {
             self.gantt_zoom = level;
+            cx.notify();
+        }
+    }
+
+    /// 甘特图要画的任务：**全部任务**经筛选器过滤，不跟随左侧导航。
+    ///
+    /// 跟随导航会让跨清单的排期看不全，依赖连线两端也可能被切掉。
+    pub fn gantt_todos(&self) -> Vec<&Todo> {
+        let all: Vec<&Todo> = self.data.todos.iter().collect();
+        gantt::filter_todos(&all, &self.gantt_filter, self.now)
+    }
+
+    pub fn gantt_toggle_hide_completed(&mut self, cx: &mut Context<Self>) {
+        self.gantt_filter.hide_completed = !self.gantt_filter.hide_completed;
+        cx.notify();
+    }
+
+    pub fn gantt_toggle_only_overdue(&mut self, cx: &mut Context<Self>) {
+        self.gantt_filter.only_overdue = !self.gantt_filter.only_overdue;
+        cx.notify();
+    }
+
+    pub fn gantt_toggle_priority(&mut self, p: Priority, cx: &mut Context<Self>) {
+        self.gantt_filter.toggle_priority(p);
+        cx.notify();
+    }
+
+    pub fn gantt_toggle_list(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.gantt_filter.toggle_list(id);
+        cx.notify();
+    }
+
+    pub fn gantt_toggle_tag(&mut self, tag: String, cx: &mut Context<Self>) {
+        self.gantt_filter.toggle_tag(&tag);
+        cx.notify();
+    }
+
+    pub fn gantt_reset_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.gantt_filter.is_default() {
+            self.gantt_filter = gantt::GanttFilter::default();
             cx.notify();
         }
     }

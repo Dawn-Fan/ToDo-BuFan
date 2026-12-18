@@ -88,6 +88,10 @@ pub struct LaunchArgs {
     pub zoom: Option<u8>,
     /// 甘特图窗口锚点日期原文，交给时间解析处理
     pub date: Option<String>,
+    /// 甘特图显示已完成任务（关掉默认的「隐藏已完成」）
+    pub show_completed: bool,
+    /// 甘特图只显示逾期未完成
+    pub only_overdue: bool,
     pub dark: bool,
     pub help: bool,
 }
@@ -110,6 +114,8 @@ pub const USAGE: &str = "\
   --nav=<导航>                all | today | next7 | inbox | done | list:<ID> | tag:<名称>
   --zoom=day|week|month       甘特图缩放档位（配合 --view=gantt 使用）
   --date=<日期>               甘特图窗口锚点，支持 2027-01-05 或「下周一」这类写法
+  --show-completed            甘特图显示已完成任务（默认隐藏）
+  --only-overdue              甘特图只显示逾期未完成
   --data=<路径>               改用指定的数据文件
   --dark                      以深色主题启动
   --help, -h                  显示本说明
@@ -133,6 +139,14 @@ where
         }
         if raw == "--dark" {
             out.dark = true;
+            continue;
+        }
+        if raw == "--show-completed" {
+            out.show_completed = true;
+            continue;
+        }
+        if raw == "--only-overdue" {
+            out.only_overdue = true;
             continue;
         }
         if !raw.starts_with("--") {
@@ -388,6 +402,14 @@ mod tests {
     }
 
     #[test]
+    fn filter_flags_are_opt_in() {
+        let a = p(&[]).unwrap();
+        assert!(!a.show_completed && !a.only_overdue, "默认隐藏已完成、不只看逾期");
+        let b = p(&["--show-completed", "--only-overdue"]).unwrap();
+        assert!(b.show_completed && b.only_overdue);
+    }
+
+    #[test]
     fn usage_mentions_every_option() {
         for key in [
             "--view",
@@ -395,6 +417,8 @@ mod tests {
             "--data",
             "--zoom",
             "--date",
+            "--show-completed",
+            "--only-overdue",
             "--dark",
             "--help",
         ] {
