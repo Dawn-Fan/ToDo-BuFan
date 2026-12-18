@@ -216,32 +216,59 @@ pub struct Candidate {
     pub same_title: usize,
 }
 
+/// 标题归并用的键：去掉首尾空白，并把内部连续的空白压成一个空格。
+///
+/// 「22点 签到」和「22点  签到」在界面上看起来完全一样，按精确字符串归并
+/// 会留下两个一模一样的芯片，用户只会认为程序坏了。
+pub fn title_key(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut in_space = false;
+    for ch in title.trim().chars() {
+        if ch.is_whitespace() {
+            in_space = true;
+            continue;
+        }
+        if in_space && !out.is_empty() {
+            out.push(' ');
+        }
+        in_space = false;
+        out.push(ch);
+    }
+    out
+}
+
 /// 按标题归并候选，避免界面上出现多个一模一样的芯片。
 ///
-/// 输入是 `(任务 ID, 标题)`，按标题分组：
+/// 输入是 `(任务 ID, 标题)`，按 `title_key` 分组（忽略空白差异）：
 /// - 只出现一次 → 芯片就是标题
 /// - 出现多次 → 合并成一个芯片，标注 `标题 ×N`，ID 取最小的那个（即最早创建的）
 pub fn dedup_candidates(items: &[(u64, String)]) -> Vec<Candidate> {
-    let mut out: Vec<Candidate> = Vec::new();
+    let mut out: Vec<(String, Candidate)> = Vec::new();
     for (id, title) in items {
-        match out.iter_mut().find(|c| &c.label == title) {
-            Some(existing) => {
+        let key = title_key(title);
+        match out.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, existing)) => {
                 existing.same_title += 1;
                 // 取更早创建（ID 更小）的那个作为目标
                 if *id < existing.id {
                     existing.id = *id;
                 }
             }
-            None => out.push(Candidate { id: *id, label: title.clone(), same_title: 1 }),
+            None => out.push((
+                key,
+                Candidate { id: *id, label: title.trim().to_string(), same_title: 1 },
+            )),
         }
     }
     // 归并完再统一标注数量，避免第一遍不知道有几条
-    for c in out.iter_mut() {
-        if c.same_title > 1 {
-            c.label = format!("{} ×{}", c.label, c.same_title);
-        }
-    }
-    out
+    out.into_iter()
+        .map(|(_, mut c)| {
+            if c.same_title > 1 {
+                c.label = format!("{} ×{}", c.label, c.same_title);
+            }
+            c
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -270,6 +297,29 @@ mod tests {
         assert_eq!(got[0].same_title, 3);
         assert_eq!(got[1].label, "写周报", "不重复的标题不加数量");
         assert_eq!(got[1].same_title, 1);
+    }
+
+    #[test]
+    fn title_key_ignores_whitespace_differences() {
+        assert_eq!(title_key("22点 签到"), "22点 签到");
+        assert_eq!(title_key("22点  签到"), "22点 签到", "连续空格应压成一个");
+        assert_eq!(title_key("  写周报  "), "写周报", "首尾空白应去掉");
+        assert_eq!(title_key("写\t周报"), "写 周报");
+        // 真实数据里就出现过这种只差空白的同名任务
+        assert_eq!(title_key("22点 签到"), title_key("22点  签到"));
+    }
+
+    #[test]
+    fn dedup_groups_titles_that_differ_only_by_whitespace() {
+        let items = vec![
+            (1u64, "22点 签到".to_string()),
+            (2, "22点  签到".to_string()),
+            (3, " 22点 签到 ".to_string()),
+        ];
+        let got = dedup_candidates(&items);
+        assert_eq!(got.len(), 1, "只差空白的标题应归并成一个芯片");
+        assert_eq!(got[0].label, "22点 签到 ×3");
+        assert_eq!(got[0].id, 1);
     }
 
     #[test]
