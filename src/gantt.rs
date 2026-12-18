@@ -585,6 +585,97 @@ pub fn empty_reason(
     }
 }
 
+/// 拖拽方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragMode {
+    /// 按住条形中部整体平移，工期不变
+    Move,
+    /// 拖左边缘，只改开始时间
+    ResizeStart,
+    /// 拖右边缘，只改截止时间
+    ResizeEnd,
+}
+
+/// 整天偏移，保留原有的时:分。
+fn shift_days(ts: i64, days: i64) -> Option<i64> {
+    let dt = DateTime::from_timestamp(ts, 0)?.with_timezone(&Local);
+    Some((dt + Duration::days(days)).timestamp())
+}
+
+/// 计算拖拽后的新时间。返回 `None` 表示应当忽略这次拖动。
+///
+/// 规则（已确认的产品决策）：
+/// - 已完成任务不允许改期，避免误改历史记录；
+/// - 吸附到整天，保留任务原有的时:分（不会把「今天10点」拖成 00:00）；
+/// - 最小工期 1 天：拉伸时截止不得早于开始；
+/// - 没有开始时间的任务：平移只改截止；只有拖左边缘才会创建开始时间
+///   （默认取截止前一天再偏移）。
+///
+/// 返回 `(新的 start_at, 新的 due_at)`。
+pub fn apply_drag(todo: &Todo, mode: DragMode, delta_days: i64) -> Option<(Option<i64>, i64)> {
+    if todo.completed || delta_days == 0 {
+        return None;
+    }
+    let due = todo.due_at?;
+
+    match mode {
+        DragMode::Move => {
+            let new_due = shift_days(due, delta_days)?;
+            let new_start = todo.start_at.and_then(|s| shift_days(s, delta_days));
+            Some((new_start, new_due))
+        }
+        DragMode::ResizeEnd => {
+            let mut new_due = shift_days(due, delta_days)?;
+            if let Some(s) = todo.start_at {
+                // 截止不得早于开始，同一天算最小工期
+                if date_of_ts(new_due) < date_of_ts(s) {
+                    new_due = shift_days(s, 0)?;
+                }
+            }
+            Some((todo.start_at, new_due))
+        }
+        DragMode::ResizeStart => {
+            // 无开始时间时，先按「截止前一天」造一个，再应用偏移
+            let base = match todo.start_at {
+                Some(s) => s,
+                None => shift_days(due, -1)?,
+            };
+            let mut new_start = shift_days(base, delta_days)?;
+            if date_of_ts(new_start) > date_of_ts(due) {
+                new_start = shift_days(due, 0)?;
+            }
+            Some((Some(new_start), due))
+        }
+    }
+}
+
+/// 边缘热区宽度上下限（像素）。
+const EDGE_MAX: f32 = 12.0;
+const EDGE_MIN: f32 = 5.0;
+/// 条形至少要这么宽才区分左右拉伸热区，否则整根都算平移。
+const RESIZABLE_MIN: f32 = 28.0;
+
+/// 条形上某个水平位置对应的拖拽方式；不在条形范围内返回 None。
+///
+/// 热区宽度按条形宽度自适应。固定 8px 的话，一天宽的条形（约 14px）左右两个
+/// 热区会重叠、中间挤不出「平移」区，几乎点不中；太窄的条形则干脆只响应平移。
+pub fn drag_mode_at(x: f32, bx: f32, bw: f32) -> Option<DragMode> {
+    if x < bx || x > bx + bw {
+        return None;
+    }
+    if bw < RESIZABLE_MIN {
+        return Some(DragMode::Move);
+    }
+    let edge = (bw * 0.22).clamp(EDGE_MIN, EDGE_MAX);
+    if x <= bx + edge {
+        Some(DragMode::ResizeStart)
+    } else if x >= bx + bw - edge {
+        Some(DragMode::ResizeEnd)
+    } else {
+        Some(DragMode::Move)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,5 +1227,170 @@ mod tests {
         // 后两种要给出下一步动作，否则用户会以为数据丢了
         assert!(msgs[1].contains("今天") || msgs[1].contains("翻页"));
         assert!(msgs[2].contains("筛选") || msgs[2].contains("重置"));
+    }
+
+    // ── 拖拽改期 ──────────────────────────────────────────
+
+    /// 当天 0 点的时间戳，便于按天断言。
+    fn midnight(day: NaiveDate) -> i64 {
+        use chrono::TimeZone;
+        Local
+            .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
+            .single()
+            .expect("测试用时刻应唯一")
+            .timestamp()
+    }
+
+    fn hm(day: NaiveDate, hour: u32, min: u32) -> i64 {
+        use chrono::TimeZone;
+        Local
+            .from_local_datetime(&day.and_hms_opt(hour, min, 0).unwrap())
+            .single()
+            .expect("测试用时刻应唯一")
+            .timestamp()
+    }
+
+    fn draggable(start: Option<i64>, due: i64) -> Todo {
+        let mut t = Todo::new(1, "拖我".into(), INBOX_LIST_ID, Some(due), Priority::None);
+        t.start_at = start;
+        t
+    }
+
+    #[test]
+    fn move_shifts_both_ends_and_keeps_duration() {
+        let s = d(2026, 12, 10);
+        let e = d(2026, 12, 15);
+        let t = draggable(Some(hm(s, 9, 30)), hm(e, 18, 0));
+        let (ns, nd) = apply_drag(&t, DragMode::Move, 3).expect("应允许平移");
+        assert_eq!(date_of_ts(nd), d(2026, 12, 18), "截止后移 3 天");
+        assert_eq!(date_of_ts(ns.unwrap()), d(2026, 12, 13), "开始同步后移 3 天");
+        assert_eq!(
+            (date_of_ts(nd) - date_of_ts(ns.unwrap())).num_days(),
+            (e - s).num_days(),
+            "工期应保持不变"
+        );
+    }
+
+    #[test]
+    fn drag_preserves_time_of_day() {
+        let t = draggable(Some(hm(d(2026, 12, 10), 9, 30)), hm(d(2026, 12, 15), 18, 0));
+        let (ns, nd) = apply_drag(&t, DragMode::Move, 5).unwrap();
+        assert_eq!(nd - midnight(date_of_ts(nd)), 18 * 3600, "截止应仍是 18:00");
+        assert_eq!(
+            ns.unwrap() - midnight(date_of_ts(ns.unwrap())),
+            9 * 3600 + 30 * 60,
+            "开始应仍是 09:30，不被抹成 00:00"
+        );
+    }
+
+    #[test]
+    fn move_without_start_only_changes_due() {
+        let t = draggable(None, hm(d(2026, 12, 15), 18, 0));
+        let (ns, nd) = apply_drag(&t, DragMode::Move, 2).unwrap();
+        assert!(ns.is_none(), "没有开始时间的任务平移不应凭空造出一个开始时间");
+        assert_eq!(date_of_ts(nd), d(2026, 12, 17));
+    }
+
+    #[test]
+    fn resize_start_without_start_creates_it_one_day_before_due() {
+        let t = draggable(None, hm(d(2026, 12, 15), 18, 0));
+        let (ns, nd) = apply_drag(&t, DragMode::ResizeStart, -2).unwrap();
+        // 基线是截止前一天（12-14），再往前拖 2 天 → 12-12
+        assert_eq!(date_of_ts(ns.unwrap()), d(2026, 12, 12));
+        assert_eq!(nd, t.due_at.unwrap(), "拖左边缘不应改动截止时间");
+    }
+
+    #[test]
+    fn resize_end_moves_only_due() {
+        let t = draggable(Some(hm(d(2026, 12, 10), 9, 0)), hm(d(2026, 12, 15), 18, 0));
+        let (ns, nd) = apply_drag(&t, DragMode::ResizeEnd, 4).unwrap();
+        assert_eq!(ns, t.start_at, "拖右边缘不应改动开始时间");
+        assert_eq!(date_of_ts(nd), d(2026, 12, 19));
+    }
+
+    #[test]
+    fn resize_end_cannot_push_due_before_start() {
+        let t = draggable(Some(hm(d(2026, 12, 10), 9, 0)), hm(d(2026, 12, 15), 18, 0));
+        let (_ns, nd) = apply_drag(&t, DragMode::ResizeEnd, -20).unwrap();
+        assert_eq!(
+            date_of_ts(nd),
+            d(2026, 12, 10),
+            "截止最多收到与开始同一天，不能倒挂"
+        );
+    }
+
+    #[test]
+    fn resize_start_cannot_pass_due() {
+        let t = draggable(Some(hm(d(2026, 12, 10), 9, 0)), hm(d(2026, 12, 15), 18, 0));
+        let (ns, _nd) = apply_drag(&t, DragMode::ResizeStart, 30).unwrap();
+        assert_eq!(
+            date_of_ts(ns.unwrap()),
+            d(2026, 12, 15),
+            "开始最多推到与截止同一天"
+        );
+    }
+
+    #[test]
+    fn completed_tasks_refuse_drag() {
+        let mut t = draggable(Some(hm(d(2026, 12, 10), 9, 0)), hm(d(2026, 12, 15), 18, 0));
+        t.completed = true;
+        for m in [DragMode::Move, DragMode::ResizeStart, DragMode::ResizeEnd] {
+            assert!(apply_drag(&t, m, 3).is_none(), "已完成任务不应允许改期");
+        }
+    }
+
+    #[test]
+    fn zero_delta_and_missing_due_are_ignored() {
+        let t = draggable(None, hm(d(2026, 12, 15), 18, 0));
+        assert!(apply_drag(&t, DragMode::Move, 0).is_none(), "没移动就不该写盘");
+        let nodue = Todo::new(2, "无截止".into(), INBOX_LIST_ID, None, Priority::None);
+        assert!(apply_drag(&nodue, DragMode::Move, 3).is_none());
+    }
+
+    #[test]
+    fn drag_across_month_boundary_uses_calendar_days() {
+        // 12-30 往后拖 3 天要跨到次年 1 月，且时分不变
+        let t = draggable(None, hm(d(2026, 12, 30), 23, 30));
+        let (_ns, nd) = apply_drag(&t, DragMode::Move, 3).unwrap();
+        assert_eq!(date_of_ts(nd), d(2027, 1, 2));
+        assert_eq!(nd - midnight(date_of_ts(nd)), 23 * 3600 + 30 * 60);
+    }
+
+    #[test]
+    fn hit_outside_the_bar_is_ignored() {
+        assert_eq!(drag_mode_at(100.0, 120.0, 100.0), None, "条形左侧之外");
+        assert_eq!(drag_mode_at(250.0, 120.0, 100.0), None, "条形右侧之外");
+        assert_eq!(drag_mode_at(120.0, 120.0, 100.0), Some(DragMode::ResizeStart));
+        assert_eq!(drag_mode_at(220.0, 120.0, 100.0), Some(DragMode::ResizeEnd));
+    }
+
+    #[test]
+    fn wide_bar_has_three_zones() {
+        // 100px 宽：热区 = 0.22*100 = 22，被上限压到 12
+        assert_eq!(drag_mode_at(5.0, 0.0, 100.0), Some(DragMode::ResizeStart));
+        assert_eq!(drag_mode_at(50.0, 0.0, 100.0), Some(DragMode::Move));
+        assert_eq!(drag_mode_at(95.0, 0.0, 100.0), Some(DragMode::ResizeEnd));
+        // 越过右界仍然是 None
+        assert_eq!(drag_mode_at(125.0, 0.0, 100.0), None);
+    }
+
+    #[test]
+    fn narrow_bar_only_moves_so_zones_never_overlap() {
+        // 一天宽（14px）的条形若仍按固定 8px 分热区，左右会重叠且没有平移区
+        for x in [0.0, 5.0, 7.0, 14.0] {
+            assert_eq!(
+                drag_mode_at(x, 0.0, 14.0),
+                Some(DragMode::Move),
+                "窄条形在 x={x} 处应整体可平移"
+            );
+        }
+    }
+
+    #[test]
+    fn medium_bar_edge_scales_with_width() {
+        // 30px 宽：热区 = 0.22*30 = 6.6px，中间仍留有平移区
+        assert_eq!(drag_mode_at(3.0, 0.0, 30.0), Some(DragMode::ResizeStart));
+        assert_eq!(drag_mode_at(15.0, 0.0, 30.0), Some(DragMode::Move));
+        assert_eq!(drag_mode_at(28.0, 0.0, 30.0), Some(DragMode::ResizeEnd));
     }
 }

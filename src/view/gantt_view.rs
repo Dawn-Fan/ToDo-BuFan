@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use super::palette::Palette;
 use super::widgets::{circle_checkbox, empty_state};
-use crate::gantt::{Bar, Timeline, Zoom, build_bars};
+use crate::gantt::{Bar, Timeline, Zoom, build_bars, drag_mode_at};
 use crate::{TodoApp, truncate};
 
 /// 左侧任务树列宽。
@@ -350,13 +350,18 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .border_color(pal.grid);
 
         if let Some(b) = bar {
-            row = row.child(bar_element(&b, pal, cx));
+            // 正在拖的那根条形叠加预览位移
+            let preview = app
+                .gantt_drag
+                .filter(|d| d.todo_id == b.todo_id)
+                .map(|d| (d.mode, d.delta_days));
+            row = row.child(bar_element(&b, pal, preview, zoom.px_per_day(), cx));
         }
         body = body.child(row);
     }
 
-    // 单层背景：周末底色 + 月 / 周分隔线 + 今天红线
-    let grid = grid_layer(&timeline, rows.len(), pal);
+    // 单层背景 + 拖拽探针
+    let grid = body_overlay(&timeline, &rows, &bars, pal, cx);
 
     div()
         .flex_1()
@@ -396,8 +401,170 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .into_any_element()
 }
 
+/// 一行的命中信息：行号、任务 ID、是否已完成、条形左边界与宽度。
+type Hit = (usize, u64, bool, f32, f32);
+
+/// 把窗口坐标换算成条形区内容坐标，判断落在哪根条形的哪个部位。
+///
+/// `ox` / `oy` 是条形区在窗口里的实际原点，滚动后依然正确。
+fn hit_test(
+    ox: f32,
+    oy: f32,
+    hits: &[Hit],
+    pos: gpui_kit::Point<Pixels>,
+) -> Option<(u64, crate::gantt::DragMode)> {
+    let x = f32::from(pos.x) - ox;
+    let y = f32::from(pos.y) - oy;
+    if x < 0.0 || y < 0.0 {
+        return None;
+    }
+    let row = (y / ROW_HEIGHT).floor() as usize;
+    let (id, completed, bx, bw) = hits
+        .iter()
+        .find(|(r, ..)| *r == row)
+        .map(|(_, id, c, l, w)| (*id, *c, *l, *w))?;
+    if completed {
+        return None;
+    }
+    drag_mode_at(x, bx, bw).map(|m| (id, m))
+}
+/// 一层画布：画背景元素，同时充当拖拽探针。
+///
+/// `window.on_mouse_event` 只能在元素 paint 阶段调用，所以借画布的 paint 闭包注册。
+fn body_overlay(
+    timeline: &Timeline,
+    rows: &[&&crate::model::Todo],
+    bars: &[Bar],
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+) -> impl IntoElement {
+    let h = rows.len() as f32 * ROW_HEIGHT;
+    let w = timeline.total_width();
+    let bands: Vec<(f32, f32)> = timeline
+        .bottom
+        .iter()
+        .filter(|t| t.is_weekend)
+        .map(|t| (t.x, t.width))
+        .collect();
+    // 日档按上层（月）画分隔线，其余按下层刻度画
+    let lines: Vec<f32> = if timeline.zoom == Zoom::Day {
+        timeline.top.iter().skip(1).map(|g| g.x).collect()
+    } else {
+        timeline.bottom.iter().skip(1).map(|t| t.x).collect()
+    };
+    let today_x = timeline.today_x;
+    let weekend = pal.weekend;
+    let grid = pal.grid;
+    let danger = pal.danger;
+
+    let hits: std::rc::Rc<Vec<Hit>> = std::rc::Rc::new(
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                bars.iter()
+                    .find(|b| b.todo_id == t.id)
+                    .map(|b| (i, b.todo_id, b.completed, b.x, b.width))
+            })
+            .collect(),
+    );
+    let entity = cx.entity().clone();
+    let zoom = timeline.zoom;
+
+    canvas(
+        move |_, _, _| (),
+        move |bounds, _, window, _cx| {
+            let ox = bounds.origin.x;
+            let oy = bounds.origin.y;
+
+            for (x, bw) in &bands {
+                let mut p = PathBuilder::fill();
+                p.move_to(point(ox + px(*x), oy));
+                p.line_to(point(ox + px(*x + *bw), oy));
+                p.line_to(point(ox + px(*x + *bw), oy + px(h)));
+                p.line_to(point(ox + px(*x), oy + px(h)));
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, weekend);
+                }
+            }
+            for x in &lines {
+                let mut p = PathBuilder::stroke(px(1.0));
+                p.move_to(point(ox + px(*x), oy));
+                p.line_to(point(ox + px(*x), oy + px(h)));
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, grid);
+                }
+            }
+            if let Some(x) = today_x {
+                let mut p = PathBuilder::stroke(px(2.0));
+                p.move_to(point(ox + px(x), oy));
+                p.line_to(point(ox + px(x), oy + px(h)));
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, danger);
+                }
+            }
+
+            let ox_f = f32::from(ox);
+            let oy_f = f32::from(oy);
+
+            let e = entity.clone();
+            let hits = std::rc::Rc::clone(&hits);
+            window.on_mouse_event(move |ev: &MouseDownEvent, _phase, _w, cx| {
+                if let Some((id, mode)) = hit_test(ox_f, oy_f, &hits, ev.position) {
+                    e.update(cx, |this, cx| {
+                        this.gantt_drag = Some(crate::GanttDrag {
+                            todo_id: id,
+                            mode,
+                            grab_x: f32::from(ev.position.x),
+                            delta_days: 0,
+                        });
+                        cx.notify();
+                    });
+                }
+            });
+
+            let e = entity.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, _phase, _w, cx| {
+                if ev.pressed_button.is_none() {
+                    return;
+                }
+                let x = f32::from(ev.position.x);
+                e.update(cx, |this, cx| {
+                    let Some(drag) = this.gantt_drag.as_mut() else {
+                        return;
+                    };
+                    let days = crate::gantt::px_to_day_delta(x - drag.grab_x, zoom);
+                    if days != drag.delta_days {
+                        drag.delta_days = days;
+                        cx.notify();
+                    }
+                });
+            });
+
+            window.on_mouse_event(move |_ev: &MouseUpEvent, _phase, _w, cx| {
+                if entity.read(cx).gantt_drag.is_some() {
+                    entity.update(cx, |this, cx| this.commit_gantt_drag(cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    .left(px(0.0))
+    .top(px(0.0))
+    .w(px(w))
+    .h(px(h))
+    .flex_none()
+}
+
 /// 单根条形：轨道用主色浅色版，进度用主色实心，标题放在条形右侧外部。
-fn bar_element(b: &Bar, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
+///
+/// `drag` 为进行中的预览位移（天），只影响渲染不落盘。
+fn bar_element(
+    b: &Bar,
+    pal: &Palette,
+    drag: Option<(crate::gantt::DragMode, i64)>,
+    px_per_day: f32,
+    cx: &mut Context<TodoApp>,
+) -> impl IntoElement {
     let base: Hsla = if b.completed {
         pal.text_quaternary
     } else if b.overdue {
@@ -408,7 +575,23 @@ fn bar_element(b: &Bar, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoEl
     let track = Hsla { a: 0.22, ..base };
     let ratio = (b.progress.min(100) as f32) / 100.0;
     let id = b.todo_id;
-    let label_x = b.x + b.width + 8.0;
+
+    // 预览位移：平移改左边界，拉伸改宽度，最小不少于一格
+    let mut x = b.x;
+    let mut w = b.width;
+    if let Some((mode, days)) = drag {
+        let dx = days as f32 * px_per_day;
+        match mode {
+            crate::gantt::DragMode::Move => x += dx,
+            crate::gantt::DragMode::ResizeEnd => w = (w + dx).max(px_per_day),
+            crate::gantt::DragMode::ResizeStart => {
+                let nw = (w - dx).max(px_per_day);
+                x += w - nw;
+                w = nw;
+            }
+        }
+    }
+    let label_x = x + w + 8.0;
 
     div()
         .absolute()
@@ -417,9 +600,9 @@ fn bar_element(b: &Bar, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoEl
             div()
                 .id(("bar", id))
                 .absolute()
-                .left(px(b.x))
+                .left(px(x))
                 .top(px(7.0))
-                .w(px(b.width))
+                .w(px(w))
                 .h(px(ROW_HEIGHT - 14.0))
                 .rounded(px(5.0))
                 .bg(track)
@@ -435,7 +618,7 @@ fn bar_element(b: &Bar, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoEl
                         .left(px(0.0))
                         .top(px(0.0))
                         .h_full()
-                        .w(px(b.width * ratio))
+                        .w(px(w * ratio))
                         .bg(base),
                 ),
         )
@@ -677,70 +860,4 @@ fn nav_button(
                 .text_color(pal.text_secondary)
                 .child(label),
         )
-}
-
-/// 一层 canvas 画完所有背景元素：周末底色、刻度分隔线、今天红线。
-///
-/// 之前每行都渲染一遍全部刻度，月档下 180 行 × 180 刻度会生成约三万个 div；
-/// 挪到这里后与行数无关。
-fn grid_layer(timeline: &Timeline, rows: usize, pal: &Palette) -> impl IntoElement {
-    let h = rows as f32 * ROW_HEIGHT;
-    let w = timeline.total_width();
-    let bands: Vec<(f32, f32)> = timeline
-        .bottom
-        .iter()
-        .filter(|t| t.is_weekend)
-        .map(|t| (t.x, t.width))
-        .collect();
-    // 日档按上层（月）画分隔线，其余按下层刻度画
-    let lines: Vec<f32> = if timeline.zoom == Zoom::Day {
-        timeline.top.iter().skip(1).map(|g| g.x).collect()
-    } else {
-        timeline.bottom.iter().skip(1).map(|t| t.x).collect()
-    };
-    let today_x = timeline.today_x;
-    let weekend = pal.weekend;
-    let grid = pal.grid;
-    let danger = pal.danger;
-
-    canvas(
-        move |_, _, _| (),
-        move |bounds, _, window, _cx| {
-            let ox = bounds.origin.x;
-            let oy = bounds.origin.y;
-
-            for (x, bw) in &bands {
-                let mut p = PathBuilder::fill();
-                p.move_to(point(ox + px(*x), oy));
-                p.line_to(point(ox + px(*x + *bw), oy));
-                p.line_to(point(ox + px(*x + *bw), oy + px(h)));
-                p.line_to(point(ox + px(*x), oy + px(h)));
-                if let Ok(path) = p.build() {
-                    window.paint_path(path, weekend);
-                }
-            }
-            for x in &lines {
-                let mut p = PathBuilder::stroke(px(1.0));
-                p.move_to(point(ox + px(*x), oy));
-                p.line_to(point(ox + px(*x), oy + px(h)));
-                if let Ok(path) = p.build() {
-                    window.paint_path(path, grid);
-                }
-            }
-            if let Some(x) = today_x {
-                let mut p = PathBuilder::stroke(px(2.0));
-                p.move_to(point(ox + px(x), oy));
-                p.line_to(point(ox + px(x), oy + px(h)));
-                if let Ok(path) = p.build() {
-                    window.paint_path(path, danger);
-                }
-            }
-        },
-    )
-    .absolute()
-    .left(px(0.0))
-    .top(px(0.0))
-    .w(px(w))
-    .h(px(h))
-    .flex_none()
 }

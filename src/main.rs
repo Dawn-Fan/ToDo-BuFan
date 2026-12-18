@@ -89,6 +89,17 @@ pub fn priority_color(p: Priority) -> u32 {
 }
 
 /// 应用主状态。
+/// 甘特图进行中的拖拽。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GanttDrag {
+    pub todo_id: u64,
+    pub mode: gantt::DragMode,
+    /// 起拖时的鼠标 X（窗口坐标）
+    pub grab_x: f32,
+    /// 当前累计位移（天），已按整天吸附
+    pub delta_days: i64,
+}
+
 pub struct TodoApp {
     pub data: AppData,
     pub view_mode: ViewMode,
@@ -121,6 +132,8 @@ pub struct TodoApp {
     pub gantt_anchor: Option<NaiveDate>,
     /// 甘特图自带的筛选条件（仅内存，不写数据文件）
     pub gantt_filter: gantt::GanttFilter,
+    /// 甘特图进行中的拖拽；None 表示没在拖
+    pub gantt_drag: Option<GanttDrag>,
     /// 甘特图「跳到指定日期」输入框
     pub gantt_jump_input: Entity<InputState>,
     /// 侧边栏是否收起
@@ -242,6 +255,7 @@ impl TodoApp {
             gantt_zoom,
             gantt_anchor,
             gantt_filter,
+            gantt_drag: None,
             gantt_jump_input,
             sidebar_collapsed: false,
             expanded_attachments: Vec::new(),
@@ -762,6 +776,43 @@ impl TodoApp {
             self.gantt_filter = gantt::GanttFilter::default();
             cx.notify();
         }
+    }
+
+    /// 松手提交拖拽：算出新时间、写盘、给反馈。
+    ///
+    /// 拖动过程中只改内存里的预览位移，不碰 `self.data`，避免每帧都落盘。
+    pub fn commit_gantt_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.gantt_drag.take() else {
+            return;
+        };
+        if drag.delta_days == 0 {
+            cx.notify();
+            return;
+        }
+        let Some(todo) = self.data.todos.iter().find(|t| t.id == drag.todo_id) else {
+            cx.notify();
+            return;
+        };
+        let Some((start, due)) = gantt::apply_drag(todo, drag.mode, drag.delta_days) else {
+            cx.notify();
+            return;
+        };
+        let title = todo.title.clone();
+        self.set_todo_time(drag.todo_id, start, Some(due), cx);
+        let verb = match drag.mode {
+            gantt::DragMode::Move => "改期",
+            gantt::DragMode::ResizeStart => "调整开始",
+            gantt::DragMode::ResizeEnd => "调整截止",
+        };
+        self.hint = Some(
+            format!(
+                "已{verb}「{}」→ {}",
+                truncate(&title, 14),
+                model::format_datetime(due)
+            )
+            .into(),
+        );
+        cx.notify();
     }
 
     /// 解析输入框里的日期并跳转。解析失败只提示，不改变当前窗口。
