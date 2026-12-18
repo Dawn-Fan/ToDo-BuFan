@@ -92,6 +92,8 @@ pub struct LaunchArgs {
     pub show_completed: bool,
     /// 甘特图只显示逾期未完成
     pub only_overdue: bool,
+    /// 甘特图优先级白名单，逗号分隔：high / medium / low / none（也接受高中低无）
+    pub priorities: Option<Vec<String>>,
     pub dark: bool,
     pub help: bool,
 }
@@ -106,6 +108,36 @@ pub fn parse_zoom(text: &str) -> Option<u8> {
     }
 }
 
+/// 把优先级写法归一成 high / medium / low / none，无法识别返回 None。
+pub fn normalize_priority(text: &str) -> Option<&'static str> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "high" | "h" | "高" | "紧急" => Some("high"),
+        "medium" | "mid" | "m" | "中" => Some("medium"),
+        "low" | "l" | "低" => Some("low"),
+        "none" | "n" | "无" | "没有" => Some("none"),
+        _ => None,
+    }
+}
+
+/// 解析逗号分隔的优先级列表，去重并保持出现顺序。
+pub fn parse_priority_list(text: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(',') {
+        if part.trim().is_empty() {
+            return Err("--priority 里有空的取值".to_string());
+        }
+        let name = normalize_priority(part)
+            .ok_or_else(|| format!("未知的优先级「{}」", part.trim()))?;
+        if !out.iter().any(|x| x == name) {
+            out.push(name.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err("--priority 至少要给一个档位".to_string());
+    }
+    Ok(out)
+}
+
 /// 用法说明文本。
 pub const USAGE: &str = "\
 用法：dida-gpui [参数]
@@ -116,6 +148,7 @@ pub const USAGE: &str = "\
   --date=<日期>               甘特图窗口锚点，支持 2027-01-05 或「下周一」这类写法
   --show-completed            甘特图显示已完成任务（默认隐藏）
   --only-overdue              甘特图只显示逾期未完成
+  --priority=<列表>           甘特图优先级白名单，逗号分隔：high,medium,low,none
   --data=<路径>               改用指定的数据文件
   --dark                      以深色主题启动
   --help, -h                  显示本说明
@@ -200,6 +233,10 @@ where
                     return Err("--date 缺少日期".to_string());
                 }
                 out.date = Some(v);
+            }
+            "--priority" => {
+                let v = take_value(key)?;
+                out.priorities = Some(parse_priority_list(&v)?);
             }
             other => return Err(format!("未知的参数「{other}」")),
         }
@@ -410,6 +447,30 @@ mod tests {
     }
 
     #[test]
+    fn priority_normalizes_aliases_and_dedups() {
+        assert_eq!(normalize_priority("HIGH"), Some("high"));
+        assert_eq!(normalize_priority(" 中 "), Some("medium"));
+        assert_eq!(normalize_priority("l"), Some("low"));
+        assert_eq!(normalize_priority("没有"), Some("none"));
+        assert_eq!(normalize_priority("urgent"), None);
+
+        let got = parse_priority_list("high, 高 ,medium").unwrap();
+        assert_eq!(got, vec!["high".to_string(), "medium".to_string()], "重复项应合并");
+    }
+
+    #[test]
+    fn priority_flag_parses_and_rejects_bad_values() {
+        let a = p(&["--priority=none,low"]).unwrap();
+        assert_eq!(
+            a.priorities,
+            Some(vec!["none".to_string(), "low".to_string()])
+        );
+        assert!(p(&["--priority=urgent"]).is_err());
+        assert!(p(&["--priority=high,,low"]).is_err(), "空取值应报错而不是静默忽略");
+        assert!(p(&["--priority="]).is_err());
+    }
+
+    #[test]
     fn usage_mentions_every_option() {
         for key in [
             "--view",
@@ -419,6 +480,7 @@ mod tests {
             "--date",
             "--show-completed",
             "--only-overdue",
+            "--priority",
             "--dark",
             "--help",
         ] {

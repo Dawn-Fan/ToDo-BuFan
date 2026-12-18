@@ -207,6 +207,18 @@ impl TodoApp {
         if args.only_overdue {
             gantt_filter.only_overdue = true;
         }
+        if let Some(names) = &args.priorities {
+            let mut bits = 0u8;
+            for name in names {
+                bits |= match name.as_str() {
+                    "high" => gantt::priority_bit(Priority::High),
+                    "medium" => gantt::priority_bit(Priority::Medium),
+                    "low" => gantt::priority_bit(Priority::Low),
+                    _ => gantt::priority_bit(Priority::None),
+                };
+            }
+            gantt_filter.priorities = bits;
+        }
 
         let mut app = Self {
             data,

@@ -35,12 +35,13 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let filtered = app.gantt_todos();
     let bars = build_bars(&filtered, &timeline);
     let total_dated = filtered.iter().filter(|t| t.due_at.is_some()).count();
-    // 空态要能区分「被筛掉了」和「不在当前时间窗口里」
-    let timeline_has_window_tasks = filtered.iter().any(|t| {
+    let any_dated_at_all = app.data.todos.iter().filter(|t| t.due_at.is_some()).count();
+    // 空态判定交给纯函数，视图只负责取文案
+    let in_window = filtered.iter().filter(|t| {
         t.due_at
             .and_then(crate::gantt::date_of_ts_opt)
             .is_some_and(|d| d >= timeline.start && d <= timeline.end)
-    });
+    }).count();
 
     // 参与甘特图的任务（与条形一一对应）
     let rows: Vec<_> = filtered
@@ -167,14 +168,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let filters = filter_bar(app, pal, cx);
 
     if rows.is_empty() {
-        // 两种空态要说清楚：是真的没有排期，还是被筛选条件挡住了
-        let message = if total_dated == 0 {
-            "还没有带日期的任务，给任务加上截止时间即可生成甘特图"
-        } else if !timeline_has_window_tasks {
-            "当前时间窗口内没有任务，点「今天」或翻页看看别的时段"
-        } else {
-            "当前筛选条件下没有任务，试试放宽筛选或点「重置」"
-        };
+        let reason = crate::gantt::empty_reason(in_window, total_dated, any_dated_at_all);
         return div()
             .flex_1()
             .min_h(px(0.0))
@@ -182,7 +176,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .flex_col()
             .child(toolbar)
             .child(filters)
-            .child(empty_state(IconName::ChartGantt, message, pal))
+            .child(empty_state(IconName::ChartGantt, reason.message(), pal))
             .into_any_element();
     }
 

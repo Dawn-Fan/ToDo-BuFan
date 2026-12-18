@@ -538,6 +538,53 @@ pub fn filter_todos<'a>(todos: &[&'a Todo], f: &GanttFilter, now: i64) -> Vec<&'
         .collect()
 }
 
+/// 甘特图空态的原因。三种情况下一步动作不同，不能混成一句「没有任务」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyReason {
+    /// 压根没有带截止时间的任务
+    NoDatedTasks,
+    /// 有排期，但都落在当前时间窗口之外
+    OutsideWindow,
+    /// 有排期也在窗口内，但被筛选条件挡住了
+    FilteredOut,
+}
+
+impl EmptyReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            EmptyReason::NoDatedTasks => {
+                "还没有带日期的任务，给任务加上截止时间即可生成甘特图"
+            }
+            EmptyReason::OutsideWindow => {
+                "当前时间窗口内没有任务，点「今天」或翻页看看别的时段"
+            }
+            EmptyReason::FilteredOut => "当前筛选条件下没有任务，试试放宽筛选或点「重置」",
+        }
+    }
+}
+
+/// 判定空态原因。
+///
+/// - `dated_in_window`：筛选后、且截止时间落在当前窗口内的任务数
+/// - `dated_total`：筛选后带截止时间的任务数
+/// - `any_dated_at_all`：未筛选前带截止时间的任务数
+pub fn empty_reason(
+    dated_in_window: usize,
+    dated_total: usize,
+    any_dated_at_all: usize,
+) -> EmptyReason {
+    if dated_in_window > 0 {
+        // 不该出现空态，按最接近的情况返回，交由调用方决定是否显示
+        EmptyReason::FilteredOut
+    } else if any_dated_at_all == 0 {
+        EmptyReason::NoDatedTasks
+    } else if dated_total == 0 {
+        EmptyReason::FilteredOut
+    } else {
+        EmptyReason::OutsideWindow
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,5 +1108,33 @@ mod tests {
         f.toggle_tag("重要");
         f.toggle_priority(Priority::Low);
         assert_eq!(f.summary(), "2 个清单 · 1 个标签 · 3 档优先级 · 隐藏已完成");
+    }
+
+    #[test]
+    fn empty_reason_distinguishes_the_three_cases() {
+        // 完全没有带日期的任务
+        assert_eq!(empty_reason(0, 0, 0), EmptyReason::NoDatedTasks);
+        // 有排期，但筛选后一条不剩
+        assert_eq!(empty_reason(0, 0, 5), EmptyReason::FilteredOut);
+        // 筛选后仍有排期任务，只是都落在窗口外
+        assert_eq!(empty_reason(0, 3, 5), EmptyReason::OutsideWindow);
+    }
+
+    #[test]
+    fn empty_messages_are_all_different_and_actionable() {
+        use std::collections::HashSet;
+        let msgs = [
+            EmptyReason::NoDatedTasks.message(),
+            EmptyReason::OutsideWindow.message(),
+            EmptyReason::FilteredOut.message(),
+        ];
+        assert_eq!(
+            msgs.iter().map(|s| s.to_string()).collect::<HashSet<_>>().len(),
+            3,
+            "三种空态文案必须互不相同"
+        );
+        // 后两种要给出下一步动作，否则用户会以为数据丢了
+        assert!(msgs[1].contains("今天") || msgs[1].contains("翻页"));
+        assert!(msgs[2].contains("筛选") || msgs[2].contains("重置"));
     }
 }
