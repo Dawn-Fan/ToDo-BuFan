@@ -65,17 +65,16 @@ impl MainView {
     }
 
     /// 是否已经实现。`false` 时主区渲染占位空态，图标栏用弱化配色。
+    ///
+    /// 日历视图已落地，目前四个视图全部可用。保留这个开关是为了下一个新视图
+    /// 接入时不用再想一遍「没做完的入口该长什么样」。
     pub fn ready(self) -> bool {
-        !matches!(self, MainView::Calendar)
+        true
     }
 
-    /// 占位视图给用户的说明，只在 [`MainView::ready`] 为 `false` 时有意义。
+    /// 未落地视图的占位说明，只在 [`MainView::ready`] 为 `false` 时有意义。
     pub fn pending_note(self) -> Option<&'static str> {
         match self {
-            MainView::Calendar => Some(
-                "日历视图还在开发中。想先看整月安排，可以用甘特图的「周」档。\n\
-                 上线后这里会按月铺开标了日期的任务，点某一天直接跳到甘特图的日档。",
-            ),
             _ => None,
         }
     }
@@ -144,17 +143,26 @@ mod tests {
     }
 
     #[test]
-    fn calendar_is_the_only_pending_view() {
+    fn all_views_are_landed() {
+        // 四个视图都已实现；ready 为 false 时必须给占位说明，不能是空白页
         for v in MainView::ALL {
-            assert_eq!(
-                v.ready(),
-                v != MainView::Calendar,
-                "{} 的落地状态与占位说明不一致",
-                v.key()
-            );
+            assert!(v.ready(), "{} 应已可用", v.key());
+            assert!(v.pending_note().is_none());
         }
-        assert!(MainView::Calendar.pending_note().is_some());
-        assert!(MainView::Tasks.pending_note().is_none());
+    }
+
+    #[test]
+    fn unlanded_view_must_carry_a_placeholder_note() {
+        // 这条锁住的是约定本身：以后再接新视图，ready/pending_note 不能各写各的
+        for v in MainView::ALL {
+            if !v.ready() {
+                assert!(
+                    v.pending_note().is_some(),
+                    "{} 未落地却没有占位说明",
+                    v.key()
+                );
+            }
+        }
     }
 
     #[test]

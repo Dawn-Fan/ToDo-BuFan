@@ -161,7 +161,7 @@ fn day_cell(
                 } else {
                     pal.text
                 })
-                .child(day.day0().to_string()),
+                .child(day.day().to_string()),
         )
         .child(
             div()

@@ -450,6 +450,19 @@ fn weekday_label(wd: Weekday) -> &'static str {
     }
 }
 
+/// 单字星期名，给月历表头这种一格只有几十字符宽的地方用。
+pub fn weekday_label_cn(wd: Weekday) -> &'static str {
+    match wd {
+        Weekday::Mon => "一",
+        Weekday::Tue => "二",
+        Weekday::Wed => "三",
+        Weekday::Thu => "四",
+        Weekday::Fri => "五",
+        Weekday::Sat => "六",
+        Weekday::Sun => "日",
+    }
+}
+
 /// 把任务换算成条形。只保留与时间窗口有交集的任务。
 ///
 /// 日档按**实际时刻**裁剪到那一天（00:00–24:00），所以「今天 09:00–17:00」
@@ -774,6 +787,32 @@ pub fn shift_start_for_new_due(start: Option<i64>, old_due: Option<i64>, new_due
         (Some(s), None) => Some(if s > new_due { new_due - 3600 } else { s }),
         (None, _) => None,
     }
+}
+
+/// 某一天要显示在月历格子里的任务：有截止日期、落在这一天，按截止时刻升序。
+///
+/// 已完成的任务也留在格子里（划掉显示），因为月历的职责是「这天排了什么」，
+/// 不是「这天还剩什么」。
+pub fn day_tasks<'a>(
+    todos: impl IntoIterator<Item = &'a Todo>,
+    day: NaiveDate,
+) -> Vec<&'a Todo> {
+    let mut picked: Vec<&Todo> = todos
+        .into_iter()
+        .filter(|t| t.due_at.is_some_and(|ts| date_of_ts(ts) == day))
+        .collect();
+    picked.sort_by_key(|t| (t.due_at.unwrap_or(0), t.id));
+    picked
+}
+
+/// 月历每格最多摆几条，多出来的折成「+N」。
+///
+/// 格子高度有限，不截断的话月末那几周会被长任务列表撑得整页滚动。
+pub const CELL_MAX_TASKS: usize = 3;
+
+/// 格子里放不下的条数。
+pub fn day_overflow(count: usize) -> usize {
+    count.saturating_sub(CELL_MAX_TASKS)
 }
 
 /// 甘特图空态的原因。三种情况下一步动作不同，不能混成一句「没有任务」。
@@ -1699,6 +1738,54 @@ mod tests {
     }
 
     /// 日档拖的是小时，不是天——同一条规则换个单位也要成立
+    #[test]
+    fn month_grid_first_in_month_cell_is_the_first_of_the_month() {
+        // 视图直接拿 day() 当格子里的数字，这里断言「当月第一格」确实是 1 号，
+        // 防止有人用 day0() 渲染出 0 / 29 这种差一天的日期
+        for anchor in [d(2026, 12, 17), d(2026, 6, 15), d(2027, 2, 10)] {
+            let grid = month_grid(anchor);
+            let first = grid
+                .into_iter()
+                .find(|x| x.month() == anchor.month() && x.year() == anchor.year())
+                .expect("网格里一定有当月日期");
+            assert_eq!(first.day(), 1, "{} 月的第一格应是 1 号", anchor.month());
+        }
+    }
+
+    #[test]
+    fn day_tasks_only_picks_that_calendar_day_and_sorts_by_time() {
+        let todos = vec![
+            make_todo(1, None, Some(ts("2026-12-17 18:00"))),
+            make_todo(2, None, Some(ts("2026-12-17 09:00"))),
+            make_todo(3, None, Some(ts("2026-12-18 09:00"))),
+            make_todo(4, None, None),
+        ];
+        let got: Vec<u64> = day_tasks(&todos, d(2026, 12, 17))
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(got, vec![2, 1], "同一天按截止时刻升序，跨天与无截止的不算");
+        assert!(day_tasks(&todos, d(2026, 12, 31)).is_empty());
+    }
+
+    #[test]
+    fn day_tasks_keep_completed_tasks_in_the_cell() {
+        let mut done = make_todo(1, None, Some(ts("2026-12-17 09:00")));
+        done.completed = true;
+        assert_eq!(
+            day_tasks(&[done], d(2026, 12, 17)).len(),
+            1,
+            "月历要显示这天排过什么，完成的也该在格子里"
+        );
+    }
+
+    #[test]
+    fn cell_overflow_counts_what_does_not_fit() {
+        assert_eq!(day_overflow(CELL_MAX_TASKS), 0);
+        assert_eq!(day_overflow(CELL_MAX_TASKS + 2), 2);
+        assert_eq!(day_overflow(1), 0, "少于上限不该出现负数");
+    }
+
     #[test]
     fn day_drag_moves_whole_hours() {
         let t = draggable(Some(hm(d(2026, 12, 15), 9, 0)), hm(d(2026, 12, 15), 18, 0));

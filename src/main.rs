@@ -130,6 +130,8 @@ pub struct TodoApp {
     pub gantt_anchor: Option<NaiveDate>,
     /// 甘特图自带的筛选条件（仅内存，不写数据文件）
     pub gantt_filter: gantt::GanttFilter,
+    /// 日历视图展示的月份（当月 1 日）。`None` 表示跟随今天。
+    pub calendar_month: Option<NaiveDate>,
     /// 提醒中心面板是否展开（图标栏铃铛）
     pub reminder_open: bool,
     /// 提醒面板的顶部位置：按窗口高度倒推，让它贴在铃铛上方，
@@ -265,6 +267,7 @@ impl TodoApp {
             gantt_anchor,
             gantt_filter,
             reminder_open: false,
+            calendar_month: None,
             reminder_top: 480.0,
             // 首帧的占位值，真正的宽度在 render 里按窗口实测刷新
             gantt_avail_w: gantt::Zoom::DAY_MIN_WIDTH,
@@ -439,6 +442,45 @@ impl TodoApp {
     /// 铃铛开合提醒面板。切换视图 / 导航时一并收起，避免面板悬在别的界面上。
     pub fn toggle_reminders(&mut self, cx: &mut Context<Self>) {
         self.reminder_open = !self.reminder_open;
+        cx.notify();
+    }
+
+    // ── 日历视图 ──────────────────────────────────────────
+
+    /// 日历当前展示的月份（当月 1 日）。
+    pub fn calendar_anchor(&self) -> NaiveDate {
+        self.calendar_month.unwrap_or_else(|| {
+            let t = gantt::today_from_ts(self.now);
+            NaiveDate::from_ymd_opt(t.year(), t.month(), 1).unwrap_or(t)
+        })
+    }
+
+    /// 翻月。锚点固定用「当月 1 日」，避免 31 日翻页时被夹出奇怪月份。
+    pub fn calendar_page(&mut self, months: i32, cx: &mut Context<Self>) {
+        let base = self.calendar_anchor();
+        self.calendar_month = Some(gantt::add_months_signed(base, months));
+        cx.notify();
+    }
+
+    pub fn calendar_back_to_today(&mut self, cx: &mut Context<Self>) {
+        self.calendar_month = None;
+        cx.notify();
+    }
+
+    /// 点格子标题栏的「看这天」：跳到甘特图日档并定位到那一天。
+    /// 日历负责「这个月排得怎么样」，具体时刻安排交给日档，两边不重复做。
+    pub fn calendar_open_day(&mut self, day: NaiveDate, cx: &mut Context<Self>) {
+        self.gantt_anchor = Some(day);
+        self.gantt_zoom = gantt::Zoom::Day.to_u8();
+        self.hint = Some(
+            format!(
+                "已跳到甘特图 24 小时视图：{}月{}日",
+                day.month(),
+                day.day()
+            )
+            .into(),
+        );
+        self.view_mode = ViewMode::Gantt;
         cx.notify();
     }
 
