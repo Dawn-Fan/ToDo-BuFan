@@ -197,6 +197,27 @@ cargo +stable-x86_64-pc-windows-gnu build --target x86_64-pc-windows-gnu -j 2
 
 `-j 2` 是必须的：默认并行度下 rustc 会在编译大依赖时内存访问违规崩溃。
 
+#### 没有 Windows SDK 时怎么做 release
+
+`gpui-pre-windows` 的 build script **只在 release 下**用 `fxc.exe` 预编译 HLSL 着色器，
+而 `fxc.exe` 只随 Windows SDK 分发。机器上没装 SDK 时 release 构建会直接失败：
+
+```
+panic: Failed to find fxc.exe
+```
+
+debug 构建不受影响——它走的是运行时 `D3DCompile` 那条路径。
+不想装 SDK 的话，把 release 的 `debug_assertions` 打开即可复用运行时编译：
+
+```bash
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
+CARGO_PROFILE_RELEASE_STRIP=true \
+cargo +stable-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu -j 2
+```
+
+`opt-level` 仍是 3，产物约 45MB（debug 是 146MB）；代价是首次启动要多编译一次着色器。
+要真正的 release，就装 Windows SDK，或用 `GPUI_FXC_PATH` 指到一个可用的 `fxc.exe`。
+
 ### 核心逻辑测试
 
 `model.rs` / `nl_time.rs` / `logic.rs` / `gantt.rs` / `deps.rs` / `cli.rs` /
