@@ -376,7 +376,15 @@ fn resolve_date(rest: &str, now: &DateTime<Local>, day_hint: Option<i32>) -> Opt
     if let Some(c) = re_md.captures(r) {
         let m: u32 = c.get(1)?.as_str().parse().ok()?;
         let d: u32 = c.get(2)?.as_str().parse().ok()?;
-        return NaiveDate::from_ymd_opt(now.year(), m, d);
+        let this_year = NaiveDate::from_ymd_opt(now.year(), m, d)?;
+        // 不带年份的「3月5日」取**最近的未来那一天**：今年已经过掉就顺延到明年。
+        // 星期解析本来就是这个口径（本周五已过 → 下周五），月日跟着走，
+        // 否则 12 月里写「3月5日」会得到一个已经过去的日期，看起来就像时间调不动。
+        // 真要写过去的日期，带上完整年份走绝对格式即可。
+        if this_year < today {
+            return Some(NaiveDate::from_ymd_opt(now.year() + 1, m, d).unwrap_or(this_year));
+        }
+        return Some(this_year);
     }
 
     // 星期：下周一 / 周一 / 星期五 / 礼拜天
@@ -616,6 +624,43 @@ mod tests {
         // 只给日期、没有具体时刻时，默认当天 23:59
         assert_eq!(fmt(parse_natural_at("明天", at(9, 0)).unwrap()), "2026-12-18 23:59");
         assert_eq!(fmt(parse_natural_at("12月20日", at(9, 0)).unwrap()), "2026-12-20 23:59");
+    }
+
+    /// 不带年份的月日取「最近的未来那一天」——这是需求 1「时间无法调整」的根因之一：
+    /// 12 月里写「3月5日」若解析成已经过去的 2026-03-05，任务立刻变成逾期，
+    /// 用户看到的就是「我明明改了，怎么还是过期」。
+    #[test]
+    fn bare_month_day_rolls_forward_to_next_year_when_past() {
+        assert_eq!(
+            fmt(parse_natural_at("3月5日下午2点", at(9, 0)).unwrap()),
+            "2027-03-05 14:00"
+        );
+        assert_eq!(
+            fmt(parse_natural_at("1月1日", at(9, 0)).unwrap()),
+            "2027-01-01 23:59"
+        );
+    }
+
+    #[test]
+    fn bare_month_day_stays_this_year_when_still_ahead() {
+        assert_eq!(
+            fmt(parse_natural_at("12月25日", at(9, 0)).unwrap()),
+            "2026-12-25 23:59"
+        );
+        // 今天本身不算「已过」，不该被推到明年
+        assert_eq!(
+            fmt(parse_natural_at("12月17日", at(9, 0)).unwrap()),
+            "2026-12-17 23:59"
+        );
+    }
+
+    #[test]
+    fn explicit_year_never_rolls_forward() {
+        // 带完整年份就是明确要那一天，包括过去的日期
+        assert_eq!(
+            fmt(parse_natural_at("2026-03-05 14:00", at(9, 0)).unwrap()),
+            "2026-03-05 14:00"
+        );
     }
 
     #[test]

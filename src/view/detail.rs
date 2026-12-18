@@ -2,9 +2,11 @@
 //!
 //! 未选中任务时显示引导插画，与滴答清单右侧空状态一致。
 
-use chrono::TimeZone;
+use chrono::{Datelike, TimeZone};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -12,7 +14,7 @@ use gpui_kit::*;
 use super::palette::Palette;
 use super::widgets::{circle_checkbox, icon_button, progress_bar, tag_chip};
 use crate::model::Priority;
-use crate::{AttachTarget, TodoApp, due_label, truncate};
+use crate::{AttachTarget, TodoApp, due_label, gantt, truncate};
 
 /// 一个「标签 + 内容」的小节。
 fn field(label: &'static str, pal: &Palette, content: impl IntoElement) -> impl IntoElement {
@@ -27,6 +29,239 @@ fn field(label: &'static str, pal: &Palette, content: impl IntoElement) -> impl 
                 .child(label),
         )
         .child(content)
+}
+
+/// 月历格子：60px 见方太宽、24px 点不准，32×26 是详情面板 340px 宽下能放 7 列
+/// 又还留得下点击余量的尺寸。有截止日期的日子底部点一个小圆点，
+/// 这样「哪几天已经排了事」不用点进去就能看见。
+fn day_cell(
+    idx: usize,
+    day: chrono::NaiveDate,
+    in_month: bool,
+    is_today: bool,
+    is_selected: bool,
+    has_due: bool,
+    pal: Palette,
+    app: Entity<TodoApp>,
+    todo_id: u64,
+) -> impl IntoElement {
+    div()
+        .id(("day", idx as u64))
+        .flex_1()
+        .h(px(26.0))
+        .rounded(px(5.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if is_selected {
+            pal.brand
+        } else if is_today {
+            pal.brand_soft
+        } else {
+            rgba(0x00000000).into()
+        })
+        .hover(|s| {
+            s.bg(if is_selected {
+                pal.brand
+            } else {
+                pal.hover
+            })
+        })
+        .on_click(move |_, _, cx| {
+            app.update(cx, |this, cx| this.time_pop_pick_day(todo_id, day, cx));
+        })
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(if is_today || is_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_selected {
+                    rgb(0xFFFFFF).into()
+                } else if !in_month {
+                    pal.text_quaternary
+                } else if is_today {
+                    pal.brand
+                } else {
+                    pal.text
+                })
+                .child(day.day0().to_string()),
+        )
+        .child(
+            div()
+                .size(px(3.0))
+                .rounded_full()
+                .mt(px(1.0))
+                .bg(if has_due {
+                    if is_selected {
+                        rgb(0xFFFFFF).into()
+                    } else {
+                        pal.brand
+                    }
+                } else {
+                    rgba(0x00000000).into()
+                }),
+        )
+}
+
+/// 时间编辑浮层（需求 1「时间无法调整」）。
+///
+/// 阶段 E 先做了 Popover spike，结论是三条都成立：能承载自定义内容、
+/// 内容里的按钮模拟点击打得中、外部点击能自动收起（见 NOTES §4.22），
+/// 所以没有走「详情面板内联展开」的降级方案。
+fn time_popover(
+    data: &TodoApp,
+    todo_id: u64,
+    due_at: Option<i64>,
+    pal: Palette,
+    cx: &mut Context<TodoApp>,
+) -> impl IntoElement {
+    // `app` 只是给点击闭包用的句柄；数据一律从已经借到的 `data` 上读。
+    // 在 render 里再 `entity.read(cx)` 读自己会撞上 gpui 的重入保护而 panic。
+    let app = cx.entity();
+    let anchor = data.time_pop_anchor(due_at);
+    let today = gantt::today_from_ts(data.now);
+    let grid = gantt::month_grid(anchor);
+    let due_days: std::collections::HashSet<chrono::NaiveDate> = data
+        .data
+        .todos
+        .iter()
+        .filter_map(|t| t.due_at.map(gantt::date_of_ts))
+        .collect();
+    let time_input = data.time_input.clone();
+
+    let mut body = div().w(px(248.0)).flex().flex_col().gap(px(2.0));
+
+    // 月份导航
+    body = body.child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(2.0))
+            .pb(px(4.0))
+            .child(nav_arrow("tp_prev", "‹", pal, app.clone(), -1))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text)
+                    .child(format!("{}年{}月", anchor.year(), anchor.month())),
+            )
+            .child(nav_arrow("tp_next", "›", pal, app.clone(), 1)),
+    );
+
+    // 星期表头
+    body = body.child(
+        div()
+            .flex()
+            .flex_row()
+            .children(
+                ["一", "二", "三", "四", "五", "六", "日"]
+                    .into_iter()
+                    .map(|w| {
+                        div()
+                            .flex_1()
+                            .text_size(px(10.5))
+                            .text_align(TextAlign::Center)
+                            .text_color(pal.text_quaternary)
+                            .child(w)
+                    }),
+            ),
+    );
+
+    // 6 周 × 7 天
+    for week in 0..6 {
+        let mut row = div().flex().flex_row().gap(px(1.0));
+        for i in 0..7 {
+            let idx = week * 7 + i;
+            let day = grid[idx];
+            row = row.child(day_cell(
+                idx,
+                day,
+                day.year() == anchor.year() && day.month() == anchor.month(),
+                day == today,
+                due_at.is_some_and(|ts| gantt::date_of_ts(ts) == day),
+                due_days.contains(&day),
+                pal,
+                app.clone(),
+                todo_id,
+            ));
+        }
+        body = body.child(row);
+    }
+
+    // 自然语言输入：解析失败不关浮层、不丢输入
+    //
+    // 除了回车，还要给一个「应用」按钮——浮层是 deferred 层，全局键映射
+    // 不一定能收到里面的 Enter（实测回车只会关掉浮层）。
+    body = body
+        .child(
+            div()
+                .pt(px(6.0))
+                .text_size(px(10.5))
+                .text_color(pal.text_quaternary)
+                .child("或直接输入：下周三下午3点 / 12月25日 09:30"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().flex_1().min_w(px(0.0)).child(Input::new(&time_input)))
+                .child(
+                    div()
+                        .id("tp_apply")
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .bg(pal.brand_soft)
+                        .text_size(px(12.0))
+                        .text_color(pal.brand)
+                        .child("应用")
+                        .on_click(move |_, window, cx| {
+                            app.update(cx, |this, cx| this.time_pop_apply_text(window, cx));
+                        }),
+                ),
+        );
+
+    Popover::new("time_pop").trigger(Button::new("time_pop_btn").label("修改时间…")).child(body)
+}
+
+/// 浮层里的翻月箭头。
+fn nav_arrow(
+    id: &'static str,
+    glyph: &'static str,
+    pal: Palette,
+    app: Entity<TodoApp>,
+    delta: i32,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .size(px(22.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(pal.hover))
+        .on_click(move |_, _, cx| {
+            app.update(cx, |this, cx| this.time_pop_shift(delta, cx));
+        })
+        .child(
+            div()
+                .text_size(px(14.0))
+                .text_color(pal.text_secondary)
+                .child(glyph),
+        )
 }
 
 /// 快捷时间按钮：把截止时间设为「今天/明天/下周」的 18:00，开始时间提前一小时。
@@ -514,6 +749,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .flex()
         .flex_wrap()
         .gap(px(6.0))
+        .child(time_popover(app, id, due, *pal, cx))
         .child(quick_time_btn("qt_today", "今天", id, pal, cx, 0))
         .child(quick_time_btn("qt_tomorrow", "明天", id, pal, cx, 1))
         .child(quick_time_btn("qt_nextweek", "下周", id, pal, cx, 7))

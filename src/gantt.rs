@@ -7,7 +7,7 @@
 //! 窗口由锚点日推导并对齐到刻度边界（日＝当天、周＝周一、月＝当月 1 日），
 //! 配合 [`Zoom::nav_step`] 实现翻页；表头分上下两层，上层是年 / 月分组。
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Weekday};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike, Weekday};
 
 use crate::model::Todo;
 
@@ -547,6 +547,53 @@ pub fn dated_in_month(todos: &[Todo], anchor: NaiveDate) -> usize {
         .filter_map(|t| t.due_at.map(date_of_ts))
         .filter(|d| d.year() == y && d.month() == m)
         .count()
+}
+
+/// `anchor` 所在月份的日历网格：6 周 × 7 天，从该月 1 日所在周的周一起。
+///
+/// 固定 42 格而不是按实际周数变化，月历高度才不会被翻页撑得跳来跳去。
+pub fn month_grid(anchor: NaiveDate) -> [NaiveDate; 42] {
+    let first = NaiveDate::from_ymd_opt(anchor.year(), anchor.month(), 1).unwrap_or(anchor);
+    let start = align_start(first, Zoom::Week);
+    let mut out = [start; 42];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = start + Duration::days(i as i64);
+    }
+    out
+}
+
+/// 把时间戳换到新日期上，保留原来的时分秒。
+///
+/// 月历只负责改「哪一天」——用户点了 25 号，不该顺手把他精心选的 09:30 抹成 00:00。
+/// 原来没有截止时间时用 `fallback_hour` 整点兜底。
+pub fn keep_time_on(new_day: NaiveDate, old_ts: Option<i64>, fallback_hour: u32) -> Option<i64> {
+    let (h, m, s) = match old_ts {
+        Some(ts) => {
+            let dt = DateTime::from_timestamp(ts, 0)?.with_timezone(&Local);
+            (dt.hour(), dt.minute(), dt.second())
+        }
+        None => (fallback_hour, 0, 0),
+    };
+    let naive = new_day.and_hms_opt(h, m, s)?;
+    // 夏令时切换时刻可能出现 0 个或 2 个本地时刻，取最早可行解，别直接放弃
+    let local = Local.from_local_datetime(&naive).earliest()?;
+    Some(local.timestamp())
+}
+
+/// 截止时间变了之后，开始时间该跟着怎么走。
+///
+/// 已经有「起止一对」时按同样的天数平移，保住工期——用户改截止日通常是想把整件事
+/// 挪走，而不是把跨度拉长到几个月。只设了开始时间时，若它已经晚于新截止，
+/// 退到截止前一小时，避免留下非法区间。
+pub fn shift_start_for_new_due(start: Option<i64>, old_due: Option<i64>, new_due: i64) -> Option<i64> {
+    match (start, old_due) {
+        (Some(s), Some(od)) => {
+            let delta = date_of_ts(new_due).signed_duration_since(date_of_ts(od));
+            keep_time_on(date_of_ts(s) + delta, Some(s), 9).or(Some(s))
+        }
+        (Some(s), None) => Some(if s > new_due { new_due - 3600 } else { s }),
+        (None, _) => None,
+    }
 }
 
 /// 甘特图空态的原因。三种情况下一步动作不同，不能混成一句「没有任务」。
@@ -1441,5 +1488,92 @@ mod tests {
             1,
             "月历要摆出整月安排，已完成的任务也占格子"
         );
+    }
+
+    #[test]
+    fn month_grid_starts_on_monday_and_covers_the_whole_month() {
+        let grid = month_grid(d(2026, 12, 18));
+        assert_eq!(grid[0].weekday(), Weekday::Mon, "月历第一格必须是周一");
+        assert!(grid[0] <= d(2026, 12, 1), "不能漏掉 1 号");
+        assert!(grid[41] >= d(2026, 12, 31), "不能漏掉月末");
+        for i in 1..42 {
+            assert_eq!(
+                (grid[i] - grid[i - 1]).num_days(),
+                1,
+                "格子必须连续，第 {i} 格断了"
+            );
+        }
+    }
+
+    #[test]
+    fn month_grid_does_not_pad_when_the_month_starts_on_monday() {
+        // 2026-06-01 正好是周一，此时第一格就应该是 1 号，不该再往前补一周
+        let grid = month_grid(d(2026, 6, 15));
+        assert_eq!(grid[0], d(2026, 6, 1));
+    }
+
+    #[test]
+    fn month_grid_height_is_constant_across_months() {
+        // 固定 42 格，翻页时浮层高度不能跳
+        for anchor in [d(2027, 2, 10), d(2027, 1, 10), d(2026, 12, 31)] {
+            assert_eq!(month_grid(anchor).len(), 42);
+        }
+    }
+
+    #[test]
+    fn keep_time_on_preserves_the_clock_reading() {
+        let base = ts("2026-12-20 09:30");
+        let moved = keep_time_on(d(2027, 1, 5), Some(base), 18).expect("换日应成功");
+        assert_eq!(date_of_ts(moved), d(2027, 1, 5));
+        let dt = DateTime::from_timestamp(moved, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(
+            (dt.hour(), dt.minute()),
+            (9, 30),
+            "点月历只改哪一天，不该把 09:30 抹成 00:00"
+        );
+    }
+
+    #[test]
+    fn keep_time_on_falls_back_to_the_default_hour() {
+        let moved = keep_time_on(d(2026, 12, 25), None, 18).expect("兜底应可用");
+        let dt = DateTime::from_timestamp(moved, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(dt.date_naive(), d(2026, 12, 25));
+        assert_eq!((dt.hour(), dt.minute()), (18, 0));
+    }
+
+    #[test]
+    fn shifting_due_moves_start_by_the_same_days() {
+        let start = ts("2026-12-20 09:00");
+        let old_due = ts("2026-12-23 18:00");
+        let new_due = ts("2027-01-10 14:00"); // 往后 18 天
+        let moved = shift_start_for_new_due(Some(start), Some(old_due), new_due).unwrap();
+        assert_eq!(date_of_ts(moved), d(2027, 1, 7), "开始时间应同步平移 18 天");
+        let dt = DateTime::from_timestamp(moved, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(
+            (dt.hour(), dt.minute()),
+            (9, 0),
+            "平移不该改掉开始时间的时分"
+        );
+    }
+
+    #[test]
+    fn shifting_due_without_an_old_due_only_repairs_an_illegal_start() {
+        let new_due = ts("2026-12-25 10:00");
+        let late = ts("2026-12-26 08:00");
+        let fixed = shift_start_for_new_due(Some(late), None, new_due).unwrap();
+        assert!(fixed < new_due, "没有旧截止时，至少要保证开始不晚于截止");
+        let early = ts("2026-12-20 08:00");
+        assert_eq!(
+            shift_start_for_new_due(Some(early), None, new_due),
+            Some(early),
+            "本来就合法的开始时间不该被动"
+        );
+        assert_eq!(shift_start_for_new_due(None, Some(early), new_due), None);
     }
 }

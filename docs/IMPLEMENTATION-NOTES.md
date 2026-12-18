@@ -351,6 +351,47 @@ Windows manifest，因此「零警告」门禁指的是**代码警告**，这条
 
 第 3 条最容易忘，因为它看起来只是「筛选器上的一个按钮」，实际改的是导航。
 
+### 4.22 在 render 里 read 自己 = 直接 abort（阶段 E，代价最大的一条）
+
+时间浮层第一版能编译、一点任务就整个进程没了，日志里只有一行：
+
+```
+thread 'main' panicked at gpui-pre-0.3.9/src/app/entity_map.rs:156:
+cannot read dida_gpui::TodoApp while it is already being updated
+fatal runtime error: failed to initiate panic, error 5, aborting
+```
+
+原因是在 `render(app: &TodoApp, …, cx: &mut Context<TodoApp>)` 的调用链里又写了
+`cx.entity().read(cx)`。`Context<TodoApp>` 已经持有这个实体的可变借用，再 read 一次
+就是重入，GPUI 直接 panic；而且这个 panic 走的是 `abort`，**连 backtrace 都拿不到**。
+
+规矩：**视图函数一律用已经借到的 `&TodoApp` 取数据，`cx.entity()` 只当句柄存进闭包**。
+需要给点击闭包传实体时，把参数命名区分开（`data: &TodoApp` + `app = cx.entity()`），
+不然 `app` 这个名字很容易被顺手拿去 `.read()`。
+
+排查手段：用 `start "" exe --data=… > crash.log 2>&1` 启动，崩溃信息才有地方落盘——
+`Start-Process` 直接拉起的 GUI 进程 stderr 是丢掉的。
+
+### 4.23 浮层是 deferred 层，全局键映射收不到里面的回车（阶段 E）
+
+`Popover` 的内容渲染在 deferred 层，主视图上 `window.bind_keys` / 全局 Enter 处理
+**不会**被里面的输入框触发——实测按回车只会把浮层关掉，输入原样丢失。
+
+所以浮层里任何「提交」都必须有**可见的按钮**，不能只靠回车。
+时间浮层因此加了「应用」按钮，回车路径保留（在任务列表里仍然有用）。
+
+### 4.24 不带年份的「3月5日」原本解析成已经过去的日期（阶段 E，只有真点才看得出来）
+
+在浮层里输入「3月5日下午2点」，任务直接掉进「已过期」——因为解析器固定用
+`now.year()`，12 月里写 3 月 5 日就得到今年 3 月 5 日，一个已经过去的日子。
+这大概率就是需求 1「时间无法调整」的实际体感：改了，但改成了一个过去的日期。
+
+修正为取**最近的未来那一天**（今年已过则顺延到明年），与星期解析
+「本周五已过 → 下周五」统一口径；带完整年份时仍按字面解析，允许指向过去。
+
+教训和 §4.14 同源：**单元测试跑的是「12月20日」这种当年还没过的例子，
+永远碰不到这条分支**。只有在真实日期下用真实输入点一遍，才会暴露。
+
 ---
 
 ## 5. 附件模块的实现要点

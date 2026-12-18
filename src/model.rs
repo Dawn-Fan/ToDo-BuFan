@@ -723,6 +723,18 @@ pub fn save_data(data: &AppData) -> std::io::Result<()> {
     fs::write(path, text)
 }
 
+/// 修正「开始时间晚于截止时间」的输入：把开始时间挪到截止前一天同一时刻。
+///
+/// 直接拒绝提交会让人以为按钮坏了（尤其入口是月历格子，点一下就该生效），
+/// 所以自动挪正并回一个 `corrected` 让调用方给提示——不变式守住了，用户也没被挡路。
+/// 相等不算越界：那是「瞬时任务」，甘特图按一天处理。
+pub fn normalize_time_pair(start: Option<i64>, due: Option<i64>) -> (Option<i64>, Option<i64>, bool) {
+    match (start, due) {
+        (Some(s), Some(d)) if s > d => (Some(d - 86_400), Some(d), true),
+        (s, d) => (s, d, false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,5 +1405,31 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalize_time_pair_moves_a_too_late_start() {
+        let due = 1_700_000_000;
+        let (s, d, corrected) = normalize_time_pair(Some(due + 3600), Some(due));
+        assert!(corrected, "开始晚于截止必须被修正并回报");
+        assert_eq!(d, Some(due), "截止时间不该被动过");
+        assert_eq!(s, Some(due - 86_400), "开始应挪到截止前一天同一时刻");
+    }
+
+    #[test]
+    fn normalize_time_pair_leaves_valid_and_partial_input_alone() {
+        let due = 1_700_000_000;
+        assert_eq!(
+            normalize_time_pair(Some(due - 3600), Some(due)),
+            (Some(due - 3600), Some(due), false)
+        );
+        // 相等是「瞬时任务」，不算越界
+        assert_eq!(
+            normalize_time_pair(Some(due), Some(due)),
+            (Some(due), Some(due), false)
+        );
+        assert_eq!(normalize_time_pair(None, Some(due)), (None, Some(due), false));
+        assert_eq!(normalize_time_pair(Some(due), None), (Some(due), None, false));
+        assert_eq!(normalize_time_pair(None, None), (None, None, false));
     }
 }

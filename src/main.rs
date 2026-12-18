@@ -24,7 +24,7 @@ mod views;
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
-use chrono::{Duration, Local, NaiveDate};
+use chrono::{Duration, Local, NaiveDate, Datelike};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder;
@@ -106,6 +106,10 @@ pub struct TodoApp {
     pub tag_input: Entity<InputState>,
     /// 详情面板：添加前置任务输入框
     pub dep_input: Entity<InputState>,
+    /// 时间浮层里的自然语言输入框
+    pub time_input: Entity<InputState>,
+    /// 时间浮层当前展示的月份。`None` 表示跟随该任务的截止时间。
+    pub time_pop_month: Option<NaiveDate>,
     /// 新建任务时选中的优先级
     pub new_priority: Priority,
     /// 「添加任务」下方是否展开时间/标签设置
@@ -158,6 +162,8 @@ impl TodoApp {
         let subtask_input = cx.new(|cx| InputState::new(window, cx).placeholder("添加子任务"));
         let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("添加标签"));
         let dep_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索前置任务"));
+        let time_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("如：下周三下午3点 / 12月25日 09:30"));
         let list_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("清单名称"));
         let gantt_jump_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("跳到：下周一 / 2027-01-05"));
@@ -238,6 +244,8 @@ impl TodoApp {
             subtask_input,
             tag_input,
             dep_input,
+            time_input,
+            time_pop_month: None,
             new_priority: Priority::None,
             add_expanded: false,
             selected: None,
@@ -550,13 +558,76 @@ impl TodoApp {
         due_at: Option<i64>,
         cx: &mut Context<Self>,
     ) {
+        let (start_at, due_at, corrected) = model::normalize_time_pair(start_at, due_at);
         if let Some(t) = self.data.todo_by_id_mut(id) {
             t.start_at = start_at;
             t.due_at = due_at;
         }
+        if corrected {
+            self.hint = Some(SharedString::from(
+                "开始时间晚于截止时间，已把开始时间挪到截止前一天",
+            ));
+        }
         self.touch_now();
         self.persist();
         cx.notify();
+    }
+
+    /// 时间浮层该显示哪个月：手动翻过就记住，否则跟随任务的截止时间。
+    pub fn time_pop_anchor(&self, due_at: Option<i64>) -> NaiveDate {
+        self.time_pop_month.unwrap_or_else(|| match due_at {
+            Some(ts) => gantt::date_of_ts(ts),
+            None => gantt::today_from_ts(self.now),
+        })
+    }
+
+    /// 浮层里的 ‹ › 翻月。翻过的月份要记住，否则重绘时会被任务的截止时间拽回去。
+    pub fn time_pop_shift(&mut self, months: i32, cx: &mut Context<Self>) {
+        let base = self.time_pop_anchor(None);
+        // 用「年月总数」做线性偏移，负数与跨年都走同一条公式
+        let total = base.year() * 12 + base.month0() as i32 + months;
+        let (y, m) = (total.div_euclid(12), total.rem_euclid(12) as u32 + 1);
+        let first = NaiveDate::from_ymd_opt(y, m, 1).unwrap_or(base);
+        self.time_pop_month = Some(first);
+        cx.notify();
+    }
+
+    /// 点月历格子：只换日期，保留原来的时分；原来没有时间则给 18:00 兜底。
+    pub fn time_pop_pick_day(&mut self, id: u64, day: NaiveDate, cx: &mut Context<Self>) {
+        let Some(todo) = self.data.todo_by_id(id) else {
+            return;
+        };
+        let (start, due) = (todo.start_at, todo.due_at);
+        let Some(new_due) = gantt::keep_time_on(day, due, 18) else {
+            return;
+        };
+        // 开始时间跟着移动同样的天数，否则跨天任务的工期会被悄悄改掉
+        let new_start = gantt::shift_start_for_new_due(start, due, new_due);
+        self.set_todo_time(id, new_start, Some(new_due), cx);
+    }
+
+    /// 浮层里的自然语言框：解析失败**不关闭浮层也不丢输入**，只在提示条说明。
+    pub fn time_pop_apply_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else { return };
+        let text = self.time_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(ts) = parse_natural(&text).or_else(|| model::parse_due(&text)) else {
+            self.hint = Some(SharedString::from(format!("看不懂「{text}」这个时间写法")));
+            cx.notify();
+            return;
+        };
+        let (start, old_due) = match self.data.todo_by_id(id) {
+            Some(t) => (t.start_at, t.due_at),
+            None => return,
+        };
+        // 开始时间按同样的天数一起挪，保住工期
+        let new_start = gantt::shift_start_for_new_due(start, old_due, ts);
+        self.set_todo_time(id, new_start, Some(ts), cx);
+        self.time_pop_month = None;
+        self.time_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
     }
 
     /// 新建清单。
@@ -1215,6 +1286,8 @@ impl TodoApp {
         // 详情面板会整体重建成另一个任务的表单，带着焦点的输入框必须先失焦
         self.blur_inputs(window, cx);
         self.selected = id;
+        // 换任务时浮层要回到「跟随该任务的截止时间」，不能停在上一张翻到的月份
+        self.time_pop_month = None;
         if let Some(id) = id {
             let notes = self
                 .data
@@ -1302,10 +1375,14 @@ impl Render for TodoApp {
                             .is_focused(window);
                         let dep_focused =
                             this.dep_input.read(cx).focus_handle(cx).is_focused(window);
+                        let time_focused =
+                            this.time_input.read(cx).focus_handle(cx).is_focused(window);
                         if title_focused {
                             this.add_todo(window, cx);
                         } else if dep_focused {
                             this.add_dep_by_title(window, cx);
+                        } else if time_focused {
+                            this.time_pop_apply_text(window, cx);
                         } else if sub_focused {
                             if let Some(id) = this.selected {
                                 this.add_subtask(id, window, cx);
