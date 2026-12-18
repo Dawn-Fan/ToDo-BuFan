@@ -26,6 +26,9 @@ pub mod deps;
 #[path = "../../src/logic.rs"]
 pub mod logic;
 
+#[path = "../../src/views.rs"]
+pub mod views;
+
 #[path = "../../src/cli.rs"]
 pub mod cli;
 

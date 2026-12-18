@@ -3,8 +3,8 @@
 //! 支持的写法：`--key=value` 与 `--key value` 两种形式等价。
 //!
 //! ```text
-//! --view=tasks|gantt|stats     启动后直接进入指定视图
-//! --nav=all|today|next7|inbox|done|list:<id>|tag:<名称>
+//! --view=tasks|calendar|gantt|stats   启动后直接进入指定视图
+//! --nav=all|today|overdue|next7|inbox|done|list:<id>|tag:<名称>
 //! --data=<路径>                改用指定的数据文件（不写则用默认位置）
 //! --dark                       以深色主题启动
 //! --help, -h                   显示用法
@@ -13,34 +13,8 @@
 //! 解析失败返回 `Err(中文说明)`，由调用方降级为默认参数并把说明显示在提示条里，
 //! 避免因为一个拼错的参数导致程序起不来。
 
-/// 启动后要进入的视图。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewArg {
-    Tasks,
-    Gantt,
-    Stats,
-}
-
-impl ViewArg {
-    /// 解析视图名；未知名称返回 `None`。
-    pub fn parse(name: &str) -> Option<ViewArg> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "tasks" | "task" | "list" => Some(ViewArg::Tasks),
-            "gantt" | "chart" => Some(ViewArg::Gantt),
-            "stats" | "stat" | "statistics" => Some(ViewArg::Stats),
-            _ => None,
-        }
-    }
-
-    /// 界面展示用的中文名。
-    pub fn label(self) -> &'static str {
-        match self {
-            ViewArg::Tasks => "任务列表",
-            ViewArg::Gantt => "甘特图",
-            ViewArg::Stats => "统计",
-        }
-    }
-}
+/// 启动后要进入的视图。定义在 [`crate::views`]，图标栏与主区路由共用同一份。
+pub use crate::views::MainView as ViewArg;
 
 /// 启动后要选中的导航项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,8 +116,8 @@ pub fn parse_priority_list(text: &str) -> Result<Vec<String>, String> {
 pub const USAGE: &str = "\
 用法：dida-gpui [参数]
 
-  --view=tasks|gantt|stats    启动后直接进入指定视图
-  --nav=<导航>                all | today | next7 | inbox | done | list:<ID> | tag:<名称>
+  --view=tasks|calendar|gantt|stats  启动后直接进入指定视图
+  --nav=<导航>                all | today | overdue | next7 | inbox | done | list:<ID> | tag:<名称>
   --zoom=day|week|month       甘特图缩放档位（配合 --view=gantt 使用）
   --date=<日期>               甘特图窗口锚点，支持 2027-01-05 或「下周一」这类写法
   --show-completed            甘特图显示已完成任务（默认隐藏）
@@ -282,23 +256,27 @@ mod tests {
 
     #[test]
     fn view_names_are_all_recognized() {
-        for (name, expect) in [
-            ("tasks", ViewArg::Tasks),
-            ("gantt", ViewArg::Gantt),
-            ("stats", ViewArg::Stats),
-        ] {
-            assert_eq!(ViewArg::parse(name), Some(expect), "{name} 应可解析");
+        for expect in ViewArg::ALL {
+            assert_eq!(
+                ViewArg::parse(expect.key()),
+                Some(expect),
+                "{} 应可解析",
+                expect.key()
+            );
+            assert!(
+                USAGE.contains(expect.key()),
+                "用法说明里应列出 --view={}",
+                expect.key()
+            );
         }
     }
 
     #[test]
     fn view_labels_are_distinct_and_chinese() {
-        let labels = [
-            ViewArg::Tasks.label(),
-            ViewArg::Gantt.label(),
-            ViewArg::Stats.label(),
-        ];
-        assert_eq!(labels, ["任务列表", "甘特图", "统计"]);
+        let labels = ViewArg::ALL.map(|v| v.formal_name());
+        assert_eq!(labels, ["任务列表", "日历", "甘特图", "统计"]);
+        // 提示条里出现的是正式名，不能和图标栏小字混用
+        assert_ne!(ViewArg::Tasks.formal_name(), ViewArg::Tasks.rail_label());
     }
 
     #[test]
@@ -485,6 +463,18 @@ mod tests {
             "--help",
         ] {
             assert!(USAGE.contains(key), "用法说明应提到 {key}");
+        }
+    }
+
+    /// 阶段 B 加「已过期」时漏了这行说明，补一道锁：智能清单增减必须同步用法文本。
+    #[test]
+    fn usage_lists_every_smart_list() {
+        for list in crate::logic::SmartList::all() {
+            assert!(
+                USAGE.contains(list.key()),
+                "用法说明应提到 --nav={}",
+                list.key()
+            );
         }
     }
 }

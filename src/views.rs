@@ -1,0 +1,176 @@
+//! 主视图清单：图标栏、主区路由、启动参数共用的一份定义。
+//!
+//! 这个模块刻意不依赖 GPUI——图标名到 `IconName` 的映射留在 `view/rail.rs`，
+//! 于是每条视图的 key、小字、正式名、悬停说明、是否已实现都能被 `testkit`
+//! 直接断言（见 §4.14：只有点进去才看得到的东西，一律先做成纯函数）。
+
+/// 一个主视图。名字里带 Main 是为了避开 `gpui::View` trait。
+///
+/// **变体顺序 = 图标栏从上到下的顺序**，改顺序就是改 UI。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainView {
+    Tasks,
+    Calendar,
+    Gantt,
+    Stats,
+}
+
+impl MainView {
+    /// 全部视图，按图标栏顺序。
+    pub const ALL: [MainView; 4] = [
+        MainView::Tasks,
+        MainView::Calendar,
+        MainView::Gantt,
+        MainView::Stats,
+    ];
+
+    /// 启动参数用的 key，小写 ASCII。
+    pub fn key(self) -> &'static str {
+        match self {
+            MainView::Tasks => "tasks",
+            MainView::Calendar => "calendar",
+            MainView::Gantt => "gantt",
+            MainView::Stats => "stats",
+        }
+    }
+
+    /// 图标下方常驻的小字。刻意短，保证 72px 宽的图标栏里不折行。
+    pub fn rail_label(self) -> &'static str {
+        match self {
+            MainView::Tasks => "任务",
+            MainView::Calendar => "日历",
+            MainView::Gantt => "甘特图",
+            MainView::Stats => "统计",
+        }
+    }
+
+    /// 提示条、空态标题里用的正式名。
+    pub fn formal_name(self) -> &'static str {
+        match self {
+            MainView::Tasks => "任务列表",
+            MainView::Calendar => "日历",
+            MainView::Gantt => "甘特图",
+            MainView::Stats => "统计",
+        }
+    }
+
+    /// 悬停说明：讲清「这个视图用来干什么」，不复述按钮上的两个字。
+    pub fn tip(self) -> &'static str {
+        match self {
+            MainView::Tasks => "按清单和分组管理待办",
+            MainView::Calendar => "月历视图，看每天安排",
+            MainView::Gantt => "时间轴、排期跨度与依赖关系",
+            MainView::Stats => "完成率、时间分布与清单负载",
+        }
+    }
+
+    /// 是否已经实现。`false` 时主区渲染占位空态，图标栏用弱化配色。
+    pub fn ready(self) -> bool {
+        !matches!(self, MainView::Calendar)
+    }
+
+    /// 占位视图给用户的说明，只在 [`MainView::ready`] 为 `false` 时有意义。
+    pub fn pending_note(self) -> Option<&'static str> {
+        match self {
+            MainView::Calendar => Some(
+                "日历视图还在开发中。想先看整月安排，可以用甘特图的「周」档。\n\
+                 上线后这里会按月铺开标了日期的任务，点某一天直接跳到甘特图的日档。",
+            ),
+            _ => None,
+        }
+    }
+
+    /// 解析视图名（大小写不敏感，接受中文与英文别名）；未知名称返回 `None`。
+    pub fn parse(name: &str) -> Option<MainView> {
+        match name.trim().to_lowercase().as_str() {
+            "tasks" | "task" | "list" | "任务" | "任务列表" => Some(MainView::Tasks),
+            "calendar" | "cal" | "日历" | "月历" | "month" => Some(MainView::Calendar),
+            "gantt" | "chart" | "甘特" | "甘特图" => Some(MainView::Gantt),
+            "stats" | "stat" | "statistics" | "统计" => Some(MainView::Stats),
+            _ => None,
+        }
+    }
+}
+
+/// 底部三个全局操作的悬停说明，与视图分开维护——它们不是视图。
+pub fn action_tip(action: &str) -> &'static str {
+    match action {
+        "sidebar" => "显示或隐藏左侧清单栏",
+        "theme" => "切换浅色 / 深色主题",
+        "bell" => "已过期任务：跳到「已过期」清单",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_view_parses_from_its_own_key() {
+        for v in MainView::ALL {
+            assert_eq!(MainView::parse(v.key()), Some(v), "{} 应能解析回自己", v.key());
+        }
+    }
+
+    #[test]
+    fn rail_labels_are_short_and_unique() {
+        let mut labels: Vec<&str> = MainView::ALL.iter().map(|v| v.rail_label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), MainView::ALL.len(), "图标栏小字不能重复");
+        for v in MainView::ALL {
+            assert!(
+                v.rail_label().chars().count() <= 3,
+                "{} 的小字超过 3 个字，72px 栏放不下",
+                v.key()
+            );
+        }
+    }
+
+    #[test]
+    fn tips_are_unique_and_longer_than_labels() {
+        for v in MainView::ALL {
+            assert!(
+                v.tip().chars().count() > v.rail_label().chars().count(),
+                "{} 的悬停说明只是复述按钮文字",
+                v.key()
+            );
+        }
+        let mut tips: Vec<&str> = MainView::ALL.iter().map(|v| v.tip()).collect();
+        tips.sort_unstable();
+        tips.dedup();
+        assert_eq!(tips.len(), MainView::ALL.len(), "每个视图的说明应各不相同");
+    }
+
+    #[test]
+    fn calendar_is_the_only_pending_view() {
+        for v in MainView::ALL {
+            assert_eq!(
+                v.ready(),
+                v != MainView::Calendar,
+                "{} 的落地状态与占位说明不一致",
+                v.key()
+            );
+        }
+        assert!(MainView::Calendar.pending_note().is_some());
+        assert!(MainView::Tasks.pending_note().is_none());
+    }
+
+    #[test]
+    fn chinese_aliases_round_trip() {
+        assert_eq!(MainView::parse("日历"), Some(MainView::Calendar));
+        assert_eq!(MainView::parse(" 甘特图 "), Some(MainView::Gantt));
+        assert_eq!(MainView::parse("MONTH"), Some(MainView::Calendar));
+        assert_eq!(MainView::parse("kanban"), None);
+        assert_eq!(MainView::parse(""), None);
+    }
+
+    #[test]
+    fn action_tips_cover_the_three_bottom_buttons() {
+        for key in ["sidebar", "theme", "bell"] {
+            assert!(!action_tip(key).is_empty(), "{key} 缺少悬停说明");
+        }
+        assert!(action_tip("nope").is_empty());
+    }
+}

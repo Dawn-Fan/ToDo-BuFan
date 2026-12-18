@@ -538,6 +538,19 @@ pub fn filter_todos<'a>(todos: &[&'a Todo], f: &GanttFilter, now: i64) -> Vec<&'
         .collect()
 }
 
+/// `anchor` 所在月份里有多少个带截止日期的任务。
+///
+/// 日历视图（阶段 F）要给每个格子计数，占位页也先用它报个数。
+/// 只看月份，不看是否完成——月历的职责是「摆出来」，不是「筛掉」。
+pub fn dated_in_month(todos: &[Todo], anchor: NaiveDate) -> usize {
+    let (y, m) = (anchor.year(), anchor.month());
+    todos
+        .iter()
+        .filter_map(|t| t.due_at.map(date_of_ts))
+        .filter(|d| d.year() == y && d.month() == m)
+        .count()
+}
+
 /// 甘特图空态的原因。三种情况下一步动作不同，不能混成一句「没有任务」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmptyReason {
@@ -1392,5 +1405,31 @@ mod tests {
         assert_eq!(drag_mode_at(3.0, 0.0, 30.0), Some(DragMode::ResizeStart));
         assert_eq!(drag_mode_at(15.0, 0.0, 30.0), Some(DragMode::Move));
         assert_eq!(drag_mode_at(28.0, 0.0, 30.0), Some(DragMode::ResizeEnd));
+    }
+
+    #[test]
+    fn dated_in_month_counts_only_that_calendar_month() {
+        let todos = vec![
+            make_todo(1, None, Some(ts("2026-12-01 00:00"))),
+            make_todo(2, None, Some(ts("2026-12-31 23:00"))),
+            make_todo(3, None, Some(ts("2027-01-15 09:00"))),
+            make_todo(4, None, Some(ts("2026-11-30 23:59"))),
+            make_todo(5, None, None),
+        ];
+        assert_eq!(dated_in_month(&todos, d(2026, 12, 17)), 2);
+        assert_eq!(dated_in_month(&todos, d(2027, 1, 1)), 1);
+        // 月末日期的两端都不能被丢掉，这正是格子里最容易漏的任务
+        assert_eq!(dated_in_month(&[], d(2026, 12, 17)), 0);
+    }
+
+    #[test]
+    fn dated_in_month_ignores_completion_state() {
+        let mut done = make_todo(1, None, Some(ts("2026-12-20 10:00")));
+        done.completed = true;
+        assert_eq!(
+            dated_in_month(&[done], d(2026, 12, 5)),
+            1,
+            "月历要摆出整月安排，已完成的任务也占格子"
+        );
     }
 }

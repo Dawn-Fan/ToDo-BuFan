@@ -287,6 +287,42 @@ computer-use 合成。spike 代码留在分支 `chore/gantt-spike`，不合并�
 连线绘制复用阶段 0 验证过的画布自绘：只画两端都可见的连线，一端被筛掉就跳过，
 并在工具栏显示「N 条依赖未显示」，否则用户会以为依赖丢了。
 
+### 4.18 GPUI 的 tooltip 挂在 Stateful 上，不是挂在 Div 上（阶段 C）
+
+想给图标栏加悬停说明，直觉是 `div().tooltip(...)`——编译不过。原因：
+
+- `Div`（无状态）上的 `tooltip` 是**命令式**的 `&mut self -> ()`，链式写法接不上；
+- 流式的 `tooltip(self, ...) -> Self` 定义在 `StatefulInteractiveElement`，
+  也就是**必须先 `.id("...")`** 拿到 `Stateful<DivElement>`；
+- 闭包签名是 `Fn(&mut Window, &mut App) -> AnyView`，不是返回元素。
+  现成的适配器是 `gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)`，
+  它内部 `cx.new(|_| self)` 把 RenderOnce 组件包成视图。注意路径是
+  `component::tooltip::Tooltip`，`component::Tooltip` 不存在（模块名没被再导出）。
+
+好消息是**不需要**像 `TooltipOverlay` 那样在根节点挂一层 overlay：
+`gpui_component::tooltip::init(cx)` 已经在 `gpui_kit::init` 里跑过，
+原生 `.tooltip()` 自己会把气泡作为 deferred 元素画出来。实测一次点中即出现，
+不需要额外状态。
+
+另一个坑是自动化验证：computer-use 没有「悬停」原语，`click` 会按下鼠标。
+用 `scroll`（delta 1）把光标挪到目标上再截图，就能拍到 tooltip——
+滚动条本身在图标栏上没有可滚内容，副作用为零。
+
+### 4.19 一条只删空行的编辑，能把 `#[derive]` 吞进注释里（阶段 C）
+
+给 `gantt.rs` 插函数时，先用一次「删掉注释后的空行」的 Edit 定位，结果
+`Edit` 把注释和下一行的 `#[derive(Debug, Clone, Copy, PartialEq, Eq)]` 拼成了同一行——
+属性被并入行注释，`EmptyReason` 当场失去 `Debug`/`PartialEq`，测试编译报 9 个错。
+
+教训：**不要用「只相差一个换行」的 old_string/new_string 做编辑**。要定位就带上
+下一行的实际内容一起替换。这类错误不会出现在 diff 审阅的第一眼里，因为看起来
+只是少了一个空行。
+
+顺带记录一条基线事实：`cargo build` 会稳定输出一条
+`ld.exe: .rsrc merge failure: multiple non-default manifests` 的链接器警告。
+已用 `git stash` 回到基线重编译复验——它与本仓库源码无关，来自依赖各自内嵌的
+Windows manifest，因此「零警告」门禁指的是**代码警告**，这条应在验收口径里排除。
+
 ---
 
 ## 5. 附件模块的实现要点

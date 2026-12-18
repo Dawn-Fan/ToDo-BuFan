@@ -223,6 +223,20 @@
 
 常驻文字 + tooltip 并存的理由：tooltip 只在悬停时出现，新用户第一次进来仍然只能靠猜。
 
+### 7.1 阶段 C 落地结果
+
+- 视图清单收拢到新模块 `src/views.rs`（`MainView`）：`key` / `rail_label` / `formal_name` / `tip` /
+  `ready` / `pending_note` / `parse` 一处定义，图标栏、主区路由、`--view` 参数共用同一份。
+  名字带 `Main` 是因为 `gpui::View` 是个已存在的 trait，同名会读混。
+- `main.rs` 用 `pub use views::MainView as ViewMode;` 接上，避免一次改名铺满 `src/view`。
+- 图标栏宽度 56 → 72，视图按钮改为「图标 16px + 10px 常驻小字」，按钮 60×46；
+  底部三个操作保持纯图标，说明只在 tooltip 里。
+- tooltip 走 GPUI 原生 `StatefulInteractiveElement::tooltip` + `gpui_kit::component::tooltip::Tooltip`，
+  不需要额外挂 overlay 层；但**必须先 `.id()`**，普通 `Div` 上没有这个流式方法（见 §4.18）。
+- 未实现的视图（当前只有日历）不是死按钮：图标栏用弱化配色，点进去是占位页，
+  占位页给出「本月有 N 个带日期的任务」和一个跳到甘特图周档的按钮。
+  `N` 来自新纯函数 `gantt::dated_in_month`，可单测。
+
 ---
 
 ## 8. 改动清单（文件级）
@@ -261,6 +275,10 @@
 | H | 文档定稿 + 全量回归 | `docs` | — |
 
 每阶段门禁与既有规约一致：代码提交 + 文档输出 + 自动测试验收，任一不过就停在该阶段。
+
+**进度**：A ✅（`d57d329` / `c9581b1`）· B ✅（`a5d3d5c`）· C ✅（`feat/rail-labels-tooltips`）·
+D–H 未开始。C 的偏差只有一处：日历入口提前做成了「可点的占位页」而不是纯占位图标，
+为的是让阶段 F 只改渲染、不再动路由。
 
 ---
 

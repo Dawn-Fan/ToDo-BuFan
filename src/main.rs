@@ -19,6 +19,7 @@ mod logic;
 mod model;
 mod nl_time;
 mod view;
+mod views;
 
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
@@ -29,7 +30,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use gpui_apple_hig::{MacAccentColor, apply_apple_theme};
-use cli::{LaunchArgs, NavArg, ViewArg};
+use cli::{LaunchArgs, NavArg};
 use files::Attachment;
 use model::{AppData, INBOX_LIST_ID, Priority, Subtask, TaskList, Todo, load_data, save_data};
 use nl_time::parse_natural;
@@ -59,13 +60,11 @@ pub unsafe extern "system" fn u_strlen(s: *const u16) -> i32 {
     len
 }
 
-/// 主视图：任务列表 / 甘特图 / 统计。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewMode {
-    Tasks,
-    Gantt,
-    Stats,
-}
+/// 主视图：任务列表 / 日历 / 甘特图 / 统计。
+///
+/// 定义在 [`views`]（那里还带了图标栏小字和悬停说明），这里沿用 `ViewMode`
+/// 这个名字，免得一次改名铺满整个 `src/view`。
+pub use views::MainView as ViewMode;
 
 /// 左侧导航选中项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,11 +236,7 @@ impl TodoApp {
 
         let app = Self {
             data,
-            view_mode: match args.view {
-                Some(ViewArg::Gantt) => ViewMode::Gantt,
-                Some(ViewArg::Stats) => ViewMode::Stats,
-                _ => ViewMode::Tasks,
-            },
+            view_mode: args.view.unwrap_or(ViewMode::Tasks),
             nav,
             title_input,
             notes_input,
@@ -1361,7 +1356,7 @@ fn main() {
         Some(SharedString::from(format!("启动参数无效：{e}")))
     } else {
         args.view
-            .map(|v| SharedString::from(format!("已按启动参数进入「{}」视图", v.label())))
+            .map(|v| SharedString::from(format!("已按启动参数进入「{}」视图", v.formal_name())))
     };
 
     application()
