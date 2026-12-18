@@ -378,9 +378,9 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let cands = app.dep_candidates(id, &app.dep_input.read(cx).value().to_string());
     if !cands.is_empty() {
         let mut chips = div().flex().flex_wrap().gap(px(5.0));
-        for (ci, (cid, ctitle)) in cands.into_iter().enumerate() {
-            // 先算好显示文本，再把 ctitle 交给闭包
-            let shown = truncate(&ctitle, 12);
+        for (ci, cand) in cands.into_iter().enumerate() {
+            // 先算好显示文本，再把 cand 交给闭包
+            let shown = truncate(&cand.label, 12);
             chips = chips.child(
                 div()
                     .id(("dep_cand", ci))
@@ -395,14 +395,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     .hover(|s| s.bg(pal.hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         // 直接按候选加，省掉必须打全标题的限制
-                        if this.data.add_dep(id, cid) {
-                            this.persist();
-                            this.dep_input
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                            this.hint =
-                                Some(format!("已添加前置「{}」", truncate(&ctitle, 14)).into());
-                            cx.notify();
-                        }
+                        this.apply_candidate(id, &cand, window, cx);
+                        cx.notify();
                     }))
                     .child(
                         div()

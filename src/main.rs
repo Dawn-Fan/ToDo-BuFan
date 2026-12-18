@@ -822,8 +822,8 @@ impl TodoApp {
 
     // ── 任务依赖 ──────────────────────────────────────────
 
-    /// 按标题模糊匹配可用作前置的其它任务，最多 6 条。
-    pub fn dep_candidates(&self, id: u64, query: &str) -> Vec<(u64, String)> {
+    /// 按标题模糊匹配可用作前置的其它任务，同名归并后最多 6 条。
+    pub fn dep_candidates(&self, id: u64, query: &str) -> Vec<deps::Candidate> {
         let q = query.trim().to_lowercase();
         let taken: Vec<u64> = self
             .data
@@ -832,15 +832,19 @@ impl TodoApp {
             .find(|t| t.id == id)
             .map(|t| t.deps.clone())
             .unwrap_or_default();
-        self.data
+        let raw: Vec<(u64, String)> = self
+            .data
             .todos
             .iter()
             .filter(|t| t.id != id && !taken.contains(&t.id))
             .filter(|t| q.is_empty() || t.title.to_lowercase().contains(&q))
             .filter(|t| !deps::would_cycle(&self.data.todos, id, t.id))
-            .take(6)
             .map(|t| (t.id, t.title.clone()))
-            .collect()
+            .collect();
+        // 同名任务合并成一个芯片，否则界面上看着像重复渲染的 bug
+        let mut out = deps::dedup_candidates(&raw);
+        out.truncate(6);
+        out
     }
 
     /// 按输入框里的标题添加：唯一命中直接加，多个命中提示说得更准。
@@ -850,29 +854,43 @@ impl TodoApp {
         if text.is_empty() {
             return;
         }
-        let hits: Vec<(u64, String)> = self
+        let hits: Vec<deps::Candidate> = self
             .dep_candidates(id, &text)
             .into_iter()
-            .filter(|(_, t)| t == &text)
+            .filter(|c| c.label == text)
             .collect();
         match hits.len() {
             0 => {
                 self.hint = Some(format!("没有找到标题为「{text}」的可依赖任务").into());
             }
-            1 => {
-                let dep_id = hits[0].0;
-                if self.data.add_dep(id, dep_id) {
-                    self.persist();
-                    self.dep_input
-                        .update(cx, |input, cx| input.set_value("", window, cx));
-                    self.hint = Some(format!("已添加前置「{}」", hits[0].1).into());
-                }
-            }
+            1 => self.apply_candidate(id, &hits[0], window, cx),
             n => {
-                self.hint = Some(format!("「{text}」有 {n} 个同名任务，请用更完整的标题").into());
+                self.hint = Some(format!("「{text}」匹配到 {n} 个不同任务，请用更完整的标题").into());
             }
         }
         cx.notify();
+    }
+
+    /// 应用一个候选：加依赖、清空输入、同名多个时在提示里说明。
+    pub fn apply_candidate(
+        &mut self,
+        id: u64,
+        cand: &deps::Candidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.data.add_dep(id, cand.id) {
+            return;
+        }
+        self.persist();
+        self.dep_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        let base = cand.label.split(" ×").next().unwrap_or(&cand.label);
+        self.hint = Some(if cand.same_title > 1 {
+            format!("已添加前置「{base}」（有 {} 个同名，取了最早的那个）", cand.same_title).into()
+        } else {
+            format!("已添加前置「{base}」").into()
+        });
     }
 
     pub fn remove_dep(&mut self, id: u64, dep: u64, cx: &mut Context<Self>) {

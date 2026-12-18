@@ -205,6 +205,45 @@ pub fn would_cycle(todos: &[Todo], id: u64, dep: u64) -> bool {
     false
 }
 
+/// 一个可点击的前置候选。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// 点击时实际使用的任务 ID（同名多个时取最早创建的那个）
+    pub id: u64,
+    /// 芯片上显示的文字
+    pub label: String,
+    /// 同名任务数量，>1 时点击要提示用户
+    pub same_title: usize,
+}
+
+/// 按标题归并候选，避免界面上出现多个一模一样的芯片。
+///
+/// 输入是 `(任务 ID, 标题)`，按标题分组：
+/// - 只出现一次 → 芯片就是标题
+/// - 出现多次 → 合并成一个芯片，标注 `标题 ×N`，ID 取最小的那个（即最早创建的）
+pub fn dedup_candidates(items: &[(u64, String)]) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::new();
+    for (id, title) in items {
+        match out.iter_mut().find(|c| &c.label == title) {
+            Some(existing) => {
+                existing.same_title += 1;
+                // 取更早创建（ID 更小）的那个作为目标
+                if *id < existing.id {
+                    existing.id = *id;
+                }
+            }
+            None => out.push(Candidate { id: *id, label: title.clone(), same_title: 1 }),
+        }
+    }
+    // 归并完再统一标注数量，避免第一遍不知道有几条
+    for c in out.iter_mut() {
+        if c.same_title > 1 {
+            c.label = format!("{} ×{}", c.label, c.same_title);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +253,38 @@ mod tests {
         let mut todo = Todo::new(id, format!("任务{id}"), INBOX_LIST_ID, None, Priority::None);
         todo.deps = deps.to_vec();
         todo
+    }
+
+    #[test]
+    fn dedup_collapses_same_title() {
+        let items = vec![
+            (7u64, "22点 签到".to_string()),
+            (3, "22点 签到".to_string()),
+            (11, "22点 签到".to_string()),
+            (5, "写周报".to_string()),
+        ];
+        let got = dedup_candidates(&items);
+        assert_eq!(got.len(), 2, "三个同名应合成一个芯片");
+        assert_eq!(got[0].label, "22点 签到 ×3");
+        assert_eq!(got[0].id, 3, "应取 ID 最小（最早创建）的那个");
+        assert_eq!(got[0].same_title, 3);
+        assert_eq!(got[1].label, "写周报", "不重复的标题不加数量");
+        assert_eq!(got[1].same_title, 1);
+    }
+
+    #[test]
+    fn dedup_keeps_order_and_handles_empty() {
+        assert!(dedup_candidates(&[]).is_empty());
+        let items = vec![
+            (2u64, "乙".to_string()),
+            (1, "甲".to_string()),
+        ];
+        let got = dedup_candidates(&items);
+        assert_eq!(
+            got.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            vec!["乙", "甲"],
+            "应保持首次出现的顺序"
+        );
     }
 
     #[test]
