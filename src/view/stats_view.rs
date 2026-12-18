@@ -120,7 +120,10 @@ fn block_title(text: &'static str, pal: &Palette) -> impl IntoElement {
 
 pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl IntoElement {
     let now = app.now;
-    let todos = &app.data.todos;
+    // 跟随侧边栏选中的清单（NAV-04），但保留已完成——否则完成率会被算成 100%。
+    // 这里刻意不用 gantt_todos()，那个默认还叠了「隐藏已完成」。
+    let scoped = crate::gantt::todos_in_selected_lists(&app.data.todos, &app.gantt_filter.list_ids);
+    let todos: Vec<&crate::model::Todo> = scoped;
     let total = todos.len();
     let done = todos.iter().filter(|t| t.completed).count();
     let open = total - done;
@@ -130,6 +133,25 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
         0
     } else {
         ((done as f64 / total as f64) * 100.0).round() as u8
+    };
+    // 跟随侧边栏清单时要在标题里说明，否则数字变了用户不知道原因
+    let list_note = {
+        let ids = &app.gantt_filter.list_ids;
+        if ids.is_empty() {
+            None
+        } else if ids.len() > 1 {
+            Some(format!("· 已按 {}/{} 个清单统计", ids.len(), app.data.lists.len()))
+        } else {
+            Some(format!(
+                "· 只统计「{}」",
+                app.data
+                    .lists
+                    .iter()
+                    .find(|l| l.id == ids[0])
+                    .map(|l| l.name.clone())
+                    .unwrap_or_else(|| format!("清单 {}", ids[0]))
+            ))
+        }
     };
 
     let toolbar = div()
@@ -153,6 +175,12 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
                 .text_size(px(12.5))
                 .text_color(pal.text_tertiary)
                 .child(format!("共 {total} 个任务")),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(pal.brand)
+                .child(list_note.clone().unwrap_or_default()),
         );
 
     if total == 0 {

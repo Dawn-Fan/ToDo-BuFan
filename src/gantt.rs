@@ -733,10 +733,13 @@ pub fn filter_todos<'a>(todos: &[&'a Todo], f: &GanttFilter, now: i64) -> Vec<&'
 ///
 /// 日历视图（阶段 F）要给每个格子计数，占位页也先用它报个数。
 /// 只看月份，不看是否完成——月历的职责是「摆出来」，不是「筛掉」。
-pub fn dated_in_month(todos: &[Todo], anchor: NaiveDate) -> usize {
+pub fn dated_in_month<'a>(
+    todos: impl IntoIterator<Item = &'a Todo>,
+    anchor: NaiveDate,
+) -> usize {
     let (y, m) = (anchor.year(), anchor.month());
     todos
-        .iter()
+        .into_iter()
         .filter_map(|t| t.due_at.map(date_of_ts))
         .filter(|d| d.year() == y && d.month() == m)
         .count()
@@ -813,6 +816,20 @@ pub const CELL_MAX_TASKS: usize = 3;
 /// 格子里放不下的条数。
 pub fn day_overflow(count: usize) -> usize {
     count.saturating_sub(CELL_MAX_TASKS)
+}
+
+/// 只按「当前选中的清单」收窄任务，**不**动已完成 / 优先级 / 标签那些筛选。
+///
+/// 统计和日历要保留已完成的任务：完成率、月历格子里的「✓ 某任务」都依赖它们。
+/// 直接复用 [`filter_todos`] 会因为默认的「隐藏已完成」把这两处算错。
+pub fn todos_in_selected_lists<'a>(
+    todos: &'a [Todo],
+    list_ids: &[u64],
+) -> Vec<&'a Todo> {
+    todos
+        .iter()
+        .filter(|t| list_ids.is_empty() || list_ids.contains(&t.list_id))
+        .collect()
 }
 
 /// 甘特图空态的原因。三种情况下一步动作不同，不能混成一句「没有任务」。
@@ -1750,6 +1767,23 @@ mod tests {
                 .expect("网格里一定有当月日期");
             assert_eq!(first.day(), 1, "{} 月的第一格应是 1 号", anchor.month());
         }
+    }
+
+    #[test]
+    fn selected_list_filter_keeps_completed_tasks() {
+        let a = todo_with(1, Priority::None, 7, &[]);
+        let mut b = todo_with(2, Priority::None, 7, &[]);
+        b.completed = true;
+        let c = todo_with(3, Priority::None, 9, &[]);
+        let all = vec![a, b, c];
+        // 不选清单 = 全给，且已完成的必须在（否则完成率算不出来）
+        let open = todos_in_selected_lists(&all, &[]);
+        assert_eq!(open.len(), 3);
+        assert!(open.iter().any(|t| t.completed), "统计口径不能丢掉已完成任务");
+        // 选了清单只按清单收窄，不看优先级和标签
+        let only7 = todos_in_selected_lists(&all, &[7]);
+        assert_eq!(only7.len(), 2);
+        assert!(only7.iter().all(|t| t.list_id == 7));
     }
 
     #[test]
