@@ -676,12 +676,21 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 解析 JSON 文本，兼容 v1（裸任务数组）与 v2/v3（[`AppData`] 对象）。
+/// 解析 JSON 文本，兼容 v1（裸任务数组）与 v2+（[`AppData`] 对象）。
+///
+/// 读坏时返回默认值。持久化层不要用这个，要用 [`parse_data_opt`]——
+/// 两者区别就是「真的没数据」和「文件残缺」必须分开处理。
+#[allow(dead_code, reason = "对外保留的宽松解析入口，迁移用例都走它；持久化用 parse_data_opt")]
 pub fn parse_data(text: &str) -> AppData {
+    parse_data_opt(text).unwrap_or_default()
+}
+
+/// 同 [`parse_data`]，但解析失败时返回 `None` 而不是空数据。
+pub fn parse_data_opt(text: &str) -> Option<AppData> {
     if let Ok(mut data) = serde_json::from_str::<AppData>(text) {
         data.normalize();
         data.sync_tags();
-        return data;
+        return Some(data);
     }
     if let Ok(todos) = serde_json::from_str::<Vec<Todo>>(text) {
         let mut data = AppData {
@@ -696,31 +705,131 @@ pub fn parse_data(text: &str) -> AppData {
         };
         data.normalize();
         data.sync_tags();
-        return data;
+        return Some(data);
     }
-    AppData::default()
+    None
 }
 
-/// 加载全部数据；文件不存在或损坏时返回带收集箱的空数据。
+/// 加载全部数据。
+///
+/// 两条安全网（原来都没有，`fs::write` 截断重写 + 解析失败静默给空数据，
+/// 一旦在写入瞬间被杀进程就会「文件残缺 → 当成没数据 → 下次保存覆盖掉原件」，
+/// 等于整库丢失且不可恢复）：
+///
+/// 1. 解析失败时把残缺文件**改名保留**，绝不覆盖，让用户还能手工救；
+/// 2. 每天第一次启动时留一份滚动备份。
 pub fn load_data() -> AppData {
-    match fs::read_to_string(data_path()) {
-        Ok(text) => parse_data(&text),
-        Err(_) => AppData::default(),
-    }
+    load_data_from(&data_path())
 }
 
-/// 保存全部数据到本地 JSON 文件。
+/// [`load_data`] 的可测版本：路径显式传入，不依赖进程级的 `--data` 覆盖。
+pub fn load_data_from(path: &Path) -> AppData {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return AppData::default(),
+    };
+    if text.trim().is_empty() {
+        return AppData::default();
+    }
+    let data = match parse_data_opt(&text) {
+        Some(data) => {
+            let _ = daily_backup(path);
+            data
+        }
+        // 读坏了：把原件改名保留，绝不覆盖。返回空数据让应用照常启动，
+        // 但用户还能去 corrupt 文件里手工捞。
+        None => {
+            quarantine(path);
+            AppData::default()
+        }
+    };
+    data
+}
+
+/// 把无法解析的数据文件改名保留下来，返回保留后的路径。
+fn quarantine(path: &Path) -> Option<PathBuf> {
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let bad = path.with_file_name(format!("todos.corrupt-{stamp}.json"));
+    fs::rename(path, &bad).ok()?;
+    Some(bad)
+}
+
+/// 每天最多留一份备份，滚动保留最近 14 份。
+const BACKUP_KEEP: usize = 14;
+
+fn daily_backup(path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "数据文件没有父目录")
+    })?;
+    let bk_dir = dir.join("backups");
+    let stamp = Local::now().format("%Y%m%d");
+    let latest = bk_dir.join(format!("todos-{stamp}.json"));
+    // 今天已经备份过就不再动，避免每次启动都写一遍
+    if bk_dir.exists() && latest.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(&bk_dir)?;
+    fs::copy(path, &latest)?;
+    prune_backups(&bk_dir)?;
+    Ok(())
+}
+
+/// 只留最近 `BACKUP_KEEP` 份日备份，多余的删掉。
+fn prune_backups(dir: &Path) -> std::io::Result<()> {
+    let mut days: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("todos-") && n.ends_with(".json"))
+        })
+        .collect();
+    // 文件名就是日期，字典序等于时间序
+    days.sort();
+    if days.len() > BACKUP_KEEP {
+        for old in &days[..days.len() - BACKUP_KEEP] {
+            let _ = fs::remove_file(old);
+        }
+    }
+    Ok(())
+}
+
+/// 原子保存：先写临时文件并落盘，再改名覆盖正式文件。
+///
+/// `fs::write` 是「先截断再写」，中途崩溃就剩下一个残缺文件；
+/// 改名在文件系统层面是原子的，读者要么看到旧版本、要么看到新版本，
+/// 永远不会看到半截。
 pub fn save_data(data: &AppData) -> std::io::Result<()> {
+    save_data_to(&data_path(), data)
+}
+
+/// [`save_data`] 的可测版本：路径显式传入，不依赖进程级的 `--data` 覆盖。
+pub fn save_data_to(path: &Path, data: &AppData) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(data)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    let path = data_path();
     // 用 --data= 指向新位置时，父目录可能还不存在
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(dir);
+            fs::create_dir_all(dir)?;
         }
     }
-    fs::write(path, text)
+    // 临时名跟着正式名走，别硬编码 todos.json.tmp：
+    // --data= 指到别的文件名时，硬编码会让两个进程抢同一个临时文件。
+    let tmp = {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("todos.json");
+        path.with_file_name(format!("{name}.tmp"))
+    };
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        // 不 sync 的话，掉电时 rename 可能先于数据落盘，等于白做原子写
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
 }
 
 /// 修正「开始时间晚于截止时间」的输入：把开始时间挪到截止前一天同一时刻。
@@ -1431,5 +1540,131 @@ mod tests {
         assert_eq!(normalize_time_pair(None, Some(due)), (None, Some(due), false));
         assert_eq!(normalize_time_pair(Some(due), None), (Some(due), None, false));
         assert_eq!(normalize_time_pair(None, None), (None, None, false));
+    }
+
+    // ── 持久化安全网 ──────────────────────────────────────
+
+    /// 每个用例自己的临时目录；不能共用 process::id()，测试是并行跑的。
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dida-persist-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn one_task_data() -> AppData {
+        let mut data = AppData::default();
+        data.todos
+            .push(Todo::new(1, "季度复盘".into(), INBOX_LIST_ID, None, Priority::High));
+        data.next_id = 2;
+        data
+    }
+
+    #[test]
+    fn atomic_save_roundtrips_and_leaves_no_temp_file() {
+        let dir = tmp_dir("roundtrip");
+        let path = dir.join("todos.json");
+        save_data_to(&path, &one_task_data()).unwrap();
+
+        assert!(path.is_file(), "保存后正式文件必须在");
+        assert!(
+            !dir.join("todos.json.tmp").exists(),
+            "临时文件应已被 rename 掉，不能留在目录里"
+        );
+        let back = load_data_from(&path);
+        assert_eq!(back.todos.len(), 1);
+        assert_eq!(back.todos[0].title, "季度复盘");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 这条锁的是整件事的起因：写入中途被杀 → 文件只剩半截 JSON。
+    /// 旧实现会「当成没数据」然后被下一次保存冲掉，整库没了。
+    #[test]
+    fn truncated_file_is_quarantined_not_overwritten() {
+        let dir = tmp_dir("truncated");
+        let path = dir.join("todos.json");
+        let half = "{\"version\":4,\"todos\":[{\"id\":1,\"title\":\"很重要的数据\"";
+        fs::write(&path, half).unwrap();
+
+        let back = load_data_from(&path);
+        assert!(back.todos.is_empty(), "读坏时应用照常启动，给空数据");
+
+        let kept: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("todos.corrupt-"))
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "残缺文件必须改名保留下来");
+        let preserved = fs::read_to_string(&kept[0]).unwrap();
+        assert!(
+            preserved.contains("很重要的数据"),
+            "保留下来的必须还是原来那批字节，不能被动过"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 反面：合法但一条任务都没有的文件，绝不能被当成损坏挪走。
+    /// （第一版用「文本里有没有 title 字样」启发式判断，就会误伤这种情况。）
+    #[test]
+    fn empty_but_valid_data_is_not_quarantined() {
+        let dir = tmp_dir("empty-valid");
+        let path = dir.join("todos.json");
+        save_data_to(&path, &AppData::default()).unwrap();
+
+        let back = load_data_from(&path);
+        assert!(back.todos.is_empty());
+        assert!(path.is_file(), "合法的空数据文件不该被改名挪走");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("todos.corrupt-"))
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "不该产生 corrupt 文件，实际 {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daily_backup_is_written_once_per_day() {
+        let dir = tmp_dir("backup");
+        let path = dir.join("todos.json");
+        save_data_to(&path, &one_task_data()).unwrap();
+
+        let bk = dir.join("backups");
+        let first = load_data_from(&path);
+        assert_eq!(first.todos.len(), 1, "有备份也不该影响读取");
+        assert!(bk.is_dir(), "首次加载应留下一份日备份");
+        let count = |d: &Path| {
+            fs::read_dir(d)
+                .map(|rd| rd.filter_map(|e| e.ok()).count())
+                .unwrap_or(0)
+        };
+        let before = count(&bk);
+        // 同一天内反复加载不再重复备份
+        let _ = load_data_from(&path);
+        let _ = load_data_from(&path);
+        assert_eq!(count(&bk), before, "一天只留一份，别把目录刷满");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_loads_as_default_without_side_effects() {
+        let dir = tmp_dir("missing");
+        let path = dir.join("nope.json");
+        let back = load_data_from(&path);
+        assert!(back.todos.is_empty());
+        assert!(!dir.join("backups").exists(), "文件不存在时不该建备份目录");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
