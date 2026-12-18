@@ -6,6 +6,7 @@
 //! - 背景网格、月分隔线、今天红线由**一层 canvas** 画完，不再逐行重复；
 //! - 条形标题放在条形右侧外部，避免与深浅两种底色抢对比度。
 
+use chrono::Timelike;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -18,8 +19,8 @@ use crate::deps::{link_bend_x, LinkPoint};
 use crate::gantt::{Bar, Timeline, Zoom, build_bars, drag_mode_at};
 use crate::{Nav, SmartList, TodoApp, truncate};
 
-/// 左侧任务树列宽。
-const TREE_WIDTH: f32 = 260.0;
+/// 左侧任务树列宽。日档推算时间轴宽度时共用同一个值。
+const TREE_WIDTH: f32 = crate::gantt::TREE_W;
 /// 每行高度。
 const ROW_HEIGHT: f32 = 34.0;
 /// 表头上层（年 / 月分组）高度。
@@ -31,7 +32,7 @@ const HEAD_H: f32 = HEAD_TOP + HEAD_BOT;
 
 pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
     let zoom = Zoom::from_u8(app.gantt_zoom);
-    let timeline = Timeline::new(app.gantt_anchor_date(), zoom);
+    let timeline = Timeline::new(app.gantt_anchor_date(), zoom, app.gantt_avail_w);
     // 甘特图不跟随左侧导航，改用自带筛选器（需求 GANTT-16 起）
     let filtered = app.gantt_todos();
     let bars = build_bars(&filtered, &timeline);
@@ -348,6 +349,33 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         );
     }
 
+    // 日档：在红线顶端标出「现在几点」，否则那条线只是条线，读不出时刻
+    if zoom == Zoom::Day {
+        if let (Some(x), Some(dt)) = (
+            timeline.today_x,
+            chrono::DateTime::from_timestamp(app.now, 0),
+        ) {
+            let local = dt.with_timezone(&chrono::Local);
+            head = head.child(
+                div()
+                    .absolute()
+                    .left(px((x - 26.0).max(0.0)))
+                    .top(px(HEAD_TOP - 9.0))
+                    .h(px(18.0))
+                    .px(px(5.0))
+                    .rounded(px(9.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .bg(pal.danger)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child(format!("{:02}:{:02}", local.hour(), local.minute())),
+            );
+        }
+    }
+
     // ── 条形区 ──
     let mut body = div().relative().w(px(total_w)).flex().flex_col();
     for todo in &rows {
@@ -367,8 +395,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             let preview = app
                 .gantt_drag
                 .filter(|d| d.todo_id == b.todo_id)
-                .map(|d| (d.mode, d.delta_days));
-            row = row.child(bar_element(&b, pal, preview, zoom.px_per_day(), cx));
+                .map(|d| (d.mode, d.delta_secs));
+            row = row.child(bar_element(&b, pal, preview, zoom, timeline.px_per_day, cx));
         }
         body = body.child(row);
     }
@@ -500,12 +528,8 @@ fn body_overlay(
         .filter(|t| t.is_weekend)
         .map(|t| (t.x, t.width))
         .collect();
-    // 日档按上层（月）画分隔线，其余按下层刻度画
-    let lines: Vec<f32> = if timeline.zoom == Zoom::Day {
-        timeline.top.iter().skip(1).map(|g| g.x).collect()
-    } else {
-        timeline.bottom.iter().skip(1).map(|t| t.x).collect()
-    };
+    // 分隔线一律按下层刻度画：日档得到 24 条小时线，周 / 月档得到逐日线
+    let lines: Vec<f32> = timeline.bottom.iter().skip(1).map(|t| t.x).collect();
     let today_x = timeline.today_x;
     let weekend = pal.weekend;
     let grid = pal.grid;
@@ -527,6 +551,7 @@ fn body_overlay(
     );
     let entity = cx.entity().clone();
     let zoom = timeline.zoom;
+    let pxd = timeline.px_per_day;
 
     canvas(
         move |_, _, _| (),
@@ -594,7 +619,7 @@ fn body_overlay(
                             todo_id: id,
                             mode,
                             grab_x: f32::from(ev.position.x),
-                            delta_days: 0,
+                            delta_secs: 0,
                         });
                         cx.notify();
                     });
@@ -611,9 +636,9 @@ fn body_overlay(
                     let Some(drag) = this.gantt_drag.as_mut() else {
                         return;
                     };
-                    let days = crate::gantt::px_to_day_delta(x - drag.grab_x, zoom);
-                    if days != drag.delta_days {
-                        drag.delta_days = days;
+                    let secs = crate::gantt::drag_delta_secs(x - drag.grab_x, zoom, pxd);
+                    if secs != drag.delta_secs {
+                        drag.delta_secs = secs;
                         cx.notify();
                     }
                 });
@@ -641,6 +666,7 @@ fn bar_element(
     b: &Bar,
     pal: &Palette,
     drag: Option<(crate::gantt::DragMode, i64)>,
+    zoom: Zoom,
     px_per_day: f32,
     cx: &mut Context<TodoApp>,
 ) -> impl IntoElement {
@@ -654,17 +680,18 @@ fn bar_element(
     let track = Hsla { a: 0.22, ..base };
     let ratio = (b.progress.min(100) as f32) / 100.0;
     let id = b.todo_id;
+    let min_w = crate::gantt::min_bar_w(zoom, px_per_day);
 
     // 预览位移：平移改左边界，拉伸改宽度，最小不少于一格
     let mut x = b.x;
     let mut w = b.width;
-    if let Some((mode, days)) = drag {
-        let dx = days as f32 * px_per_day;
+    if let Some((mode, secs)) = drag {
+        let dx = crate::gantt::drag_preview_x(secs, zoom, px_per_day);
         match mode {
             crate::gantt::DragMode::Move => x += dx,
-            crate::gantt::DragMode::ResizeEnd => w = (w + dx).max(px_per_day),
+            crate::gantt::DragMode::ResizeEnd => w = (w + dx).max(min_w),
             crate::gantt::DragMode::ResizeStart => {
-                let nw = (w - dx).max(px_per_day);
+                let nw = (w - dx).max(min_w);
                 x += w - nw;
                 w = nw;
             }

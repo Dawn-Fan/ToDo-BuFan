@@ -11,10 +11,11 @@ use gpui_kit::*;
 
 use super::palette::Palette;
 use crate::views::MainView;
-use crate::{Nav, SmartList, TodoApp, ViewMode};
+use crate::{Nav, SmartList, TodoApp, ViewMode, due_label, logic, truncate};
 
 /// 图标栏整体宽度。56px 放不下「甘特图」三个字，72px 是留给 10px 小字的最小可用值。
-const RAIL_WIDTH: f32 = 72.0;
+/// 日档推算时间轴可用宽度时要用同一个数，所以常量放在 `gantt` 里共用。
+const RAIL_WIDTH: f32 = crate::gantt::RAIL_W;
 /// 单个视图按钮的尺寸（图标在上、文字在下）。
 const ITEM_WIDTH: f32 = 60.0;
 const ITEM_HEIGHT: f32 = 46.0;
@@ -136,11 +137,73 @@ fn rail_icon_button(
         )
 }
 
+/// 提醒面板的一条：点它直接选中任务并回到任务视图。
+pub fn reminder_row(
+    idx: usize,
+    r: &logic::Reminder,
+    pal: &Palette,
+    app: Entity<TodoApp>,
+) -> impl IntoElement {
+    let title = r.title.clone();
+    let due = r.due;
+    let id = r.id;
+    div()
+        .id(("rem_row", idx))
+        .w_full()
+        .h(px(30.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(pal.hover))
+        .on_click(move |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.set_view_mode(crate::ViewMode::Tasks, cx);
+                this.select_todo(Some(id), window, cx);
+            });
+        })
+        .child(
+            div()
+                .size(px(6.0))
+                .flex_none()
+                .rounded_full()
+                .bg(match r.kind {
+                    logic::ReminderKind::Overdue => pal.danger,
+                    logic::ReminderKind::Today => pal.brand,
+                    logic::ReminderKind::Upcoming => pal.text_quaternary,
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .text_color(pal.text)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(truncate(&title, 14)),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .flex_none()
+                .text_color(if r.kind == logic::ReminderKind::Overdue {
+                    pal.danger
+                } else {
+                    pal.text_tertiary
+                })
+                .child(due_label(due, due)),
+        )
+}
+
 pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
     let mode = app.view_mode;
-    // 铃铛角标改成「已过期数量」，而不是只判断有没有提醒——有数字才有信息量
-    let overdue_count = app.smart_count(SmartList::Overdue);
-    let on_overdue = app.nav == Nav::Smart(SmartList::Overdue);
+    // 铃铛是「提醒中心」，不是「已过期」的别名（需求 2）：
+    // 角标数的是需要现在处理的全部条目，点开能看到已过期 / 今天 / 未来 7 天三档。
+    let badge = logic::reminder_count(&app.data.todos, app.now);
 
     let rail = div()
         .w(px(RAIL_WIDTH))
@@ -221,7 +284,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             cx,
             |this, _, cx| this.switch_theme(cx),
         ))
-        // 到期提醒：角标是数字，点击直接进「已过期」清单
+        // 提醒中心：角标数的是「需要现在处理」的全部条目，点开是一个面板，
+        // 而不是直接把铃铛等同于「已过期」清单（需求 2）
         .child(
             div()
                 .relative()
@@ -230,16 +294,12 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     "rail_bell",
                     IconName::Bell,
                     crate::views::action_tip("bell"),
-                    on_overdue,
+                    app.reminder_open,
                     pal,
                     cx,
-                    |this, _, cx| {
-                        // 从「跳到今天」改为「跳到已过期」：铃铛语义就是逾期
-                        this.set_nav(Nav::Smart(SmartList::Overdue), cx);
-                        this.set_view_mode(ViewMode::Tasks, cx);
-                    },
+                    |this, _, cx| this.toggle_reminders(cx),
                 ))
-                .when(overdue_count > 0, |d| {
+                .when(badge > 0, |d| {
                     d.child(
                         div()
                             .absolute()
@@ -262,9 +322,115 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                                         b: 1.0,
                                         a: 1.0,
                                     })
-                                    .child(format!("{overdue_count}")),
+                                    .child(format!("{badge}")),
                             ),
                     )
-                }),
+                })
+                // 面板本体仍由根节点渲染：挂在铃铛的 relative 容器里
+                // 会被图标栏 72px 的宽度裁掉。
         )
+}
+
+/// 铃铛点开的提醒面板。
+pub fn reminder_panel(
+    app: &TodoApp,
+    pal: &Palette,
+    app_entity: Entity<TodoApp>,
+) -> impl IntoElement {
+    let reminders = logic::build_reminders(&app.data.todos, app.now, 4);
+    let total = logic::reminder_count(&app.data.todos, app.now);
+    let mut panel = div()
+        .w(px(248.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pb(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .child("提醒"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.text_tertiary)
+                        .child(format!("{total} 项待处理")),
+                ),
+        );
+
+    if reminders.is_empty() {
+        return panel.child(
+            div()
+                .py(px(22.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    svg()
+                        .path(IconName::CircleCheck.path())
+                        .size(px(22.0))
+                        .text_color(pal.success),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_tertiary)
+                        .child("近 7 天没有待办，轻松一下"),
+                ),
+        );
+    }
+
+    let overdue = app.smart_count(SmartList::Overdue);
+    let mut last_kind: Option<logic::ReminderKind> = None;
+    for (i, r) in reminders.iter().enumerate() {
+        if Some(r.kind) != last_kind {
+            last_kind = Some(r.kind);
+            panel = panel.child(
+                div()
+                    .pt(px(6.0))
+                    .pb(px(2.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if r.kind == logic::ReminderKind::Overdue {
+                        pal.danger
+                    } else {
+                        pal.text_quaternary
+                    })
+                    .child(r.kind.title()),
+            );
+        }
+        panel = panel.child(reminder_row(i, r, pal, app_entity.clone()));
+    }
+
+    // 想一次看全部逾期，还是走侧边栏那个清单——铃铛只做入口，不做副本
+    panel.child(
+        div()
+            .id("rem_open_overdue")
+            .mt(px(6.0))
+            .h(px(26.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .bg(pal.chip_bg)
+            .hover(|s| s.bg(pal.hover))
+            .text_size(px(11.5))
+            .text_color(pal.text_secondary)
+            .on_click(move |_, _, cx| {
+                app_entity.update(cx, |this, cx| {
+                    this.set_nav(Nav::Smart(SmartList::Overdue), cx);
+                    this.set_view_mode(ViewMode::Tasks, cx);
+                });
+            })
+            .child(format!("打开「已过期」清单（{overdue}）")),
+    )
 }

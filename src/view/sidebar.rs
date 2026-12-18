@@ -210,7 +210,7 @@ fn mini_button(
 
 pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
     let mut col = div()
-        .w(px(216.0))
+        .w(px(crate::gantt::SIDEBAR_W))
         .h_full()
         .flex_none()
         .flex()

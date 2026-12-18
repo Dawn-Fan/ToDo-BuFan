@@ -189,6 +189,89 @@ pub fn next_nav_on_click(current: &Nav, clicked: &Nav) -> Nav {
     }
 }
 
+/// 提醒的分档。顺序即展示顺序：先欠着的，再今天的，最后 upcoming。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReminderKind {
+    Overdue,
+    Today,
+    Upcoming,
+}
+
+impl ReminderKind {
+    pub fn title(self) -> &'static str {
+        match self {
+            ReminderKind::Overdue => "已过期",
+            ReminderKind::Today => "今天",
+            ReminderKind::Upcoming => "未来 7 天",
+        }
+    }
+}
+
+/// 提醒中心里的一条。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reminder {
+    pub id: u64,
+    pub title: String,
+    pub due: i64,
+    pub kind: ReminderKind,
+}
+
+/// 组提醒：已过期 → 今天 → 未来 7 天，每档最多 `per_group` 条，档内按截止升序。
+///
+/// 铃铛不再直接等价于「已过期」（需求 2）：它该回答的是「我现在该管哪些事」，
+/// 里面既有欠着的，也有今天和这周要来的。
+///
+/// 已完成、没有截止时间的任务一律不进提醒——提醒中心不是任务列表的副本。
+pub fn build_reminders(todos: &[Todo], now: i64, per_group: usize) -> Vec<Reminder> {
+    let day_start = start_of_day(now);
+    let day_end = day_start + 86_400;
+    let week_end = day_start + 7 * 86_400;
+
+    let classify = |ts: i64| -> Option<ReminderKind> {
+        if ts < day_start {
+            Some(ReminderKind::Overdue)
+        } else if ts < day_end {
+            Some(ReminderKind::Today)
+        } else if ts < week_end {
+            Some(ReminderKind::Upcoming)
+        } else {
+            None
+        }
+    };
+
+    let mut picked: Vec<Reminder> = Vec::new();
+    for kind in [ReminderKind::Overdue, ReminderKind::Today, ReminderKind::Upcoming] {
+        let mut group: Vec<Reminder> = todos
+            .iter()
+            .filter(|t| !t.completed)
+            .filter_map(|t| {
+                let due = t.due_at?;
+                (classify(due)? == kind).then_some(Reminder {
+                    id: t.id,
+                    title: t.title.clone(),
+                    due,
+                    kind,
+                })
+            })
+            .collect();
+        // 同档内按截止升序：逾期越久越靠前， upcoming 越近越靠前
+        group.sort_by_key(|r| (r.due, r.id));
+        picked.extend(group.into_iter().take(per_group));
+    }
+    picked
+}
+
+/// 提醒总数（不受 `per_group` 截断影响），用于铃铛角标。
+pub fn reminder_count(todos: &[Todo], now: i64) -> usize {
+    let day_start = start_of_day(now);
+    let week_end = day_start + 7 * 86_400;
+    todos
+        .iter()
+        .filter(|t| !t.completed)
+        .filter(|t| t.due_at.is_some_and(|due| due < week_end))
+        .count()
+}
+
 /// 当天 00:00:00 的时间戳（本地时区）。
 pub fn start_of_day(ts: i64) -> i64 {
     let Some(dt) = DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&Local)) else {
@@ -738,5 +821,75 @@ mod tests {
         }
         let tag = Nav::Tag("工作".into());
         assert_eq!(next_nav_on_click(&tag, &tag), tag);
+    }
+
+    #[test]
+    fn reminders_group_by_urgency_and_sort_within_group() {
+        let now = ts("2026-12-17 10:00");
+        let mk = |id: u64, due: &str, done: bool| {
+            let mut t = todo(id, Some(ts(due)), done);
+            t.title = format!("任务{id}");
+            t
+        };
+        let todos = vec![
+            mk(1, "2026-12-20 09:00", false), // upcoming
+            mk(2, "2026-12-10 08:00", false), // overdue，更久
+            mk(3, "2026-12-17 20:00", false), // today
+            mk(4, "2026-12-15 12:00", false), // overdue，较近
+            mk(5, "2026-12-17 09:00", true),  // 已完成，不该出现
+            mk(6, "2027-06-01 09:00", false), // 7 天以外，不该出现
+        ];
+        let got = build_reminders(&todos, now, 10);
+        let ids: Vec<_> = got.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![2, 4, 3, 1], "先逾期（久的在前）、再今天、再未来");
+        assert_eq!(got[0].kind, ReminderKind::Overdue);
+        assert_eq!(got[2].kind, ReminderKind::Today);
+        assert_eq!(got[3].kind, ReminderKind::Upcoming);
+    }
+
+    #[test]
+    fn reminders_cap_each_group() {
+        let now = ts("2026-12-17 10:00");
+        let todos: Vec<Todo> = (0..6)
+            .map(|i| todo(i, Some(ts(&format!("2026-12-1{} 09:00", i + 1))), false))
+            .collect();
+        let got = build_reminders(&todos, now, 2);
+        let overdue = got
+            .iter()
+            .filter(|r| r.kind == ReminderKind::Overdue)
+            .count();
+        assert_eq!(overdue, 2, "每档只留最紧的两条，提醒中心不是任务列表副本");
+    }
+
+    #[test]
+    fn reminder_count_ignores_the_per_group_cap() {
+        let now = ts("2026-12-17 10:00");
+        // 六条全部落在 12-11 ~ 12-16，都属于「已过期」一档
+        let todos: Vec<Todo> = (0..6)
+            .map(|i| todo(i, Some(ts(&format!("2026-12-1{} 09:00", i + 1))), false))
+            .collect();
+        assert_eq!(reminder_count(&todos, now), 6, "角标要数全部，不能被截断");
+        assert_eq!(
+            build_reminders(&todos, now, 2).len(),
+            2,
+            "面板里每档只留两条"
+        );
+        assert_eq!(reminder_count(&[], now), 0);
+    }
+
+    #[test]
+    fn reminder_kinds_have_distinct_titles() {
+        let titles: Vec<_> = [
+            ReminderKind::Overdue,
+            ReminderKind::Today,
+            ReminderKind::Upcoming,
+        ]
+        .into_iter()
+        .map(|k| k.title())
+        .collect();
+        let mut uniq = titles.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), titles.len());
     }
 }

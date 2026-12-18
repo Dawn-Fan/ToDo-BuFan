@@ -88,8 +88,8 @@ pub struct GanttDrag {
     pub mode: gantt::DragMode,
     /// 起拖时的鼠标 X（窗口坐标）
     pub grab_x: f32,
-    /// 当前累计位移（天），已按整天吸附
-    pub delta_days: i64,
+    /// 当前累计位移（秒），已按档位吸附：日档整小时、周 / 月档整天
+    pub delta_secs: i64,
 }
 
 pub struct TodoApp {
@@ -130,6 +130,14 @@ pub struct TodoApp {
     pub gantt_anchor: Option<NaiveDate>,
     /// 甘特图自带的筛选条件（仅内存，不写数据文件）
     pub gantt_filter: gantt::GanttFilter,
+    /// 提醒中心面板是否展开（图标栏铃铛）
+    pub reminder_open: bool,
+    /// 提醒面板的顶部位置：按窗口高度倒推，让它贴在铃铛上方，
+    /// 又不会因为 GPUI 的 `bottom` 在这里不生效而被窗口下缘裁掉。
+    pub reminder_top: f32,
+    /// 甘特图时间轴可用像素宽，由 render 每帧按窗口宽度推算。
+    /// 日档要用它把 24 小时铺满，而不是留一堆空白或凭空多出横向滚动。
+    pub gantt_avail_w: f32,
     /// 甘特图进行中的拖拽；None 表示没在拖
     pub gantt_drag: Option<GanttDrag>,
     /// 甘特图「跳到指定日期」输入框
@@ -256,6 +264,10 @@ impl TodoApp {
             gantt_zoom,
             gantt_anchor,
             gantt_filter,
+            reminder_open: false,
+            reminder_top: 480.0,
+            // 首帧的占位值，真正的宽度在 render 里按窗口实测刷新
+            gantt_avail_w: gantt::Zoom::DAY_MIN_WIDTH,
             gantt_drag: None,
             gantt_jump_input,
             sidebar_collapsed: false,
@@ -396,6 +408,7 @@ impl TodoApp {
         self.show_new_list = false;
         self.editing_list = None;
         self.hint = None;
+        self.reminder_open = false;
         cx.notify();
     }
 
@@ -419,7 +432,21 @@ impl TodoApp {
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         self.view_mode = mode;
         self.hint = None;
+        self.reminder_open = false;
         cx.notify();
+    }
+
+    /// 铃铛开合提醒面板。切换视图 / 导航时一并收起，避免面板悬在别的界面上。
+    pub fn toggle_reminders(&mut self, cx: &mut Context<Self>) {
+        self.reminder_open = !self.reminder_open;
+        cx.notify();
+    }
+
+    pub fn close_reminders(&mut self, cx: &mut Context<Self>) {
+        if self.reminder_open {
+            self.reminder_open = false;
+            cx.notify();
+        }
     }
 
     pub fn set_new_priority(&mut self, p: Priority, cx: &mut Context<Self>) {
@@ -606,6 +633,51 @@ impl TodoApp {
         self.set_todo_time(id, new_start, Some(new_due), cx);
     }
 
+    /// 浮层里点「09:00」这类常用时刻：只改截止那天的时分，日期不动。
+    pub fn time_pop_set_clock(&mut self, id: u64, hour: u32, minute: u32, cx: &mut Context<Self>) {
+        let Some(due) = self
+            .data
+            .todo_by_id(id)
+            .and_then(|t| t.due_at)
+            .or_else(|| Some(gantt::day_span_start(gantt::today_from_ts(self.now))))
+        else {
+            return;
+        };
+        let Some(new_due) = gantt::set_clock(due, hour, minute) else {
+            return;
+        };
+        self.apply_time_pop_clock(id, new_due, cx);
+    }
+
+    /// 浮层里的时 / 分步进。钳在当天之内，不会把日期悄悄改掉。
+    pub fn time_pop_nudge(
+        &mut self,
+        id: u64,
+        delta_hours: i32,
+        delta_minutes: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(due) = self
+            .data
+            .todo_by_id(id)
+            .and_then(|t| t.due_at)
+            .or_else(|| Some(gantt::day_span_start(gantt::today_from_ts(self.now))))
+        else {
+            return;
+        };
+        let Some(new_due) = gantt::nudge_clock(due, delta_hours, delta_minutes) else {
+            return;
+        };
+        self.apply_time_pop_clock(id, new_due, cx);
+    }
+
+    /// 改完时刻后写回。同一天内改时分不需要平移开始时间，
+    /// 真出现「开始晚于截止」由 `set_todo_time` 里的 normalize 兜底并提示。
+    fn apply_time_pop_clock(&mut self, id: u64, new_due: i64, cx: &mut Context<Self>) {
+        let start = self.data.todo_by_id(id).and_then(|t| t.start_at);
+        self.set_todo_time(id, start, Some(new_due), cx);
+    }
+
     /// 浮层里的自然语言框：解析失败**不关闭浮层也不丢输入**，只在提示条说明。
     pub fn time_pop_apply_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected else { return };
@@ -782,7 +854,11 @@ impl TodoApp {
     pub fn gantt_page(&mut self, dir: i32, cx: &mut Context<Self>) {
         let zoom = gantt::Zoom::from_u8(self.gantt_zoom);
         let base = self.gantt_anchor_date();
-        self.gantt_anchor = Some(base + Duration::days(zoom.nav_step() * dir as i64));
+        // 月档整月翻页：按天数加会因大小月漂到隔月，锚点必须落在同月的 1 号
+        self.gantt_anchor = Some(match zoom {
+            gantt::Zoom::Month => gantt::add_months_signed(base, dir),
+            _ => base + Duration::days(zoom.nav_step() * dir as i64),
+        });
         cx.notify();
     }
 
@@ -846,7 +922,7 @@ impl TodoApp {
         let Some(drag) = self.gantt_drag.take() else {
             return;
         };
-        if drag.delta_days == 0 {
+        if drag.delta_secs == 0 {
             cx.notify();
             return;
         }
@@ -854,7 +930,7 @@ impl TodoApp {
             cx.notify();
             return;
         };
-        let Some((start, due)) = gantt::apply_drag(todo, drag.mode, drag.delta_days) else {
+        let Some((start, due)) = gantt::apply_drag(todo, drag.mode, drag.delta_secs) else {
             cx.notify();
             return;
         };
@@ -1302,9 +1378,16 @@ impl TodoApp {
 }
 
 impl Render for TodoApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 输入组件没有变更回调，渲染时顺手把备注写回任务
         self.sync_notes(cx);
+        // 日档要把 24 小时铺满，得先知道时间轴有多宽。布局是 flex，
+        // 渲染前量不到，只能按已知列宽推算（见 gantt::timeline_avail_w）。
+        let win_w = f32::from(window.viewport_size().width);
+        let win_h = f32::from(window.viewport_size().height);
+        self.gantt_avail_w = gantt::timeline_avail_w(win_w, !self.sidebar_collapsed);
+        // 面板最高约 260px，贴在铃铛上方、留 40px 底边距
+        self.reminder_top = (win_h - 300.0).max(60.0);
         let pal = if self.is_dark {
             Palette::dark()
         } else {
@@ -1346,6 +1429,7 @@ impl Render for TodoApp {
 
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .font_family(view::palette::UI_FONT)
@@ -1412,6 +1496,17 @@ impl Render for TodoApp {
                     _ => {}
                 }
             }))
+            // 提醒面板的捕获区。必须排在最前面：GPUI 命中测试是「后画的先收到」，
+            // 放在面板之后会把面板自己的点击吃掉。
+            .when(self.reminder_open, |d| {
+                d.child(
+                    div()
+                        .id("rem_backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_click(cx.listener(|this, _, _, cx| this.close_reminders(cx))),
+                )
+            })
             .child(title_bar)
             .child(
                 div()
@@ -1428,6 +1523,24 @@ impl Render for TodoApp {
                         d.child(view::detail::render(self, &pal, cx))
                     }),
             )
+            // 提醒面板本体。放在捕获区之后 → 画在其上层，能收到自己的点击。
+            // 用 top 而不是 bottom 定位：`bottom` 在这个 flex 根上没有按预期生效，
+            // 面板底部会被窗口下缘切掉。
+            .when(self.reminder_open, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(self.reminder_top))
+                        .left(px(gantt::RAIL_W + 4.0))
+                        .occlude()
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(pal.panel_bg)
+                        .border_1()
+                        .border_color(pal.border)
+                        .child(view::rail::reminder_panel(self, &pal, cx.entity())),
+                )
+            })
     }
 }
 

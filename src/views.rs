@@ -97,7 +97,7 @@ pub fn action_tip(action: &str) -> &'static str {
     match action {
         "sidebar" => "显示或隐藏左侧清单栏",
         "theme" => "切换浅色 / 深色主题",
-        "bell" => "已过期任务：跳到「已过期」清单",
+        "bell" => "提醒中心：已过期、今天和未来 7 天",
         _ => "",
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! 未选中任务时显示引导插画，与滴答清单右侧空状态一致。
 
-use chrono::{Datelike, TimeZone};
+use chrono::{Datelike, Timelike, TimeZone};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
@@ -29,6 +29,78 @@ fn field(label: &'static str, pal: &Palette, content: impl IntoElement) -> impl 
                 .child(label),
         )
         .child(content)
+}
+
+/// 时刻步进按钮（− / +）。
+fn step_btn(
+    idx: usize,
+    glyph: &'static str,
+    pal: Palette,
+    app: Entity<TodoApp>,
+    todo_id: u64,
+    dh: i32,
+    dm: i32,
+) -> impl IntoElement {
+    div()
+        .id(("tp_step", idx))
+        .size(px(22.0))
+        .rounded(px(5.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .border_1()
+        .border_color(pal.border)
+        .hover(|s| s.bg(pal.hover))
+        .on_click(move |_, _, cx| {
+            app.update(cx, |this, cx| this.time_pop_nudge(todo_id, dh, dm, cx));
+        })
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(pal.text_secondary)
+                .child(glyph),
+        )
+}
+
+/// 常用时刻芯片。
+fn clock_chip(
+    idx: usize,
+    hour: u32,
+    minute: u32,
+    active: bool,
+    pal: Palette,
+    app: Entity<TodoApp>,
+    todo_id: u64,
+) -> impl IntoElement {
+    div()
+        .id(("tp_clock", idx))
+        .h(px(22.0))
+        .px(px(7.0))
+        .rounded(px(11.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .bg(if active { pal.brand_soft } else { rgba(0x00000000).into() })
+        .border_1()
+        .border_color(if active { pal.brand } else { pal.border })
+        .hover(|s| s.bg(pal.hover))
+        .on_click(move |_, _, cx| {
+            app.update(cx, |this, cx| this.time_pop_set_clock(todo_id, hour, minute, cx));
+        })
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { pal.brand } else { pal.text_secondary })
+                .child(format!("{hour:02}:{minute:02}")),
+        )
 }
 
 /// 月历格子：60px 见方太宽、24px 点不准，32×26 是详情面板 340px 宽下能放 7 列
@@ -133,6 +205,14 @@ fn time_popover(
         .filter_map(|t| t.due_at.map(gantt::date_of_ts))
         .collect();
     let time_input = data.time_input.clone();
+    // 当前截止的时:分；还没有截止时间时按 18:00 起算，与快捷按钮保持一致
+    let (cur_h, cur_m) = due_at
+        .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+        .map(|dt| {
+            let local = dt.with_timezone(&chrono::Local);
+            (local.hour(), local.minute())
+        })
+        .unwrap_or((18, 0));
 
     let mut body = div().w(px(248.0)).flex().flex_col().gap(px(2.0));
 
@@ -194,6 +274,73 @@ fn time_popover(
         }
         body = body.child(row);
     }
+
+    // 时刻（需求 3）：选完日子还得能定到小时和分钟，否则只能落到 23:59 这种兜底值
+    let presets: [(u32, u32); 7] = [(6, 0), (9, 0), (12, 0), (14, 0), (16, 0), (18, 0), (21, 0)];
+    body = body
+        .child(
+            div()
+                .pt(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(pal.text_quaternary)
+                                .child("时"),
+                        )
+                        .child(step_btn(0, "−", pal, app.clone(), todo_id, -1, 0))
+                        .child(
+                            div()
+                                .w(px(26.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_align(TextAlign::Center)
+                                .text_color(pal.text)
+                                .child(format!("{cur_h:02}")),
+                        )
+                        .child(step_btn(1, "＋", pal, app.clone(), todo_id, 1, 0)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(pal.text_quaternary)
+                                .child("分"),
+                        )
+                        .child(step_btn(2, "−", pal, app.clone(), todo_id, 0, -15))
+                        .child(
+                            div()
+                                .w(px(26.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_align(TextAlign::Center)
+                                .text_color(pal.text)
+                                .child(format!("{cur_m:02}")),
+                        )
+                        .child(step_btn(3, "＋", pal, app.clone(), todo_id, 0, 15)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0))
+                .pt(px(2.0))
+                .children(presets.into_iter().enumerate().map(|(i, (h, m))| {
+                    clock_chip(i, h, m, h == cur_h && m == cur_m, pal, app.clone(), todo_id)
+                })),
+        );
 
     // 自然语言输入：解析失败不关浮层、不丢输入
     //
