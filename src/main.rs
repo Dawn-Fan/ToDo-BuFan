@@ -180,6 +180,23 @@ impl TodoApp {
             Some(NavArg::Tag(name)) => Nav::Tag(name.clone()),
         };
 
+        // 甘特图的档位与锚点同样可由启动参数指定，便于直接复核某一档的渲染
+        let gantt_zoom = args.zoom.unwrap_or(1);
+        let gantt_anchor = args.date.as_deref().and_then(|text| {
+            parse_natural(text)
+                .or_else(|| model::parse_due(text))
+                .map(gantt::today_from_ts)
+        });
+        if args.date.is_some() && gantt_anchor.is_none() {
+            hint = Some(
+                format!(
+                    "无法识别 --date 里的日期「{}」，已按今天显示",
+                    args.date.as_deref().unwrap_or_default()
+                )
+                .into(),
+            );
+        }
+
         let mut app = Self {
             data,
             view_mode: match args.view {
@@ -199,8 +216,8 @@ impl TodoApp {
             list_name_input,
             new_list_color: view::palette::LIST_COLORS[0],
             show_new_list: false,
-            gantt_zoom: 1,
-            gantt_anchor: None,
+            gantt_zoom,
+            gantt_anchor,
             gantt_jump_input,
             sidebar_collapsed: false,
             expanded_attachments: Vec::new(),

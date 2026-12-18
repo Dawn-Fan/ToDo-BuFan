@@ -84,8 +84,22 @@ pub struct LaunchArgs {
     pub view: Option<ViewArg>,
     pub nav: Option<NavArg>,
     pub data: Option<String>,
+    /// 甘特图缩放档位：0=日 1=周 2=月
+    pub zoom: Option<u8>,
+    /// 甘特图窗口锚点日期原文，交给时间解析处理
+    pub date: Option<String>,
     pub dark: bool,
     pub help: bool,
+}
+
+/// 把缩放档位文本换算成内部编号。
+pub fn parse_zoom(text: &str) -> Option<u8> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "day" | "0" | "日" => Some(0),
+        "week" | "1" | "周" => Some(1),
+        "month" | "2" | "月" => Some(2),
+        _ => None,
+    }
 }
 
 /// 用法说明文本。
@@ -94,6 +108,8 @@ pub const USAGE: &str = "\
 
   --view=tasks|gantt|stats    启动后直接进入指定视图
   --nav=<导航>                all | today | next7 | inbox | done | list:<ID> | tag:<名称>
+  --zoom=day|week|month       甘特图缩放档位（配合 --view=gantt 使用）
+  --date=<日期>               甘特图窗口锚点，支持 2027-01-05 或「下周一」这类写法
   --data=<路径>               改用指定的数据文件
   --dark                      以深色主题启动
   --help, -h                  显示本说明
@@ -156,6 +172,20 @@ where
                     return Err("--data 缺少文件路径".to_string());
                 }
                 out.data = Some(v);
+            }
+            "--zoom" => {
+                let v = take_value(key)?;
+                out.zoom = Some(
+                    parse_zoom(&v)
+                        .ok_or_else(|| format!("未知的缩放档位「{v}」，可选 day / week / month"))?,
+                );
+            }
+            "--date" => {
+                let v = take_value(key)?;
+                if v.trim().is_empty() {
+                    return Err("--date 缺少日期".to_string());
+                }
+                out.date = Some(v);
             }
             other => return Err(format!("未知的参数「{other}」")),
         }
@@ -329,8 +359,45 @@ mod tests {
     }
 
     #[test]
+    fn zoom_accepts_names_numbers_and_chinese() {
+        assert_eq!(parse_zoom("day"), Some(0));
+        assert_eq!(parse_zoom("WEEK"), Some(1));
+        assert_eq!(parse_zoom(" month "), Some(2));
+        assert_eq!(parse_zoom("0"), Some(0));
+        assert_eq!(parse_zoom("2"), Some(2));
+        assert_eq!(parse_zoom("日"), Some(0));
+        assert_eq!(parse_zoom("月"), Some(2));
+        assert_eq!(parse_zoom("quarter"), None);
+    }
+
+    #[test]
+    fn zoom_and_date_parse_from_args() {
+        let a = p(&["--zoom=day"]).unwrap();
+        assert_eq!(a.zoom, Some(0));
+        let b = p(&["--zoom", "month", "--date", "2027-01-05"]).unwrap();
+        assert_eq!(b.zoom, Some(2));
+        assert_eq!(b.date.as_deref(), Some("2027-01-05"));
+    }
+
+    #[test]
+    fn unknown_zoom_and_empty_date_are_rejected() {
+        let err = p(&["--zoom=quarter"]).unwrap_err();
+        assert!(err.contains("quarter"), "报错应带上收到的值：{err}");
+        assert!(p(&["--date="]).is_err());
+        assert!(p(&["--date"]).is_err());
+    }
+
+    #[test]
     fn usage_mentions_every_option() {
-        for key in ["--view", "--nav", "--data", "--dark", "--help"] {
+        for key in [
+            "--view",
+            "--nav",
+            "--data",
+            "--zoom",
+            "--date",
+            "--dark",
+            "--help",
+        ] {
             assert!(USAGE.contains(key), "用法说明应提到 {key}");
         }
     }
