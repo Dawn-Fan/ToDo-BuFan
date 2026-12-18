@@ -11,12 +11,22 @@ fi
 repo="$(git rev-parse --show-toplevel)"
 workspace="$(cd "$repo/.." && pwd)"
 tc="$workspace/.toolchain"
-test_proj="$workspace/dida-core-test"
+# 测试工程已收进仓库；旧的外部目录 dida-core-test 仅作兼容回退
+test_proj="$repo/testkit"
+if [[ ! -d "$test_proj" && -d "$workspace/dida-core-test" ]]; then
+  test_proj="$workspace/dida-core-test"
+fi
 
-# 没有沙盒工具链或测试工程时（如 CI 或他人克隆）跳过，避免阻塞提交
-if [[ ! -x "$tc/cargo/bin/cargo.exe" || ! -d "$test_proj" ]]; then
-  echo "[pre-commit] 未找到沙盒工具链或测试工程，跳过测试。" >&2
+# 没有沙盒工具链时（如 CI 或他人克隆）跳过，避免阻塞提交；
+# 但测试工程缺失是异常，必须报错而不是静默放行
+if [[ ! -x "$tc/cargo/bin/cargo.exe" ]]; then
+  echo "[pre-commit] 未找到沙盒工具链（$tc），跳过测试。" >&2
   exit 0
+fi
+if [[ ! -d "$test_proj" ]]; then
+  echo "✗ [pre-commit] 找不到测试工程 $test_proj，拒绝提交。" >&2
+  echo "  测试是提交门禁，静默跳过会让带病代码入库。" >&2
+  exit 1
 fi
 
 export RUSTUP_HOME="$tc/rustup"

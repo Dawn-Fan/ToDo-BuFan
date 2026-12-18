@@ -1,5 +1,6 @@
 # 构建产物
 /target/
+testkit/target/
 **/*.rs.bk
 
 # 调试日志与临时文件

@@ -1,0 +1,17 @@
+[package]
+name = "testkit"
+version = "0.1.0"
+edition = "2021"
+description = "纯逻辑测试：不依赖 GPUI / MSVC，直接引入主包的无 UI 模块"
+publish = false
+
+# 声明成独立 workspace，避免被上层 dida-gpui 包吸收——否则 `cargo test` 会连带
+# 编译整个 GPUI 依赖树，pre-commit 钩子就跑不动了。
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+regex = "1"

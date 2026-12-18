@@ -315,12 +315,19 @@ cx.spawn(async move |this, cx| {
 
 ### 6.1 纯逻辑单测
 
-`model` / `files` / `nl_time` / `logic` / `gantt` / `cli` 六个模块都不依赖 GPUI，
-在独立的 `dida-core-test` 工程里通过 `#[path]` 引入同一份源码测试——**测的就是项目真实代码**，
+`model` / `files` / `nl_time` / `logic` / `gantt` / `cli` / `deps` 都不依赖 GPUI，
+在仓库内的 `testkit/` 工程里通过 `#[path]` 引入同一份源码测试——**测的就是项目真实代码**，
 不是复制一份。
 
 测试工程需要单独维护一份 `Cargo.toml`，只列纯逻辑依赖（`serde` / `serde_json` /
-`chrono` / `dirs` / `regex`）。
+`chrono` / `dirs` / `regex`），并在里面写一个空的 `[workspace]` 把它声明成独立
+workspace——否则它会被上层的 `dida-gpui` 包吸收，`cargo test` 就会连带编译整个
+GPUI 依赖树，提交门禁跑不动。
+
+**它为什么必须在仓库里**：最初这个工程放在仓库外的同级目录，结果一次提交里
+`git add ../dida-core-test/...` 直接报错，代码入库了、测试模块的 `#[path]` 注册
+却没进去——换台机器就是「测试引用了不存在的模块」。测试工程属于项目本身，
+应当跟着仓库走。
 
 ### 6.2 「不 panic」测试
 

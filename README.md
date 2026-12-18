@@ -144,10 +144,11 @@ cargo +stable-x86_64-pc-windows-gnu build --target x86_64-pc-windows-gnu -j 2
 
 ### 核心逻辑测试
 
-`model.rs` / `nl_time.rs` / `logic.rs` / `gantt.rs` 不依赖 GPUI，可在独立工程里测试：
+`model.rs` / `nl_time.rs` / `logic.rs` / `gantt.rs` / `deps.rs` / `cli.rs` /
+`files.rs` 不依赖 GPUI，在仓库内的 `testkit/` 工程里测试：
 
 ```bash
-bash run-tests.sh
+bash run-tests.sh          # 等价于 cd testkit && cargo test
 ```
 
 ## 代码结构
@@ -155,7 +156,7 @@ bash run-tests.sh
 ```
 src/
 ├── main.rs        应用状态、交互逻辑、入口、窗口与标题栏
-├── model.rs       数据模型与持久化（含 v1 → v2 → v3 迁移）
+├── model.rs       数据模型与持久化（含 v1 → v2 → v3 → v4 迁移）
 ├── files.rs       附件存储（复制、列举、删除、格式化）
 ├── nl_time.rs     中文自然语言时间解析
 ├── logic.rs       导航筛选、分组、排序、时间格式化
@@ -174,6 +175,12 @@ src/
     ├── attachments.rs  附件区（清单与任务共用）
     ├── gantt_view.rs   甘特图
     └── stats_view.rs   统计
+
+testkit/           纯逻辑测试工程（独立 workspace，不依赖 GPUI）
+├── Cargo.toml
+├── src/lib.rs     用 #[path] 引入 src/ 里的同一份源码
+└── tests/
+    └── panic_repro.rs
 ```
 
 ## 文档
