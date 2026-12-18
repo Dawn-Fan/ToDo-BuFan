@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use crate::files::Attachment;
 
 /// 当前数据格式版本号。
-pub const DATA_VERSION: u32 = 3;
+pub const DATA_VERSION: u32 = 4;
 
 /// 收集箱清单的固定 ID：迁移旧数据时所有任务都归入这里。
 pub const INBOX_LIST_ID: u64 = 1;
@@ -193,6 +193,11 @@ pub struct Todo {
     /// 挂在任务上的附件（文件 / 目录）
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    /// 前置任务 ID：这些任务都完成后本任务才能开始。
+    ///
+    /// 只存前置不存后置——后置可以反查，双向存会不一致。
+    #[serde(default)]
+    pub deps: Vec<u64>,
     /// 创建时间（Unix 时间戳秒）
     pub created_at: i64,
     /// 完成时间（Unix 时间戳秒）；未完成时为 None
@@ -224,6 +229,7 @@ impl Todo {
             notes: String::new(),
             subtasks: Vec::new(),
             attachments: Vec::new(),
+            deps: Vec::new(),
             created_at: Local::now().timestamp(),
             completed_at: None,
         }
@@ -346,6 +352,9 @@ impl AppData {
                 t.completed_at = None;
             }
         }
+
+        // 依赖关系收拾成合法 DAG：去重、去自环、去悬挂引用、破环
+        crate::deps::sanitize(&mut self.todos);
 
         let max_todo = self.todos.iter().map(|t| t.id).max().unwrap_or(0);
         self.next_id = self.next_id.max(max_todo + 1);
@@ -497,9 +506,51 @@ impl AppData {
     }
 
     /// 删除任务，返回被删任务（便于撤销）。
+    ///
+    /// 同时清掉其它任务对它的依赖引用，避免留下悬挂 ID。
     pub fn remove_todo(&mut self, id: u64) -> Option<Todo> {
         let idx = self.todos.iter().position(|t| t.id == id)?;
-        Some(self.todos.remove(idx))
+        let gone = self.todos.remove(idx);
+        crate::deps::drop_reference(&mut self.todos, id);
+        Some(gone)
+    }
+
+    /// 给任务加前置依赖。成环或自引用时拒绝，返回是否成功。
+    pub fn add_dep(&mut self, id: u64, dep: u64) -> bool {
+        if id == dep || !self.todos.iter().any(|t| t.id == dep) {
+            return false;
+        }
+        if crate::deps::would_cycle(&self.todos, id, dep) {
+            return false;
+        }
+        let Some(t) = self.todos.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if t.deps.contains(&dep) {
+            return false;
+        }
+        t.deps.push(dep);
+        t.deps.sort_unstable();
+        true
+    }
+
+    /// 移除一条前置依赖。
+    pub fn remove_dep(&mut self, id: u64, dep: u64) -> bool {
+        let Some(t) = self.todos.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        let before = t.deps.len();
+        t.deps.retain(|d| *d != dep);
+        t.deps.len() != before
+    }
+
+    /// 反查：哪些任务把 `id` 当作前置。
+    pub fn dependents_of(&self, id: u64) -> Vec<u64> {
+        self.todos
+            .iter()
+            .filter(|t| t.deps.contains(&id))
+            .map(|t| t.id)
+            .collect()
     }
 }
 
@@ -1055,6 +1106,92 @@ mod tests {
         assert!(data.todos[0].attachments.is_empty());
         assert!(data.lists[0].attachments.is_empty());
         assert_eq!(data.next_attachment_id, 1);
+    }
+
+    #[test]
+    fn v3_data_without_deps_still_parses() {
+        // v3 数据没有 deps 字段，应靠 serde(default) 补成空列表
+        let v3 = r#"{
+            "version": 3,
+            "lists": [{"id":1,"name":"收集箱","color":4885495,"icon":"inbox","archived":false,"order":0,"attachments":[]}],
+            "tags": [],
+            "todos": [{"id":1,"title":"旧任务","completed":false,"list_id":1,"created_at":1,"attachments":[]}],
+            "next_id": 2, "next_list_id": 2, "next_subtask_id": 1, "next_attachment_id": 1
+        }"#;
+        let data = parse_data(v3);
+        assert_eq!(data.version, DATA_VERSION);
+        assert!(data.todos[0].deps.is_empty(), "旧数据应得到空依赖而不是报错");
+    }
+
+    #[test]
+    fn normalize_clears_cyclic_and_dangling_deps() {
+        let mut data = AppData::default();
+        let mut a = Todo::new(1, "A".into(), INBOX_LIST_ID, None, Priority::None);
+        let mut b = Todo::new(2, "B".into(), INBOX_LIST_ID, None, Priority::None);
+        a.deps = vec![2, 2, 999];
+        b.deps = vec![1];
+        data.todos = vec![a, b];
+        data.normalize();
+        assert!(data.todos.iter().all(|t| !t.deps.contains(&999)), "悬挂引用应清掉");
+        assert!(
+            crate::deps::find_cycle(&data.todos).is_none(),
+            "互相依赖应被破环"
+        );
+    }
+
+    #[test]
+    fn normalize_with_deps_is_idempotent() {
+        let mut data = AppData::default();
+        let mut a = Todo::new(1, "A".into(), INBOX_LIST_ID, None, Priority::None);
+        let mut b = Todo::new(2, "B".into(), INBOX_LIST_ID, None, Priority::None);
+        let mut c = Todo::new(3, "C".into(), INBOX_LIST_ID, None, Priority::None);
+        a.deps = vec![3, 3];
+        b.deps = vec![1];
+        c.deps = vec![2];
+        data.todos = vec![a, b, c];
+        data.normalize();
+        let first: Vec<Vec<u64>> = data.todos.iter().map(|t| t.deps.clone()).collect();
+        data.normalize();
+        let second: Vec<Vec<u64>> = data.todos.iter().map(|t| t.deps.clone()).collect();
+        assert_eq!(first, second, "重复 normalize 结果应一致");
+    }
+
+    #[test]
+    fn add_dep_rejects_cycles_and_self_reference() {
+        let mut data = AppData::default();
+        let a = Todo::new(1, "A".into(), INBOX_LIST_ID, None, Priority::None);
+        let b = Todo::new(2, "B".into(), INBOX_LIST_ID, None, Priority::None);
+        let c = Todo::new(3, "C".into(), INBOX_LIST_ID, None, Priority::None);
+        data.todos = vec![a, b, c];
+
+        assert!(data.add_dep(2, 1), "首次添加应成功");
+        assert!(!data.add_dep(2, 1), "重复添加应被拒绝");
+        assert!(!data.add_dep(1, 1), "自引用应被拒绝");
+        assert!(!data.add_dep(1, 2), "会成环应被拒绝");
+        assert!(!data.add_dep(1, 777), "不存在的任务应被拒绝");
+        assert_eq!(data.dependents_of(1), vec![2], "反查后置");
+    }
+
+    #[test]
+    fn removing_task_clears_dependency_references() {
+        let mut data = AppData::default();
+        let a = Todo::new(1, "A".into(), INBOX_LIST_ID, None, Priority::None);
+        let mut b = Todo::new(2, "B".into(), INBOX_LIST_ID, None, Priority::None);
+        b.deps = vec![1];
+        data.todos = vec![a, b];
+        assert!(data.remove_todo(1).is_some());
+        assert!(data.todos[0].deps.is_empty(), "被依赖任务删除后不应留下悬挂 ID");
+    }
+
+    #[test]
+    fn remove_dep_drops_only_the_pair() {
+        let mut data = AppData::default();
+        let a = Todo::new(1, "A".into(), INBOX_LIST_ID, None, Priority::None);
+        let mut b = Todo::new(2, "B".into(), INBOX_LIST_ID, None, Priority::None);
+        b.deps = vec![1];
+        data.todos = vec![a, b];
+        assert!(data.remove_dep(2, 1));
+        assert!(!data.remove_dep(2, 1), "再删一次应报告没改动");
     }
 
     #[test]

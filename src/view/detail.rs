@@ -324,6 +324,128 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         );
     }
 
+    // ── 前置任务 ──
+    let mut dep_row = div().flex().flex_col().gap(px(5.0));
+    if todo.deps.is_empty() {
+        dep_row = dep_row.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text_tertiary)
+                .child("暂无前置任务"),
+        );
+    }
+    for (di, dep_id) in todo.deps.clone().into_iter().enumerate() {
+        let title = app
+            .data
+            .todos
+            .iter()
+            .find(|t| t.id == dep_id)
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| format!("已删除 #{dep_id}"));
+        dep_row = dep_row.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .h(px(26.0))
+                .child(
+                    svg()
+                        .path(IconName::ArrowRight.path())
+                        .size(px(12.0))
+                        .text_color(pal.text_quaternary),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .text_color(pal.text_secondary)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(truncate(&title, 18)),
+                )
+                .child(icon_button(
+                    ("dep_rm", di),
+                    IconName::X,
+                    pal,
+                    cx,
+                    move |this, _, cx| this.remove_dep(id, dep_id, cx),
+                )),
+        );
+    }
+    // 候选：按输入过滤，成环的已在纯逻辑里排除
+    let cands = app.dep_candidates(id, &app.dep_input.read(cx).value().to_string());
+    if !cands.is_empty() {
+        let mut chips = div().flex().flex_wrap().gap(px(5.0));
+        for (ci, (cid, ctitle)) in cands.into_iter().enumerate() {
+            // 先算好显示文本，再把 ctitle 交给闭包
+            let shown = truncate(&ctitle, 12);
+            chips = chips.child(
+                div()
+                    .id(("dep_cand", ci))
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(11.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(pal.border)
+                    .hover(|s| s.bg(pal.hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        // 直接按候选加，省掉必须打全标题的限制
+                        if this.data.add_dep(id, cid) {
+                            this.persist();
+                            this.dep_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            this.hint =
+                                Some(format!("已添加前置「{}」", truncate(&ctitle, 14)).into());
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.text_secondary)
+                            .child(shown),
+                    ),
+            );
+        }
+        dep_row = dep_row.child(chips);
+    }
+    dep_row = dep_row.child(
+        div()
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                svg()
+                    .path(IconName::Link.path())
+                    .size(px(12.0))
+                    .text_color(pal.text_tertiary),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        Input::new(&app.dep_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .h_full(),
+                    ),
+            ),
+    );
+
     // ── 标签 ──
     let mut tag_row = div().flex().flex_wrap().gap(px(6.0));
     for (ti, t) in app.data.tags.iter().enumerate() {
@@ -594,6 +716,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .child(field("优先级", pal, prio_row))
                 // 清单
                 .child(field("所属清单", pal, list_row))
+                // 前置任务
+                .child(field("前置任务", pal, dep_row))
                 // 标签
                 .child(field("标签", pal, tag_row))
                 // 附件

@@ -14,6 +14,7 @@ use gpui_kit::*;
 
 use super::palette::Palette;
 use super::widgets::{circle_checkbox, empty_state};
+use crate::deps::{link_bend_x, LinkPoint};
 use crate::gantt::{Bar, Timeline, Zoom, build_bars, drag_mode_at};
 use crate::{TodoApp, truncate};
 
@@ -51,6 +52,9 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
 
     let total_w = timeline.total_width();
     let paged = app.gantt_anchor.is_some();
+    // 依赖连线：两端都可见才画；被筛掉的数量要在工具栏说明
+    let links = build_links(&rows, &bars, &app.data.todos);
+    let hidden_links = count_hidden_links(&rows, &app.data.todos);
 
     // ── 顶部工具栏 ──
     let toolbar = div()
@@ -80,6 +84,15 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                         .text_color(pal.text_tertiary)
                         .child(format!("{} 个任务有排期", rows.len())),
                 )
+                // 一端被筛掉就画不出连线，不说清楚会让人以为依赖丢了
+                .when(hidden_links > 0, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.text_quaternary)
+                            .child(format!("（{hidden_links} 条依赖未显示）")),
+                    )
+                })
                 // 窗口范围常驻工具栏：表头会随内容纵向滚走，这里兜住上下文
                 .child(
                     div()
@@ -360,8 +373,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         body = body.child(row);
     }
 
-    // 单层背景 + 拖拽探针
-    let grid = body_overlay(&timeline, &rows, &bars, pal, cx);
+    // 单层背景 + 拖拽探针 + 依赖连线
+    let grid = body_overlay(&timeline, &rows, &bars, &links, pal, cx);
 
     div()
         .flex_1()
@@ -404,6 +417,46 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
 /// 一行的命中信息：行号、任务 ID、是否已完成、条形左边界与宽度。
 type Hit = (usize, u64, bool, f32, f32);
 
+/// 计算可见的依赖连线。只画两端都在当前行集合里的，否则线会指向空白处。
+fn build_links(
+    rows: &[&&crate::model::Todo],
+    bars: &[Bar],
+    all: &[crate::model::Todo],
+) -> Vec<LinkPoint> {
+    let row_of: std::collections::HashMap<u64, usize> =
+        rows.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let bar_of = |id: u64| bars.iter().find(|b| b.todo_id == id);
+    // 冲突判定复用已单测过的纯函数，不在视图里再写一遍时间比较
+    let conflict_set: std::collections::HashSet<(u64, u64)> =
+        crate::deps::conflicts(all).into_iter().collect();
+
+    let mut out = Vec::new();
+    for (i, todo) in rows.iter().enumerate() {
+        let Some(to_bar) = bar_of(todo.id) else { continue };
+        for dep in &todo.deps {
+            let Some(from_i) = row_of.get(dep).copied() else { continue };
+            let Some(from_bar) = bar_of(*dep) else { continue };
+            out.push(LinkPoint {
+                from_x: from_bar.x + from_bar.width,
+                from_y: (from_i as f32 + 0.5) * ROW_HEIGHT,
+                to_x: to_bar.x,
+                to_y: (i as f32 + 0.5) * ROW_HEIGHT,
+                conflict: conflict_set.contains(&(*dep, todo.id)),
+            });
+        }
+    }
+    out
+}
+
+/// 有一端被筛掉、因此画不出来的连线数量。
+fn count_hidden_links(rows: &[&&crate::model::Todo], all: &[crate::model::Todo]) -> usize {
+    let visible: std::collections::HashSet<u64> = rows.iter().map(|t| t.id).collect();
+    all.iter()
+        .flat_map(|t| t.deps.iter().map(move |d| (t.id, *d)))
+        .filter(|(a, b)| !visible.contains(a) || !visible.contains(b))
+        .count()
+}
+
 /// 把窗口坐标换算成条形区内容坐标，判断落在哪根条形的哪个部位。
 ///
 /// `ox` / `oy` 是条形区在窗口里的实际原点，滚动后依然正确。
@@ -435,6 +488,7 @@ fn body_overlay(
     timeline: &Timeline,
     rows: &[&&crate::model::Todo],
     bars: &[Bar],
+    links: &[LinkPoint],
     pal: &Palette,
     cx: &mut Context<TodoApp>,
 ) -> impl IntoElement {
@@ -456,6 +510,10 @@ fn body_overlay(
     let weekend = pal.weekend;
     let grid = pal.grid;
     let danger = pal.danger;
+    // 依赖连线：正常用次要文字色，时间冲突用警示色（只提示，不自动改时间）
+    let normal = pal.text_tertiary;
+    let conflict = pal.danger;
+    let links: std::rc::Rc<Vec<LinkPoint>> = std::rc::Rc::new(links.to_vec());
 
     let hits: std::rc::Rc<Vec<Hit>> = std::rc::Rc::new(
         rows.iter()
@@ -500,6 +558,27 @@ fn body_overlay(
                 p.line_to(point(ox + px(x), oy + px(h)));
                 if let Ok(path) = p.build() {
                     window.paint_path(path, danger);
+                }
+            }
+
+            // 依赖连线：正交折线 + 箭头；时间冲突的用警示色
+            for l in links.iter() {
+                let bend = link_bend_x(l.from_x, l.to_x, 12.0);
+                let color = if l.conflict { conflict } else { normal };
+                let mut p = PathBuilder::stroke(px(1.4));
+                p.move_to(point(ox + px(l.from_x), oy + px(l.from_y)));
+                p.line_to(point(ox + px(bend), oy + px(l.from_y)));
+                p.line_to(point(ox + px(bend), oy + px(l.to_y)));
+                p.line_to(point(ox + px(l.to_x - 6.0), oy + px(l.to_y)));
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, color);
+                }
+                let mut a = PathBuilder::fill();
+                a.move_to(point(ox + px(l.to_x), oy + px(l.to_y)));
+                a.line_to(point(ox + px(l.to_x - 7.0), oy + px(l.to_y - 4.0)));
+                a.line_to(point(ox + px(l.to_x - 7.0), oy + px(l.to_y + 4.0)));
+                if let Ok(path) = a.build() {
+                    window.paint_path(path, color);
                 }
             }
 

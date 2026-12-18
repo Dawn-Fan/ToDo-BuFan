@@ -12,6 +12,7 @@
 //! 清单与任务都可以挂附件：按钮选择、Ctrl+V 粘贴、文件拖入三种方式。
 
 mod cli;
+mod deps;
 mod files;
 mod gantt;
 mod logic;
@@ -112,6 +113,8 @@ pub struct TodoApp {
     pub subtask_input: Entity<InputState>,
     /// 详情面板：新增标签输入框
     pub tag_input: Entity<InputState>,
+    /// 详情面板：添加前置任务输入框
+    pub dep_input: Entity<InputState>,
     /// 新建任务时选中的优先级
     pub new_priority: Priority,
     /// 「添加任务」下方是否展开时间/标签设置
@@ -165,6 +168,7 @@ impl TodoApp {
         let notes_input = cx.new(|cx| InputState::new(window, cx).placeholder("添加备注…"));
         let subtask_input = cx.new(|cx| InputState::new(window, cx).placeholder("添加子任务"));
         let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("添加标签"));
+        let dep_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索前置任务"));
         let list_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("清单名称"));
         let gantt_jump_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("跳到：下周一 / 2027-01-05"));
@@ -245,6 +249,7 @@ impl TodoApp {
             notes_input,
             subtask_input,
             tag_input,
+            dep_input,
             new_priority: Priority::None,
             add_expanded: false,
             selected: None,
@@ -815,6 +820,68 @@ impl TodoApp {
         cx.notify();
     }
 
+    // ── 任务依赖 ──────────────────────────────────────────
+
+    /// 按标题模糊匹配可用作前置的其它任务，最多 6 条。
+    pub fn dep_candidates(&self, id: u64, query: &str) -> Vec<(u64, String)> {
+        let q = query.trim().to_lowercase();
+        let taken: Vec<u64> = self
+            .data
+            .todos
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.deps.clone())
+            .unwrap_or_default();
+        self.data
+            .todos
+            .iter()
+            .filter(|t| t.id != id && !taken.contains(&t.id))
+            .filter(|t| q.is_empty() || t.title.to_lowercase().contains(&q))
+            .filter(|t| !deps::would_cycle(&self.data.todos, id, t.id))
+            .take(6)
+            .map(|t| (t.id, t.title.clone()))
+            .collect()
+    }
+
+    /// 按输入框里的标题添加：唯一命中直接加，多个命中提示说得更准。
+    pub fn add_dep_by_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else { return };
+        let text = self.dep_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let hits: Vec<(u64, String)> = self
+            .dep_candidates(id, &text)
+            .into_iter()
+            .filter(|(_, t)| t == &text)
+            .collect();
+        match hits.len() {
+            0 => {
+                self.hint = Some(format!("没有找到标题为「{text}」的可依赖任务").into());
+            }
+            1 => {
+                let dep_id = hits[0].0;
+                if self.data.add_dep(id, dep_id) {
+                    self.persist();
+                    self.dep_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.hint = Some(format!("已添加前置「{}」", hits[0].1).into());
+                }
+            }
+            n => {
+                self.hint = Some(format!("「{text}」有 {n} 个同名任务，请用更完整的标题").into());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn remove_dep(&mut self, id: u64, dep: u64, cx: &mut Context<Self>) {
+        if self.data.remove_dep(id, dep) {
+            self.persist();
+            cx.notify();
+        }
+    }
+
     /// 解析输入框里的日期并跳转。解析失败只提示，不改变当前窗口。
     pub fn gantt_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.gantt_jump_input.read(cx).value().trim().to_string();
@@ -1230,8 +1297,12 @@ impl Render for TodoApp {
                             .read(cx)
                             .focus_handle(cx)
                             .is_focused(window);
+                        let dep_focused =
+                            this.dep_input.read(cx).focus_handle(cx).is_focused(window);
                         if title_focused {
                             this.add_todo(window, cx);
+                        } else if dep_focused {
+                            this.add_dep_by_title(window, cx);
                         } else if sub_focused {
                             if let Some(id) = this.selected {
                                 this.add_subtask(id, window, cx);
