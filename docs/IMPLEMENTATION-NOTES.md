@@ -138,6 +138,56 @@ src/
 命令行过长会报 `CreateProcessW 失败: 文件名或扩展名太长`。
 **做法**：长脚本写成文件再执行。
 
+### 4.12 甘特图阶段 0 spike 结论（2026-12-18）
+
+环境：本机 Windows，gpui-kit 0.7.3 / gpui-pre 0.3.9，125% 缩放，输入由
+computer-use 合成。spike 代码留在分支 `chore/gantt-spike`，不合并进 main。
+
+**① 连线自绘：可行，不必退回 div 拼线。**
+
+`canvas(prepaint, paint)` + `PathBuilder::stroke(px(1.5))` / `PathBuilder::fill()`
++ `window.paint_path(path, hsla)` 能正确画出正交折线、三角箭头，以及整列的周末
+底色。四个要点：
+
+- paint 闭包拿到的是元素自身的 `Bounds`，坐标必须写成 `bounds.origin + 偏移`，
+  不能假设从 (0,0) 起画；
+- `PathBuilder::build()` 返回 `Result`，失败要跳过而不是 unwrap；
+- 覆盖层排在条形之后（同层靠后＝画在上层），实测**不会抢走条形的点击命中**，
+  条形选中依旧正常，不需要额外的 pointer-events 开关；
+- 背景网格从「每行重复」改成「一层画完」后，月档 行数 × 刻度数 的 div 爆炸消失。
+
+**② 表头跟随滚动：机制能跑，但这个需求本身是多余的。**
+
+`ScrollHandle::offset()` 在此版本读到的不是「已滚动像素」——一次滚轮后实测返回
+`-9360`，内容直接被滚出可视区。诱因很可能是同时挂了原生 `overflow_x_scroll` +
+`track_scroll(&自有句柄)` + `horizontal_scrollbar(&句柄)`，两套滚动状态叠加。
+
+更关键的判断：**根本不需要让表头反向跟随**。原方案里的问题 7 是「纵向错位」
+（任务树与条形各滚各的），横向其实一直是对齐的——原实现把表头和主体放在同一个
+横向滚动容器里，天然同步。所以阶段 1 只要改成「单一纵向滚动容器包住
+[任务树 | 横向滚动区(表头 + 条形)]」，横向继续交给同一个容器，完全不必碰
+`ScrollHandle`。
+
+**③ 条形拖拽：`on_drag` 这条路不通，改用窗口级鼠标监听。**
+
+- `on_drag` + `on_drag_move` + `on_mouse_up` 编译通过、注册无误（顺带确认
+  `cx.new(|_| Ghost)` 在 `&mut App` 上可用），但合成拖拽输入下 `on_drag_move`
+  始终没触发；
+- 同一次输入下，窗口级监听立刻收到 按下→移动→抬起，位移正负都算得对
+  （实测 +151 / −223）；
+- 最大的坑：`window.on_mouse_event` **只能在元素 paint 阶段调用**，在视图
+  `render()` 里直接调会 panic `this method can only be called during paint`。
+  解决办法是把它塞进 `canvas` 的 paint 闭包里注册（见 spike 分支的
+  `spike_mouse_probe`）；
+- 阶段 3 的做法因此定了：在 canvas 探针里挂 `MouseDown` / `MouseMove` /
+  `MouseUp`，用 `hitbox.is_hovered_at(ev.position, window)` 判定落在哪根条形、
+  哪个边缘热区，位移自己累加，松手调 `set_todo_time` 写盘。这也是本依赖里
+  `resizable` 组件自身的实现方式。
+
+**验证手法上的教训**：第一版 spike 把结果写进 `hint`，但 `hint` 只在任务列表视图
+渲染，甘特图里看不到，于是「没反应」其实是「没地方显示」。改成把状态直接回显在
+甘特图工具栏后才拿到有效结论。做界面验证时，先确认证据通道本身是可见的。
+
 ---
 
 ## 5. 附件模块的实现要点
@@ -248,3 +298,8 @@ git config core.hooksPath .githooks
 8. 路径拼接前有没有校验不越出根目录？
 9. 长时间 I/O 是否阻塞了 UI 线程？
 10. 纯逻辑模块能否脱离 UI 框架单独测试？
+11. 需要自绘（连线、曲线、整层网格）时，有没有先确认框架提供 path/canvas 级
+    绘制入口，以及它只能在哪个阶段调用？
+12. 滚动同步是「同一容器天然同步」还是「两个容器手动跟随」？能合并容器就
+    不要去读滚动句柄。
+13. 做界面验证时，证据通道（提示条 / 状态回显）在当前视图里真的可见吗？
