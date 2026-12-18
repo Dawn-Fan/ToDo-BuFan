@@ -112,6 +112,81 @@ impl SmartList {
             SmartList::Done => t.completed,
         }
     }
+
+    /// 这一项在「任务列表以外」的视图里能不能表达成清单筛选。
+    ///
+    /// 只有「所有」和「收集箱」可以——其余四个是按时间 / 状态切的，
+    /// 和时间轴语义重复，硬套到甘特图上只会让人以为筛选坏了。
+    pub fn as_list_filter(self) -> Option<Option<u64>> {
+        match self {
+            SmartList::All => Some(None),
+            SmartList::Inbox => Some(Some(INBOX_LIST_ID)),
+            _ => None,
+        }
+    }
+}
+
+/// 左侧导航选中项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Nav {
+    /// 智能清单
+    Smart(SmartList),
+    /// 自定义清单
+    List(u64),
+    /// 标签
+    Tag(String),
+}
+
+/// 侧边栏某一项被点击后，在非任务视图里应当产生的效果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavEffect {
+    /// 驱动该视图的清单筛选；`None` 表示清空（回到全部清单）
+    FilterLists(Vec<u64>),
+    /// 这一项在任务视图之外没有意义，置灰并说明原因
+    Blocked(&'static str),
+}
+
+/// 推导非任务视图里侧边栏一项的作用。
+///
+/// 阶段 D 的目标是「侧边栏成为唯一的清单选择入口」：清单点击直接驱动甘特图 /
+/// 日历 / 统计的清单筛选，时间类智能清单则明确置灰，不再出现「点了没反应」。
+pub fn nav_effect(nav: &Nav) -> NavEffect {
+    match nav {
+        Nav::List(id) => NavEffect::FilterLists(vec![*id]),
+        Nav::Smart(s) => match s.as_list_filter() {
+            Some(Some(id)) => NavEffect::FilterLists(vec![id]),
+            Some(None) => NavEffect::FilterLists(Vec::new()),
+            None => NavEffect::Blocked(BLOCKED_SMART_TIP),
+        },
+        Nav::Tag(_) => NavEffect::Blocked(BLOCKED_TAG_TIP),
+    }
+}
+
+/// 时间类智能清单在甘特图 / 日历 / 统计里的置灰说明。
+pub const BLOCKED_SMART_TIP: &str = "这一项只筛选任务列表；甘特图按清单和上方筛选器组织";
+/// 标签在甘特图 / 日历 / 统计里的置灰说明（标签入口保留在筛选行）。
+pub const BLOCKED_TAG_TIP: &str = "标签筛选在甘特图顶部的筛选行里，这里只切换任务列表";
+
+/// 把导航项翻译成甘特图筛选器的清单白名单（空 = 不限制清单）。
+///
+/// 时间类清单与标签都不限制清单，返回空即可——「今天」不该把某个清单整个排掉。
+pub fn list_ids_from_nav(nav: &Nav) -> Vec<u64> {
+    match nav_effect(nav) {
+        NavEffect::FilterLists(ids) => ids,
+        NavEffect::Blocked(_) => Vec::new(),
+    }
+}
+
+/// 再点一次已选中的清单 = 取消筛选，回到「所有」。
+///
+/// 只对清单生效：重复点「今天」没有取消语义，点「所有」本身已是取消。
+pub fn next_nav_on_click(current: &Nav, clicked: &Nav) -> Nav {
+    let clearable = matches!(clicked, Nav::List(_) | Nav::Smart(SmartList::Inbox));
+    if clearable && current == clicked {
+        Nav::Smart(SmartList::All)
+    } else {
+        clicked.clone()
+    }
 }
 
 /// 当天 00:00:00 的时间戳（本地时区）。
@@ -572,5 +647,96 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), titles.len(), "分组标题不应重复");
+    }
+
+    #[test]
+    fn only_list_like_nav_drives_the_view_filter() {
+        assert_eq!(
+            nav_effect(&Nav::List(7)),
+            NavEffect::FilterLists(vec![7]),
+            "自定义清单应直接成为甘特图的清单筛选"
+        );
+        assert_eq!(
+            nav_effect(&Nav::Smart(SmartList::All)),
+            NavEffect::FilterLists(Vec::new()),
+            "「所有」= 清空清单筛选"
+        );
+        assert_eq!(
+            nav_effect(&Nav::Smart(SmartList::Inbox)),
+            NavEffect::FilterLists(vec![INBOX_LIST_ID]),
+            "收集箱本身就是一个清单"
+        );
+    }
+
+    #[test]
+    fn time_based_nav_is_blocked_with_an_explanation() {
+        for s in [
+            SmartList::Today,
+            SmartList::Overdue,
+            SmartList::Next7Days,
+            SmartList::Done,
+        ] {
+            let effect = nav_effect(&Nav::Smart(s));
+            let NavEffect::Blocked(tip) = effect else {
+                panic!("{} 在甘特图里不该改变清单筛选，实际 {effect:?}", s.title());
+            };
+            assert!(!tip.is_empty(), "{} 的置灰说明不能是空的", s.title());
+        }
+        assert!(matches!(
+            nav_effect(&Nav::Tag("工作".into())),
+            NavEffect::Blocked(_)
+        ));
+        assert!(matches!(
+            nav_effect(&Nav::List(1)),
+            NavEffect::FilterLists(_)
+        ));
+    }
+
+    #[test]
+    fn list_ids_from_nav_matches_nav_effect() {
+        assert_eq!(list_ids_from_nav(&Nav::List(3)), vec![3]);
+        assert_eq!(list_ids_from_nav(&Nav::Smart(SmartList::All)), Vec::<u64>::new());
+        assert_eq!(
+            list_ids_from_nav(&Nav::Smart(SmartList::Inbox)),
+            vec![INBOX_LIST_ID]
+        );
+        // 时间类清单不限制清单，而不是排掉所有清单
+        assert_eq!(
+            list_ids_from_nav(&Nav::Smart(SmartList::Today)),
+            Vec::<u64>::new()
+        );
+        assert_eq!(list_ids_from_nav(&Nav::Tag("阅读".into())), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn clicking_selected_list_again_clears_the_filter() {
+        let list = Nav::List(4);
+        assert_eq!(next_nav_on_click(&list, &list), Nav::Smart(SmartList::All));
+        assert_eq!(
+            next_nav_on_click(&Nav::List(4), &Nav::List(5)),
+            Nav::List(5),
+            "点另一个清单是切换，不是取消"
+        );
+        let inbox = Nav::Smart(SmartList::Inbox);
+        assert_eq!(
+            next_nav_on_click(&inbox, &inbox),
+            Nav::Smart(SmartList::All),
+            "收集箱也是一个清单，同样可取消"
+        );
+    }
+
+    #[test]
+    fn non_list_nav_has_no_toggle_off_semantics() {
+        for s in [SmartList::All, SmartList::Today, SmartList::Done] {
+            let nav = Nav::Smart(s);
+            assert_eq!(
+                next_nav_on_click(&nav, &nav),
+                nav,
+                "{} 重复点击应保持原样",
+                s.title()
+            );
+        }
+        let tag = Nav::Tag("工作".into());
+        assert_eq!(next_nav_on_click(&tag, &tag), tag);
     }
 }

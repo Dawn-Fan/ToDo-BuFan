@@ -66,17 +66,9 @@ pub unsafe extern "system" fn u_strlen(s: *const u16) -> i32 {
 /// 这个名字，免得一次改名铺满整个 `src/view`。
 pub use views::MainView as ViewMode;
 
-/// 左侧导航选中项。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Nav {
-    /// 智能清单
-    Smart(SmartList),
-    /// 自定义清单
-    List(u64),
-    /// 标签
-    Tag(String),
-}
-
+/// 左侧导航选中项。定义在 [`logic`]（那里同时推导它在各视图里的作用），
+/// 这里沿用旧名字，免得视图层跟着搬家。
+pub use logic::Nav;
 
 /// 优先级对应的旗子颜色。
 pub fn priority_color(p: Priority) -> u32 {
@@ -233,6 +225,9 @@ impl TodoApp {
             }
             gantt_filter.priorities = bits;
         }
+        // 清单筛选的唯一入口是侧边栏（阶段 D），所以初始值也从导航项推导，
+        // 这样 `--nav=list:3 --view=gantt` 能直接复核「只看某个清单的排期」。
+        gantt_filter.list_ids = logic::list_ids_from_nav(&nav);
 
         let app = Self {
             data,
@@ -385,12 +380,32 @@ impl TodoApp {
 
     pub fn set_nav(&mut self, nav: Nav, cx: &mut Context<Self>) {
         self.sync_notes(cx);
+        // 清单筛选跟随导航（阶段 D）：侧边栏是唯一的清单选择入口，
+        // 甘特图 / 日历 / 统计不再各存一份清单状态。
+        self.gantt_filter.list_ids = logic::list_ids_from_nav(&nav);
         self.nav = nav;
         self.selected = None;
         self.show_new_list = false;
         self.editing_list = None;
         self.hint = None;
         cx.notify();
+    }
+
+    /// 侧边栏被点击时走这里，而不是直接 `set_nav`。
+    ///
+    /// 两条额外规则：再点一次已选中的清单等于取消；在非任务视图里点到
+    /// 时间类清单 / 标签要给明确说明，不能静默无反应——那正是需求 7 抱怨的
+    /// 「点了没反应，以为程序坏了」。
+    pub fn click_sidebar_nav(&mut self, nav: Nav, cx: &mut Context<Self>) {
+        if self.view_mode != ViewMode::Tasks {
+            if let logic::NavEffect::Blocked(tip) = logic::nav_effect(&nav) {
+                self.hint = Some(SharedString::from(tip));
+                cx.notify();
+                return;
+            }
+        }
+        let target = logic::next_nav_on_click(&self.nav, &nav);
+        self.set_nav(target, cx);
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
@@ -738,11 +753,6 @@ impl TodoApp {
         cx.notify();
     }
 
-    pub fn gantt_toggle_list(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.gantt_filter.toggle_list(id);
-        cx.notify();
-    }
-
     pub fn gantt_toggle_tag(&mut self, tag: String, cx: &mut Context<Self>) {
         self.gantt_filter.toggle_tag(&tag);
         cx.notify();
@@ -751,6 +761,9 @@ impl TodoApp {
     pub fn gantt_reset_filter(&mut self, cx: &mut Context<Self>) {
         if !self.gantt_filter.is_default() {
             self.gantt_filter = gantt::GanttFilter::default();
+            // 清单筛选的真相在侧边栏，重置只该清掉「筛选行里能改的那些」，
+            // 否则侧边栏还高亮着某个清单、甘特图却把它放回来了。
+            self.gantt_filter.list_ids = logic::list_ids_from_nav(&self.nav);
             cx.notify();
         }
     }

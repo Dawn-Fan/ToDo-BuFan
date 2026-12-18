@@ -11,37 +11,39 @@ use gpui_kit::*;
 use super::palette::{LIST_COLORS, Palette, TAG_COLORS};
 use super::widgets::{color_picker, icon_for_name, section_label};
 use crate::model::INBOX_LIST_ID;
-use crate::{Nav, SmartList, TodoApp, truncate};
+use crate::{Nav, SmartList, TodoApp, ViewMode, logic, truncate};
 
-/// 一个导航行：图标 + 名称 + 计数，选中时品牌色高亮。
+/// 导航行的呈现参数。`muted` / `tip` 由 [`crate::logic::nav_effect`] 推导，
+/// 视图层不自己判断「这一项在甘特图里有没有意义」。
+#[derive(Clone, Copy)]
+struct RowState {
+    active: bool,
+    /// 计数用警示色（「已过期」）
+    danger_count: bool,
+    /// 当前视图里这一项不起作用
+    muted: bool,
+    tip: Option<&'static str>,
+}
+
+/// 一个导航行：图标 + 名称 + 计数，选中时品牌色高亮，置灰时降一档配色。
 fn nav_row(
     id: impl Into<ElementId>,
     icon: IconName,
     icon_color: Hsla,
     label: String,
     count: usize,
-    active: bool,
+    state: RowState,
     pal: &Palette,
     cx: &mut Context<TodoApp>,
     on_click: impl Fn(&mut TodoApp, &mut Window, &mut Context<TodoApp>) + 'static,
 ) -> impl IntoElement {
-    nav_row_with_count_color(id, icon, icon_color, label, count, active, false, pal, cx, on_click)
-}
-
-/// 可把计数渲染成警示色的导航行（用于「已过期」）。
-fn nav_row_with_count_color(
-    id: impl Into<ElementId>,
-    icon: IconName,
-    icon_color: Hsla,
-    label: String,
-    count: usize,
-    active: bool,
-    danger_count: bool,
-    pal: &Palette,
-    cx: &mut Context<TodoApp>,
-    on_click: impl Fn(&mut TodoApp, &mut Window, &mut Context<TodoApp>) + 'static,
-) -> impl IntoElement {
-    div()
+    let RowState {
+        active,
+        danger_count,
+        muted,
+        tip,
+    } = state;
+    let base = div()
         .id(id)
         .w_full()
         .h(px(32.0))
@@ -65,7 +67,13 @@ fn nav_row_with_count_color(
                 .path(icon.path())
                 .size(px(16.0))
                 .flex_none()
-                .text_color(if active { pal.brand } else { icon_color }),
+                .text_color(if active {
+                    pal.brand
+                } else if muted {
+                    pal.text_quaternary
+                } else {
+                    icon_color
+                }),
         )
         .child(
             div()
@@ -77,7 +85,13 @@ fn nav_row_with_count_color(
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if active { pal.brand } else { pal.text })
+                .text_color(if active {
+                    pal.brand
+                } else if muted {
+                    pal.text_quaternary
+                } else {
+                    pal.text
+                })
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
@@ -96,12 +110,40 @@ fn nav_row_with_count_color(
                         pal.brand
                     } else if danger_count {
                         pal.danger
+                    } else if muted {
+                        pal.text_quaternary
                     } else {
                         pal.text_tertiary
                     })
                     .child(count.to_string()),
             )
-        })
+        });
+    match tip {
+        Some(text) => base.tooltip(move |window, cx| {
+            use gpui_kit::component::tooltip::Tooltip;
+            Tooltip::new(text).build(window, cx)
+        }),
+        None => base,
+    }
+}
+
+/// 推导一行该怎么画：在非任务视图里，不起作用的清单置灰并带上原因。
+///
+/// 判定全部走 [`logic::nav_effect`]，视图层不重复写规则（§4.14）。
+fn row_state(app: &TodoApp, nav: &Nav, active: bool, danger_count: bool) -> RowState {
+    let mut st = RowState {
+        active,
+        danger_count,
+        muted: false,
+        tip: None,
+    };
+    if app.view_mode != ViewMode::Tasks {
+        if let logic::NavEffect::Blocked(tip) = logic::nav_effect(nav) {
+            st.muted = true;
+            st.tip = Some(tip);
+        }
+    }
+    st
 }
 
 /// 小按钮：清单编辑态里的保存 / 取消 / 归档 / 删除。
@@ -187,22 +229,20 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .gap(px(1.0))
             .children(SmartList::all().into_iter().map(|s| {
                 let count = app.smart_count(s);
-                nav_row_with_count_color(
+                let nav = Nav::Smart(s);
+                // 已过期用红色计数，取代原来的顶部横幅
+                let danger = s == SmartList::Overdue;
+                let state = row_state(app, &nav, app.nav == nav, danger);
+                nav_row(
                     ("smart", s as usize),
                     icon_for_name(s.icon_name()),
-                    if s == SmartList::Overdue {
-                        pal.danger
-                    } else {
-                        pal.text_secondary
-                    },
+                    if danger { pal.danger } else { pal.text_secondary },
                     s.title().to_string(),
                     count,
-                    app.nav == Nav::Smart(s),
-                    // 已过期用红色计数，取代原来的顶部横幅
-                    s == SmartList::Overdue,
+                    state,
                     pal,
                     cx,
-                    move |this, _, cx| this.set_nav(Nav::Smart(s), cx),
+                    move |this, _, cx| this.click_sidebar_nav(Nav::Smart(s), cx),
                 )
             })),
     );
@@ -329,10 +369,10 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                                 color,
                                 name.clone(),
                                 count,
-                                active,
+                                row_state(app, &Nav::List(id), active, false),
                                 pal,
                                 cx,
-                                move |this, _, cx| this.set_nav(Nav::List(id), cx),
+                                move |this, _, cx| this.click_sidebar_nav(Nav::List(id), cx),
                             )),
                     )
                     // 悬停时显示「编辑」按钮
@@ -507,10 +547,10 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                                 rgb(color).into(),
                                 name.clone(),
                                 count,
-                                active,
+                                row_state(app, &Nav::Tag(nav_name.clone()), active, false),
                                 pal,
                                 cx,
-                                move |this, _, cx| this.set_nav(Nav::Tag(nav_name.clone()), cx),
+                                move |this, _, cx| this.click_sidebar_nav(Nav::Tag(nav_name.clone()), cx),
                             )),
                     )
                     // 悬停显示改色与删除
@@ -594,10 +634,10 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 pal.text_tertiary,
                 truncate(&l.name, 14),
                 count,
-                app.nav == Nav::List(id),
+                row_state(app, &Nav::List(id), app.nav == Nav::List(id), false),
                 pal,
                 cx,
-                move |this, _, cx| this.set_nav(Nav::List(id), cx),
+                move |this, _, cx| this.click_sidebar_nav(Nav::List(id), cx),
             ));
         }
         col = col.child(arc);

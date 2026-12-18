@@ -13,10 +13,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::palette::Palette;
-use super::widgets::{circle_checkbox, empty_state};
+use super::widgets::{circle_checkbox, empty_state, hint_bar};
 use crate::deps::{link_bend_x, LinkPoint};
 use crate::gantt::{Bar, Timeline, Zoom, build_bars, drag_mode_at};
-use crate::{TodoApp, truncate};
+use crate::{Nav, SmartList, TodoApp, truncate};
 
 /// 左侧任务树列宽。
 const TREE_WIDTH: f32 = 260.0;
@@ -771,32 +771,27 @@ fn group_label(text: &'static str, pal: &Palette) -> impl IntoElement {
         .child(text)
 }
 
-/// 提示条。跳日期的成功/失败反馈要能在甘特图里看到——`hint` 原本只在任务列表
-/// 视图渲染，导致在甘特图里操作时反馈完全不可见。
-fn hint_bar(app: &TodoApp, pal: &Palette) -> Option<impl IntoElement> {
-    app.hint.clone().map(|text| {
-        div()
-            .h(px(30.0))
-            .flex_none()
-            .px(px(20.0))
-            .flex()
-            .items_center()
-            .bg(pal.brand_soft)
-            .border_b_1()
-            .border_color(pal.separator)
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(pal.brand)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(text),
-            )
-    })
+/// 侧边栏选中的清单名，用于筛选行回显。没选清单时返回 `None`。
+///
+/// 正常路径下 `list_ids` 只会有 0 或 1 个（导航只能选中一项），多选分支是给
+/// 未来「多选清单」留的兜底，不至于显示成空白让人以为筛选丢了。
+fn list_filter_label(app: &TodoApp) -> Option<String> {
+    let ids = &app.gantt_filter.list_ids;
+    let first = *ids.first()?;
+    if ids.len() > 1 {
+        return Some(format!("{} 个清单", ids.len()));
+    }
+    app.data
+        .lists
+        .iter()
+        .find(|l| l.id == first)
+        .map(|l| l.name.clone())
 }
 
 /// 甘特图自带的筛选行。状态只在内存，不写数据文件。
+///
+/// 清单一项**不在这里选**（阶段 D）：入口收拢到侧边栏，这里只回显 + 一键取消，
+/// 否则从侧边栏点完清单再切过来，用户只会看到条形变少而不知道原因。
 fn filter_bar(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
     let f = &app.gantt_filter;
     let mut row = div()
@@ -840,24 +835,28 @@ fn filter_bar(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         }));
     }
 
-    row = row
-        .child(
-            div()
-                .w(px(1.0))
-                .h(px(16.0))
-                .mx(px(4.0))
-                .flex_none()
-                .bg(pal.separator),
-        )
-        .child(group_label("清单", pal));
-
-    for (i, list) in app.data.lists.iter().filter(|l| !l.archived).enumerate() {
-        let active = f.accepts_list(list.id) && !f.list_ids.is_empty();
-        let name = list.name.clone();
-        let id = list.id;
-        row = row.child(filter_chip(("list", i), name, active, pal, cx, move |this, cx| {
-            this.gantt_toggle_list(id, cx);
-        }));
+    // 清单筛选由侧边栏驱动，这里只回显当前清单并给一个取消入口
+    if let Some(name) = list_filter_label(app) {
+        row = row
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(4.0))
+                    .flex_none()
+                    .bg(pal.separator),
+            )
+            .child(group_label("清单", pal))
+            .child(filter_chip(
+                ("list_clear", 0),
+                format!("{name} ×"),
+                true,
+                pal,
+                cx,
+                |this, cx| {
+                    this.set_nav(Nav::Smart(SmartList::All), cx);
+                },
+            ));
     }
 
     if !app.data.tags.is_empty() {

@@ -2,6 +2,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::palette::Palette;
@@ -161,6 +162,7 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
             .flex()
             .flex_col()
             .child(toolbar)
+            .when_some(super::widgets::hint_bar(app, pal), |d, h| d.child(h))
             .child(empty_state(
                 IconName::ChartColumnBig,
                 "还没有任务数据，先去添加几个任务吧",
@@ -347,6 +349,7 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
         .flex()
         .flex_col()
         .child(toolbar)
+        .when_some(super::widgets::hint_bar(app, pal), |d, h| d.child(h))
         .child(
             div()
                 .flex_1()

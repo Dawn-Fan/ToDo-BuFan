@@ -158,6 +158,33 @@ pub fn empty_state(icon: IconName, text: &'static str, pal: &Palette) -> impl In
         )
 }
 
+/// 提示条：一次操作的反馈（成功 / 失败 / 为什么这一项在当前视图不可用）。
+///
+/// `hint` 原本只在任务列表视图渲染，导致在别的视图里操作时反馈完全不可见，
+/// 所以四个视图都要挂上它。
+pub fn hint_bar(app: &TodoApp, pal: &Palette) -> Option<impl IntoElement> {
+    app.hint.clone().map(|text| {
+        div()
+            .h(px(30.0))
+            .flex_none()
+            .px(px(20.0))
+            .flex()
+            .items_center()
+            .bg(pal.brand_soft)
+            .border_b_1()
+            .border_color(pal.separator)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.brand)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(text),
+            )
+    })
+}
+
 /// 图标按钮：透明底，悬停时加浅底。
 pub fn icon_button(
     id: impl Into<ElementId>,

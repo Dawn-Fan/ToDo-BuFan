@@ -5,6 +5,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::palette::Palette;
@@ -73,6 +74,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .flex()
         .flex_col()
         .child(header(pal, cx))
+        .when_some(super::widgets::hint_bar(app, pal), |d, h| d.child(h))
         .child(
             div()
                 .flex_1()

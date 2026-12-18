@@ -462,9 +462,15 @@ impl GanttFilter {
         self.tags.is_empty() || self.tags.iter().any(|t| tags_on_task.contains(t))
     }
 
-    /// 是否处于出厂状态（用于决定「重置」按钮是否可用）。
+    /// 筛选行是否处于出厂状态（决定「重置」要不要出现）。
+    ///
+    /// **不含 `list_ids`**：清单由侧边栏驱动（阶段 D），「重置」清不掉它，
+    /// 把它算进来就会出现「按钮亮着、点了没变化」。
     pub fn is_default(&self) -> bool {
-        self == &GanttFilter::default()
+        self.hide_completed
+            && !self.only_overdue
+            && self.priorities == ALL_PRIORITIES
+            && self.tags.is_empty()
     }
 
     /// 切换某个优先级的选中状态。全部取消时回落到「全选」，避免出现空视图。
@@ -477,14 +483,6 @@ impl GanttFilter {
             }
         } else {
             self.priorities |= bit;
-        }
-    }
-
-    pub fn toggle_list(&mut self, id: u64) {
-        if let Some(pos) = self.list_ids.iter().position(|x| *x == id) {
-            self.list_ids.remove(pos);
-        } else {
-            self.list_ids.push(id);
         }
     }
 
@@ -1140,14 +1138,22 @@ mod tests {
     fn empty_list_selection_means_all_lists() {
         let a = todo_with(1, Priority::None, 1, &[]);
         let b = todo_with(2, Priority::None, 7, &[]);
-        let mut f = GanttFilter::default();
+        let f = GanttFilter::default();
         assert_eq!(filter_todos(&[&a, &b], &f, 0).len(), 2);
-        f.toggle_list(7);
+        // 阶段 D 起清单只能由侧边栏写入，这里直接赋值模拟那次同步
+        let f = GanttFilter {
+            list_ids: vec![7],
+            ..GanttFilter::default()
+        };
         let out = filter_todos(&[&a, &b], &f, 0);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].list_id, 7);
-        f.toggle_list(7);
-        assert!(f.list_ids.is_empty(), "取消最后一个应回到不限清单");
+        let f = GanttFilter {
+            list_ids: Vec::new(),
+            ..GanttFilter::default()
+        };
+        assert!(f.list_ids.is_empty(), "清空清单筛选 = 回到全部清单");
+        assert_eq!(filter_todos(&[&a, &b], &f, 0).len(), 2);
     }
 
     #[test]
@@ -1196,6 +1202,11 @@ mod tests {
         assert!(f.is_default());
         assert!(!GanttFilter { only_overdue: true, ..GanttFilter::default() }.is_default());
         assert!(!GanttFilter { hide_completed: false, ..GanttFilter::default() }.is_default());
+        // 清单由侧边栏驱动、「重置」清不掉它，所以不能让它点亮重置按钮
+        assert!(
+            GanttFilter { list_ids: vec![3], ..GanttFilter::default() }.is_default(),
+            "只选中清单时筛选行本身仍是出厂状态"
+        );
     }
 
     #[test]
@@ -1207,8 +1218,7 @@ mod tests {
         // 默认开着「隐藏已完成」，所以摘要不是「全部任务」
         assert_eq!(GanttFilter::default().summary(), "隐藏已完成");
         let mut f = GanttFilter::default();
-        f.toggle_list(1);
-        f.toggle_list(2);
+        f.list_ids = vec![1, 2];
         f.toggle_tag("重要");
         f.toggle_priority(Priority::Low);
         assert_eq!(f.summary(), "2 个清单 · 1 个标签 · 3 档优先级 · 隐藏已完成");
