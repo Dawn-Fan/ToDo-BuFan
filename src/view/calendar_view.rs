@@ -308,8 +308,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let anchor = app.calendar_anchor();
     let today = gantt::today_from_ts(app.now);
     let grid = gantt::month_grid(anchor);
-    // 只按选中的清单收窄，保留已完成——月历要摆出「这天排过什么」（CAL-05）
-    let todos = gantt::todos_in_selected_lists(&app.data.todos, &app.gantt_filter.list_ids);
+    // 只按侧边栏范围收窄，保留已完成——月历要摆出「这天排了什么」（CAL-05）
+    let todos = gantt::scoped_todos(&app.data.todos, &app.gantt_filter);
     let entity = cx.entity();
 
     let mut grid_col = div().flex_1().min_h(px(0.0)).flex().flex_col();
@@ -404,13 +404,13 @@ fn footer(app: &TodoApp, anchor: NaiveDate, pal: &Palette) -> impl IntoElement {
         .into_iter()
         .filter(|d| d.year() == anchor.year() && d.month() == anchor.month())
         .collect();
-    let scoped = gantt::todos_in_selected_lists(&app.data.todos, &app.gantt_filter.list_ids);
+    let scoped = gantt::scoped_todos(&app.data.todos, &app.gantt_filter);
     let month_count = gantt::dated_in_month(scoped.iter().copied(), anchor);
     let free_days = in_month
         .iter()
         .filter(|d| gantt::day_tasks(scoped.iter().copied(), **d).is_empty())
         .count();
-    let list_name = list_scope_name(app);
+    let scope = app.gantt_filter.scope_note(&app.data.lists);
 
     div()
         .h(px(30.0))
@@ -425,26 +425,7 @@ fn footer(app: &TodoApp, anchor: NaiveDate, pal: &Palette) -> impl IntoElement {
         .text_color(pal.text_tertiary)
         .child(format!("本月 {month_count} 个带日期的任务"))
         .child(format!("{free_days} 天空着"))
-        .when_some(list_name, |d, n| d.child(format!("清单：{n}")))
+        .when_some(scope, |d, s| d.child(format!("范围：{s}")))
         .child(div().flex_1())
         .child("点日期 → 甘特图 24 小时")
-}
-
-/// 当前收窄到哪个清单；没选清单就是 `None`（此时不必在底部多嘴）。
-fn list_scope_name(app: &TodoApp) -> Option<String> {
-    let ids = &app.gantt_filter.list_ids;
-    if ids.is_empty() {
-        return None;
-    }
-    if ids.len() > 1 {
-        return Some(format!("{} 个清单", ids.len()));
-    }
-    Some(
-        app.data
-            .lists
-            .iter()
-            .find(|l| l.id == ids[0])
-            .map(|l| l.name.clone())
-            .unwrap_or_else(|| format!("清单 {}", ids[0])),
-    )
 }

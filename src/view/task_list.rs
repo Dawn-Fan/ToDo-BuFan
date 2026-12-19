@@ -333,6 +333,67 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .child(h)
     });
 
+    // ── 负责人范围标记 ──
+    // 点负责人会把四个视图 + 清单计数一起收窄（见 `TodoApp::visible_todos`），
+    // 所以这里必须写明「列表变短不是任务没了」，并给一个就地取消的出口，
+    // 否则只能滚回侧边栏再点一次。
+    let owner_scope = app.gantt_filter.owner.clone().map(|name| {
+        let label = if name.trim().is_empty() {
+            "我自己".to_string()
+        } else {
+            name.clone()
+        };
+        div()
+            .w_full()
+            .pt(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(7.0))
+                    .bg(pal.brand_soft)
+                    .child(
+                        svg()
+                            .path(IconName::User.path())
+                            .size(px(13.0))
+                            .flex_none()
+                            .text_color(pal.brand),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.brand)
+                            .child(format!("只看「{label}」")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("owner_scope_clear")
+                    .cursor_pointer()
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(pal.border)
+                    .text_size(px(12.0))
+                    .text_color(pal.text_secondary)
+                    .hover(|s| s.bg(pal.hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        // 传 None：当前有值 → 不相等 → 覆盖成 None，正好是「取消」
+                        this.toggle_owner_filter(None, cx);
+                        let _ = window;
+                    }))
+                    .child("取消"),
+            )
+    });
+
     // ── 清单级附件区（仅在导航到某个具体清单时显示）──
     let list_files = match app.nav {
         Nav::List(lid) => Some(
@@ -371,6 +432,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .flex_col()
                 .child(add_row)
                 .when_some(hint, |d, h| d.child(h))
+                .when_some(owner_scope, |d, s| d.child(s))
                 .child(list)
                 .when_some(list_files, |d, f| d.child(f)),
         )

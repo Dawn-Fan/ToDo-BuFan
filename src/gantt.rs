@@ -627,6 +627,10 @@ pub struct GanttFilter {
     pub list_ids: Vec<u64>,
     /// 为空表示不限标签
     pub tags: Vec<String>,
+    /// 只看某个负责人；`None` = 不限。
+    ///
+    /// 和 `list_ids` 一样，只能由侧边栏的负责人分组写入，筛选行不提供入口。
+    pub owner: Option<String>,
 }
 
 impl Default for GanttFilter {
@@ -637,6 +641,7 @@ impl Default for GanttFilter {
             priorities: ALL_PRIORITIES,
             list_ids: Vec::new(),
             tags: Vec::new(),
+            owner: None,
         }
     }
 }
@@ -650,6 +655,14 @@ impl GanttFilter {
         self.list_ids.is_empty() || self.list_ids.contains(&id)
     }
 
+    /// 负责人匹配。空字符串代表「我自己」这一档，不能当成「不限」。
+    ///
+    /// 判定本身住在 `model::owner_matches`，这里只是把字段拆开传过去，
+    /// 好让侧边栏的清单 / 标签计数和筛选器共用同一份定义。
+    pub fn accepts_owner(&self, owner: &str) -> bool {
+        crate::model::owner_matches(owner, self.owner.as_deref())
+    }
+
     /// 标签为空集合时表示不限；否则任务需命中其中任意一个。
     pub fn accepts_tag(&self, tags_on_task: &[String]) -> bool {
         self.tags.is_empty() || self.tags.iter().any(|t| tags_on_task.contains(t))
@@ -657,13 +670,46 @@ impl GanttFilter {
 
     /// 筛选行是否处于出厂状态（决定「重置」要不要出现）。
     ///
-    /// **不含 `list_ids`**：清单由侧边栏驱动（阶段 D），「重置」清不掉它，
-    /// 把它算进来就会出现「按钮亮着、点了没变化」。
+    /// **不含 `list_ids` 和 `owner`**：这两项由侧边栏驱动（阶段 D），「重置」清不掉它们，
+    /// 算进来就会出现「按钮亮着、点了没变化」。
     pub fn is_default(&self) -> bool {
         self.hide_completed
             && !self.only_overdue
             && self.priorities == ALL_PRIORITIES
             && self.tags.is_empty()
+    }
+
+    /// 当前是否被侧边栏收窄过（清单或负责人）。
+    ///
+    /// 日历和统计要据此在界面上写明范围——数字变了却不说是按什么算的，等于让人猜。
+    pub fn is_scoped(&self) -> bool {
+        !self.list_ids.is_empty() || self.owner.is_some()
+    }
+
+    /// 把当前范围写成一句人话，例如「只统计「工作」·「张三」」。
+    ///
+    /// 收在一个地方生成，免得日历、统计、甘特图各自拼一套措辞。
+    pub fn scope_note(&self, lists: &[crate::model::TaskList]) -> Option<String> {
+        if !self.is_scoped() {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if !self.list_ids.is_empty() {
+            if self.list_ids.len() == 1 {
+                let name = lists
+                    .iter()
+                    .find(|l| l.id == self.list_ids[0])
+                    .map(|l| l.name.clone())
+                    .unwrap_or_else(|| format!("清单 {}", self.list_ids[0]));
+                parts.push(format!("「{name}」"));
+            } else {
+                parts.push(format!("{} 个清单", self.list_ids.len()));
+            }
+        }
+        if let Some(o) = self.owner.as_deref() {
+            parts.push(format!("负责人「{}」", if o.is_empty() { "我" } else { o }));
+        }
+        Some(parts.join(" · "))
     }
 
     /// 切换某个优先级的选中状态。全部取消时回落到「全选」，避免出现空视图。
@@ -726,6 +772,20 @@ pub fn filter_todos<'a>(todos: &[&'a Todo], f: &GanttFilter, now: i64) -> Vec<&'
         .filter(|t| f.accepts_priority(t.priority))
         .filter(|t| f.accepts_list(t.list_id))
         .filter(|t| f.accepts_tag(&t.tags))
+        .filter(|t| f.accepts_owner(&t.owner))
+        .collect()
+}
+
+/// 只按侧边栏的范围（清单 + 负责人）收窄，**不**动已完成 / 优先级 / 标签。
+///
+/// 日历和统计用它而不是 [`filter_todos`]：这两处要保留已完成的任务
+/// （完成率、月历里的「✓ 某任务」都依赖它们），直接套甘特图筛选器会把它们滤掉，
+/// 完成率会被算成 100%。
+pub fn scoped_todos<'a>(todos: &'a [Todo], f: &GanttFilter) -> Vec<&'a Todo> {
+    todos
+        .iter()
+        .filter(|t| f.accepts_list(t.list_id))
+        .filter(|t| f.accepts_owner(&t.owner))
         .collect()
 }
 
@@ -816,20 +876,6 @@ pub const CELL_MAX_TASKS: usize = 3;
 /// 格子里放不下的条数。
 pub fn day_overflow(count: usize) -> usize {
     count.saturating_sub(CELL_MAX_TASKS)
-}
-
-/// 只按「当前选中的清单」收窄任务，**不**动已完成 / 优先级 / 标签那些筛选。
-///
-/// 统计和日历要保留已完成的任务：完成率、月历格子里的「✓ 某任务」都依赖它们。
-/// 直接复用 [`filter_todos`] 会因为默认的「隐藏已完成」把这两处算错。
-pub fn todos_in_selected_lists<'a>(
-    todos: &'a [Todo],
-    list_ids: &[u64],
-) -> Vec<&'a Todo> {
-    todos
-        .iter()
-        .filter(|t| list_ids.is_empty() || list_ids.contains(&t.list_id))
-        .collect()
 }
 
 /// 甘特图空态的原因。三种情况下一步动作不同，不能混成一句「没有任务」。
@@ -974,7 +1020,7 @@ pub fn drag_mode_at(x: f32, bx: f32, bw: f32) -> Option<DragMode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{INBOX_LIST_ID, Priority};
+    use crate::model::{INBOX_LIST_ID, Priority, TaskList};
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
@@ -1558,11 +1604,11 @@ mod tests {
         let wrong_tag = todo_with(4, Priority::High, 3, &[]);
 
         let f = GanttFilter {
-            hide_completed: true,
             only_overdue: false,
             priorities: priority_bit(Priority::High),
             list_ids: vec![3],
             tags: vec!["工作".to_string()],
+            ..GanttFilter::default()
         };
         let out = filter_todos(&[&keep_ts, &wrong_list, &wrong_priority, &wrong_tag], &f, now);
         assert_eq!(out.len(), 1);
@@ -1770,20 +1816,50 @@ mod tests {
     }
 
     #[test]
-    fn selected_list_filter_keeps_completed_tasks() {
+    fn scoped_todos_follows_list_and_owner_but_keeps_completed() {
         let a = todo_with(1, Priority::None, 7, &[]);
         let mut b = todo_with(2, Priority::None, 7, &[]);
         b.completed = true;
-        let c = todo_with(3, Priority::None, 9, &[]);
+        let mut c = todo_with(3, Priority::None, 9, &[]);
+        c.owner = "张三".into();
         let all = vec![a, b, c];
-        // 不选清单 = 全给，且已完成的必须在（否则完成率算不出来）
-        let open = todos_in_selected_lists(&all, &[]);
+        let f = GanttFilter::default();
+        // 不收窄时全给，且已完成的必须在（否则完成率算成 100%）
+        let open = scoped_todos(&all, &f);
         assert_eq!(open.len(), 3);
-        assert!(open.iter().any(|t| t.completed), "统计口径不能丢掉已完成任务");
-        // 选了清单只按清单收窄，不看优先级和标签
-        let only7 = todos_in_selected_lists(&all, &[7]);
-        assert_eq!(only7.len(), 2);
-        assert!(only7.iter().all(|t| t.list_id == 7));
+        assert!(open.iter().any(|t| t.completed));
+        // 只按清单收窄
+        let f = GanttFilter { list_ids: vec![7], ..GanttFilter::default() };
+        assert_eq!(scoped_todos(&all, &f).len(), 2);
+        // 只按负责人收窄：空 owner 是「我自己」，不能被当成不限
+        let f = GanttFilter { owner: Some("张三".into()), ..GanttFilter::default() };
+        let got = scoped_todos(&all, &f);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, 3);
+        let f = GanttFilter { owner: Some(String::new()), ..GanttFilter::default() };
+        assert_eq!(scoped_todos(&all, &f).len(), 2, "「我」这一档要能单独筛出来");
+    }
+
+    #[test]
+    fn scope_note_only_appears_when_actually_narrowed() {
+        let lists = vec![TaskList::inbox()];
+        let f = GanttFilter::default();
+        assert!(!f.is_scoped());
+        assert!(f.scope_note(&lists).is_none(), "没收窄就别在界面上多嘴");
+        let f = GanttFilter { owner: Some("张三".into()), ..GanttFilter::default() };
+        assert!(f.is_scoped());
+        assert!(f.scope_note(&lists).unwrap().contains("张三"));
+        // 负责人和清单同时收窄时两条都要提到，不能只报一个
+        let f = GanttFilter {
+            list_ids: vec![1],
+            owner: Some("李四".into()),
+            ..GanttFilter::default()
+        };
+        let note = f.scope_note(&lists).unwrap();
+        assert!(note.contains("收集箱") && note.contains("李四"), "实际 {note}");
+        // scope_note 不受「隐藏已完成」这类筛选行开关影响，它只描述侧边栏范围
+        let f = GanttFilter { hide_completed: false, ..GanttFilter::default() };
+        assert!(f.scope_note(&lists).is_none());
     }
 
     #[test]

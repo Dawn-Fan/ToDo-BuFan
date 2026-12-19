@@ -23,6 +23,9 @@ pub mod gantt;
 #[path = "../../src/deps.rs"]
 pub mod deps;
 
+#[path = "../../src/hand.rs"]
+pub mod hand;
+
 #[path = "../../src/logic.rs"]
 pub mod logic;
 

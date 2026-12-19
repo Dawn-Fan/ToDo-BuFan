@@ -253,7 +253,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     for l in app.data.lists.iter().filter(|l| !l.archived) {
         let id = l.id;
         let active = app.nav == Nav::List(id);
-        let count = app.data.open_count_in_list(id);
+        // 计数要跟着「只看某人」一起收窄，不然数字和点进去看到的列表对不上
+        let count = app.data.open_count_in_list_scoped(id, app.gantt_filter.owner.as_deref());
         let icon = icon_for_name(&l.icon);
         let color: Hsla = rgb(l.color).into();
         let editing = app.editing_list == Some(id);
@@ -523,7 +524,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         let mut tag_section = div().flex().flex_col().gap(px(1.0)).px(px(8.0));
         for (i, t) in app.data.tags.iter().enumerate() {
             let name = t.name.clone();
-            let count = app.data.open_count_in_tag(&name);
+            let count = app.data.open_count_in_tag_scoped(&name, app.gantt_filter.owner.as_deref());
             let active = app.nav == Nav::Tag(name.clone());
             let color = t.color;
             let nav_name = name.clone();
@@ -620,6 +621,55 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         col = col.child(tag_section);
     }
 
+    // ── 负责人 ──
+    // 只在真的派活给别人时才出现，纯个人使用不会平白多出一段空列表。
+    let owners = app.data.distinct_owners();
+    if !owners.is_empty() {
+        col = col.child(section_label("负责人", pal));
+        let mut owner_section = div().flex().flex_col().gap(px(1.0)).px(px(8.0));
+        let my_active = app.gantt_filter.owner.as_deref() == Some("");
+        owner_section = owner_section.child(nav_row(
+            ("owner", 0usize),
+            IconName::UserRound,
+            pal.text_secondary,
+            "我自己".to_string(),
+            app.data.my_open_count(),
+            RowState { active: my_active, danger_count: false, muted: false, tip: Some("只看我自己手上的事") },
+            pal,
+            cx,
+            |this, _, cx| this.toggle_owner_filter(Some(String::new()), cx),
+        ));
+        for (i, o) in owners.iter().enumerate() {
+            let name = o.name.clone();
+            let active = app.gantt_filter.owner.as_deref() == Some(name.as_str());
+            let click_name = name.clone();
+            owner_section = owner_section.child(nav_row(
+                ("owner", i + 1),
+                IconName::User,
+                pal.text_secondary,
+                name.clone(),
+                o.open,
+                // 等我验收的数量用警示色：那是欠在我自己的事
+                RowState {
+                    active,
+                    danger_count: o.awaiting_me > 0,
+                    muted: false,
+                    tip: if o.awaiting_me > 0 {
+                        None
+                    } else {
+                        Some("只看这个人手上的事")
+                    },
+                },
+                pal,
+                cx,
+                move |this, _, cx| {
+                    this.toggle_owner_filter(Some(click_name.clone()), cx);
+                },
+            ));
+        }
+        col = col.child(owner_section);
+    }
+
     // 已归档清单
     let archived: Vec<_> = app.data.lists.iter().filter(|l| l.archived).collect();
     if !archived.is_empty() {
@@ -627,7 +677,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         let mut arc = div().flex().flex_col().gap(px(1.0)).px(px(8.0));
         for l in archived {
             let id = l.id;
-            let count = app.data.open_count_in_list(id);
+            let count = app.data.open_count_in_list_scoped(id, app.gantt_filter.owner.as_deref());
             arc = arc.child(nav_row(
                 ("archived", id),
                 IconName::Archive,

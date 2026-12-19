@@ -5,6 +5,7 @@
 use chrono::{DateTime, Datelike, Local};
 
 use crate::model::{INBOX_LIST_ID, Todo};
+use crate::hand;
 
 /// 智能清单：按时间或状态自动筛选，无需用户维护。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +13,8 @@ pub enum SmartList {
     All,
     Today,
     Overdue,
+    /// 派出去且对方已反馈做完、等我验收的
+    AwaitingMe,
     Next7Days,
     Inbox,
     Done,
@@ -23,17 +26,19 @@ impl SmartList {
             SmartList::All => "所有",
             SmartList::Today => "今天",
             SmartList::Overdue => "已过期",
+            SmartList::AwaitingMe => "等我验收",
             SmartList::Next7Days => "最近 7 天",
             SmartList::Inbox => "收集箱",
             SmartList::Done => "已完成",
         }
     }
 
-    pub fn all() -> [SmartList; 6] {
+    pub fn all() -> [SmartList; 7] {
         [
             SmartList::All,
             SmartList::Today,
             SmartList::Overdue,
+            SmartList::AwaitingMe,
             SmartList::Next7Days,
             SmartList::Inbox,
             SmartList::Done,
@@ -46,6 +51,7 @@ impl SmartList {
             SmartList::All => "list-todo",
             SmartList::Today => "calendar-days",
             SmartList::Overdue => "triangle-alert",
+            SmartList::AwaitingMe => "clipboard-check",
             SmartList::Next7Days => "calendar-range",
             SmartList::Inbox => "inbox",
             SmartList::Done => "circle-check",
@@ -58,6 +64,7 @@ impl SmartList {
             SmartList::All => "all",
             SmartList::Today => "today",
             SmartList::Overdue => "overdue",
+            SmartList::AwaitingMe => "awaiting",
             SmartList::Next7Days => "next7",
             SmartList::Inbox => "inbox",
             SmartList::Done => "done",
@@ -73,6 +80,7 @@ impl SmartList {
             "所有" => return Some(SmartList::All),
             "今天" => return Some(SmartList::Today),
             "已过期" | "过期" | "逾期" => return Some(SmartList::Overdue),
+            "等我验收" | "待验收" | "待我验收" | "验收" => return Some(SmartList::AwaitingMe),
             "最近7天" | "最近 7 天" | "未来7天" => return Some(SmartList::Next7Days),
             "收集箱" => return Some(SmartList::Inbox),
             "已完成" => return Some(SmartList::Done),
@@ -86,6 +94,10 @@ impl SmartList {
         match self {
             SmartList::All => !t.completed,
             SmartList::Overdue => group_of(t, now) == Group::Overdue,
+            // 判定与提醒中心、侧边栏计数共用同一个函数，避免三处数字对不上
+            SmartList::AwaitingMe => {
+                hand::hand_state(&t.owner, t.completed, &t.hand_log) == hand::HandState::AwaitingMe
+            }
             SmartList::Today => {
                 if t.completed {
                     return false;
@@ -189,9 +201,17 @@ pub fn next_nav_on_click(current: &Nav, clicked: &Nav) -> Nav {
     }
 }
 
-/// 提醒的分档。顺序即展示顺序：先欠着的，再今天的，最后 upcoming。
+/// 提醒的分档。顺序即展示顺序：**先我该动手的，再我自己要做的**。
+///
+/// 带人之后这个顺序才说得通——「催谁」和「谁在等我验收」都是别人停在那儿等我，
+/// 比「我自己还有几件没做」更容易被忘掉，也更耽误事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReminderKind {
+    /// 派出去了但对方没动静 / 已超期，该我去催
+    Chase,
+    /// 对方说做完了，等我验收
+    AwaitingMe,
+    /// 我自己的事，已经逾期
     Overdue,
     Today,
     Upcoming,
@@ -200,12 +220,17 @@ pub enum ReminderKind {
 impl ReminderKind {
     pub fn title(self) -> &'static str {
         match self {
+            ReminderKind::Chase => "该催了",
+            ReminderKind::AwaitingMe => "等我验收",
             ReminderKind::Overdue => "已过期",
             ReminderKind::Today => "今天",
             ReminderKind::Upcoming => "未来 7 天",
         }
     }
 }
+
+/// 派出去超过这么多天没回音就算「该催」。
+pub const CHASE_GRACE_DAYS: i64 = 3;
 
 /// 提醒中心里的一条。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,47 +239,78 @@ pub struct Reminder {
     pub title: String,
     pub due: i64,
     pub kind: ReminderKind,
+    /// 负责人；空 = 我自己的事
+    pub owner: String,
 }
 
-/// 组提醒：已过期 → 今天 → 未来 7 天，每档最多 `per_group` 条，档内按截止升序。
+/// 给一条未完成任务定档。返回 `None` 表示不该出现在提醒里。
+fn reminder_kind(
+    t: &Todo,
+    now: i64,
+    day_start: i64,
+    day_end: i64,
+    week_end: i64,
+) -> Option<ReminderKind> {
+    if hand::hand_state(&t.owner, t.completed, &t.hand_log) == hand::HandState::AwaitingMe {
+        return Some(ReminderKind::AwaitingMe);
+    }
+    if hand::needs_chase(
+        &t.owner,
+        t.completed,
+        &t.hand_log,
+        t.due_at,
+        now,
+        CHASE_GRACE_DAYS,
+    ) {
+        return Some(ReminderKind::Chase);
+    }
+    let due = t.due_at?;
+    if due < day_start {
+        Some(ReminderKind::Overdue)
+    } else if due < day_end {
+        Some(ReminderKind::Today)
+    } else if due < week_end {
+        Some(ReminderKind::Upcoming)
+    } else {
+        None
+    }
+}
+
+/// 组提醒：等我验收 → 该催了 → 已过期 → 今天 → 未来 7 天，
+/// 每档最多 `per_group` 条，档内按截止升序。
 ///
-/// 铃铛不再直接等价于「已过期」（需求 2）：它该回答的是「我现在该管哪些事」，
-/// 里面既有欠着的，也有今天和这周要来的。
-///
-/// 已完成、没有截止时间的任务一律不进提醒——提醒中心不是任务列表的副本。
+/// 铃铛不等同于「已过期」（需求 2）：它该回答的是「我现在该管哪些事」。
+/// 已完成的不进提醒。**没有截止时间但等我验收的**会进——那种事最容易漏，
+/// 因为界面上没有任何日期在提醒我。
 pub fn build_reminders(todos: &[Todo], now: i64, per_group: usize) -> Vec<Reminder> {
     let day_start = start_of_day(now);
     let day_end = day_start + 86_400;
     let week_end = day_start + 7 * 86_400;
 
-    let classify = |ts: i64| -> Option<ReminderKind> {
-        if ts < day_start {
-            Some(ReminderKind::Overdue)
-        } else if ts < day_end {
-            Some(ReminderKind::Today)
-        } else if ts < week_end {
-            Some(ReminderKind::Upcoming)
-        } else {
-            None
-        }
-    };
-
     let mut picked: Vec<Reminder> = Vec::new();
-    for kind in [ReminderKind::Overdue, ReminderKind::Today, ReminderKind::Upcoming] {
+    for kind in [
+        ReminderKind::AwaitingMe,
+        ReminderKind::Chase,
+        ReminderKind::Overdue,
+        ReminderKind::Today,
+        ReminderKind::Upcoming,
+    ] {
         let mut group: Vec<Reminder> = todos
             .iter()
             .filter(|t| !t.completed)
             .filter_map(|t| {
-                let due = t.due_at?;
-                (classify(due)? == kind).then_some(Reminder {
+                reminder_kind(t, now, day_start, day_end, week_end).filter(|k| *k == kind)?;
+                Some(Reminder {
                     id: t.id,
                     title: t.title.clone(),
-                    due,
+                    // 没填截止的（等我验收那类）用 now 兜底，只为了有个可排序的键
+                    due: t.due_at.unwrap_or(now),
                     kind,
+                    owner: t.owner.trim().to_string(),
                 })
             })
             .collect();
-        // 同档内按截止升序：逾期越久越靠前， upcoming 越近越靠前
+        // 同档内按截止升序：逾期越久、等得越久的越靠前
         group.sort_by_key(|r| (r.due, r.id));
         picked.extend(group.into_iter().take(per_group));
     }
@@ -264,11 +320,12 @@ pub fn build_reminders(todos: &[Todo], now: i64, per_group: usize) -> Vec<Remind
 /// 提醒总数（不受 `per_group` 截断影响），用于铃铛角标。
 pub fn reminder_count(todos: &[Todo], now: i64) -> usize {
     let day_start = start_of_day(now);
+    let day_end = day_start + 86_400;
     let week_end = day_start + 7 * 86_400;
     todos
         .iter()
         .filter(|t| !t.completed)
-        .filter(|t| t.due_at.is_some_and(|due| due < week_end))
+        .filter(|t| reminder_kind(t, now, day_start, day_end, week_end).is_some())
         .count()
 }
 
@@ -880,6 +937,8 @@ mod tests {
     #[test]
     fn reminder_kinds_have_distinct_titles() {
         let titles: Vec<_> = [
+            ReminderKind::AwaitingMe,
+            ReminderKind::Chase,
             ReminderKind::Overdue,
             ReminderKind::Today,
             ReminderKind::Upcoming,
@@ -890,6 +949,92 @@ mod tests {
         let mut uniq = titles.clone();
         uniq.sort();
         uniq.dedup();
-        assert_eq!(uniq.len(), titles.len());
+        assert_eq!(uniq.len(), titles.len(), "五档标题不能撞车");
+    }
+
+    #[test]
+    fn delegated_tasks_split_into_chase_and_awaiting_me() {
+        let now = ts("2026-12-17 10:00");
+        let mut mine = todo(1, Some(ts("2026-12-16 09:00")), false);
+        mine.owner = "张三".into();
+        // 派出去 10 天没回音 → 该催
+        mine.hand_log.push(hand::HandEvent {
+            at: now - 10 * 86_400,
+            kind: hand::HandKind::Handed,
+            note: String::new(),
+        });
+        let mut reported = todo(2, Some(ts("2026-12-16 09:00")), false);
+        reported.owner = "李四".into();
+        // 对方说做完了 → 哪怕已经逾期，也算「等我验收」而不是「已过期」：
+        // 欠的是我，不是他
+        reported.hand_log.push(hand::HandEvent {
+            at: now - 86_400,
+            kind: hand::HandKind::Handed,
+            note: String::new(),
+        });
+        reported.hand_log.push(hand::HandEvent {
+            at: now - 3600,
+            kind: hand::HandKind::Reported,
+            note: "已交付".into(),
+        });
+        let plain = todo(3, Some(ts("2026-12-16 09:00")), false);
+        let todos = vec![mine, reported, plain];
+
+        let got = build_reminders(&todos, now, 10);
+        let kinds: Vec<(u64, ReminderKind)> =
+            got.iter().map(|r| (r.id, r.kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![(2, ReminderKind::AwaitingMe), (1, ReminderKind::Chase), (3, ReminderKind::Overdue)],
+            "顺序应是 等我验收 → 该催了 → 已过期"
+        );
+        // 侧边栏「等我验收」计数必须和提醒中心同一判定，不能各算各的
+        assert_eq!(
+            todos
+                .iter()
+                .filter(|t| SmartList::AwaitingMe.matches(t, now))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn awaiting_me_shows_up_even_without_a_due_date() {
+        let now = ts("2026-12-17 10:00");
+        let mut t = todo(1, None, false);
+        t.owner = "张三".into();
+        t.hand_log.push(hand::HandEvent {
+            at: now - 3600,
+            kind: hand::HandKind::Reported,
+            note: String::new(),
+        });
+        // 没填截止的「等我验收」必须还在提醒里——否则它就彻底隐身了
+        let got = build_reminders(&[t], now, 10);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, ReminderKind::AwaitingMe);
+        assert_eq!(reminder_count(&[todo(1, None, false)], now), 0, "普通无截止任务不该进提醒");
+    }
+
+    #[test]
+    fn chase_needs_an_owner_and_silence() {
+        let now = ts("2026-12-17 10:00");
+        let is_chase = |t: Todo| {
+            build_reminders(&[t], now, 10)
+                .first()
+                .is_some_and(|r| r.kind == ReminderKind::Chase)
+        };
+        // 刚派出去、又没到期 → 不该催
+        let mut fresh = todo(1, Some(ts("2026-12-20 09:00")), false);
+        fresh.owner = "张三".into();
+        fresh.hand_log.push(hand::HandEvent {
+            at: now - 86_400,
+            kind: hand::HandKind::Handed,
+            note: String::new(),
+        });
+        assert!(!is_chase(fresh.clone()), "才派一天、也没到期，不该催");
+        // 同样的任务但派出去 10 天 → 该催
+        let mut stale = fresh;
+        stale.hand_log[0].at = now - 10 * 86_400;
+        assert!(is_chase(stale), "等了一周没回音就该催了");
     }
 }

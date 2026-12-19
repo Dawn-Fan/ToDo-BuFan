@@ -52,7 +52,60 @@ fn stat_card(
         )
 }
 
-/// 一个横向条形统计行：名称 + 条 + 数值。
+/// 一个横向条形统计行的三段内容：名称 / 条 / 数值。
+///
+/// 之所以拆成「内容」而不是一个完整的行，是因为负责人行要在外面再套一层
+/// 可点击容器：如果容器和行都带 `id`（都是 stateful 元素），点击会命中到内层，
+/// 外层的 `on_click` 收不到。让内层保持无 id 的裸 div 就正常了
+/// （见 IMPLEMENTATION-NOTES §4.31）。
+fn bar_cells(
+    label: String,
+    color: Hsla,
+    value: usize,
+    max: usize,
+    pal: &Palette,
+) -> Vec<AnyElement> {
+    let ratio = if max == 0 {
+        0.0
+    } else {
+        value as f32 / max as f32
+    };
+    vec![
+        div()
+            .w(px(84.0))
+            .flex_none()
+            .text_size(px(12.5))
+            .text_color(pal.text_secondary)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(label)
+            .into_any_element(),
+        div()
+            .flex_1()
+            .h(px(8.0))
+            .rounded(px(4.0))
+            .bg(pal.chip_bg)
+            .overflow_hidden()
+            .child(
+                div()
+                    .h_full()
+                    .w(px((260.0 * ratio).max(if value > 0 { 6.0 } else { 0.0 })))
+                    .rounded(px(4.0))
+                    .bg(color),
+            )
+            .into_any_element(),
+        div()
+            .w(px(36.0))
+            .flex_none()
+            .text_size(px(12.0))
+            .text_color(pal.text_tertiary)
+            .child(value.to_string())
+            .into_any_element(),
+    ]
+}
+
+/// 一个横向条形统计行：名称 + 条 + 数值（不可点击）。
 fn bar_row(
     id: impl Into<ElementId>,
     label: String,
@@ -61,11 +114,6 @@ fn bar_row(
     max: usize,
     pal: &Palette,
 ) -> impl IntoElement {
-    let ratio = if max == 0 {
-        0.0
-    } else {
-        value as f32 / max as f32
-    };
     div()
         .id(id)
         .w_full()
@@ -73,40 +121,7 @@ fn bar_row(
         .items_center()
         .gap(px(10.0))
         .h(px(28.0))
-        .child(
-            div()
-                .w(px(84.0))
-                .flex_none()
-                .text_size(px(12.5))
-                .text_color(pal.text_secondary)
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_1()
-                .h(px(8.0))
-                .rounded(px(4.0))
-                .bg(pal.chip_bg)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(px((260.0 * ratio).max(if value > 0 { 6.0 } else { 0.0 })))
-                        .rounded(px(4.0))
-                        .bg(color),
-                ),
-        )
-        .child(
-            div()
-                .w(px(36.0))
-                .flex_none()
-                .text_size(px(12.0))
-                .text_color(pal.text_tertiary)
-                .child(value.to_string()),
-        )
+        .children(bar_cells(label, color, value, max, pal))
 }
 
 /// 一个区块标题。
@@ -120,10 +135,10 @@ fn block_title(text: &'static str, pal: &Palette) -> impl IntoElement {
 
 pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl IntoElement {
     let now = app.now;
-    // 跟随侧边栏选中的清单（NAV-04），但保留已完成——否则完成率会被算成 100%。
+    // 跟随侧边栏范围（清单 + 负责人），但保留已完成——否则完成率会被算成 100%。
     // 这里刻意不用 gantt_todos()，那个默认还叠了「隐藏已完成」。
-    let scoped = crate::gantt::todos_in_selected_lists(&app.data.todos, &app.gantt_filter.list_ids);
-    let todos: Vec<&crate::model::Todo> = scoped;
+    let todos: Vec<&crate::model::Todo> =
+        crate::gantt::scoped_todos(&app.data.todos, &app.gantt_filter);
     let total = todos.len();
     let done = todos.iter().filter(|t| t.completed).count();
     let open = total - done;
@@ -134,25 +149,12 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
     } else {
         ((done as f64 / total as f64) * 100.0).round() as u8
     };
-    // 跟随侧边栏清单时要在标题里说明，否则数字变了用户不知道原因
-    let list_note = {
-        let ids = &app.gantt_filter.list_ids;
-        if ids.is_empty() {
-            None
-        } else if ids.len() > 1 {
-            Some(format!("· 已按 {}/{} 个清单统计", ids.len(), app.data.lists.len()))
-        } else {
-            Some(format!(
-                "· 只统计「{}」",
-                app.data
-                    .lists
-                    .iter()
-                    .find(|l| l.id == ids[0])
-                    .map(|l| l.name.clone())
-                    .unwrap_or_else(|| format!("清单 {}", ids[0]))
-            ))
-        }
-    };
+    // 收窄生效时必须在标题旁说明范围，否则数字变了没人知道为什么。
+    // 文案统一由 GanttFilter::scope_note 生成，日历那边用的是同一个函数。
+    let list_note = app
+        .gantt_filter
+        .scope_note(&app.data.lists)
+        .map(|s| format!("· 只统计 {s}"));
 
     let toolbar = div()
         .h(px(52.0))
@@ -371,6 +373,90 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
         ));
     }
 
+    // ── 按负责人：谁压了多少、谁在等我 ──
+    // 只有真的派活给别人时才出现，纯个人使用不会多出一块只有「我自己」的卡片。
+    let owner_stats = app.data.distinct_owners();
+    let my_open = app.data.my_open_count();
+    let owner_block = if owner_stats.is_empty() {
+        None
+    } else {
+        // 「我自己」也要参与刻度，否则这张卡只能回答「他忙不忙」，
+        // 回答不了「我是不是那个瓶颈」——后者才是派活的人真正想看的。
+        let max_open = owner_stats
+            .iter()
+            .map(|o| o.open)
+            .chain(std::iter::once(my_open))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut block = div()
+            .w_full()
+            .p(px(16.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(block_title("按负责人", pal))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_tertiary)
+                    .child(match app.gantt_filter.owner.as_deref() {
+                        None => "负荷对比 · 在左侧「负责人」里点名字可只看这个人".to_string(),
+                        Some(name) if name.trim().is_empty() => {
+                            "当前只看「我自己」· 再点左侧同名一次取消".to_string()
+                        }
+                        Some(name) => format!("当前只看「{name}」· 再点左侧同名一次取消"),
+                    }),
+            );
+        // 这张卡**只做读数，不做入口**：范围切换的唯一入口是左侧「负责人」。
+        // 一开始也给这些行加了 on_click，实测「第一下生效、之后怎么点都没反应」
+        // ——行被点亮（背景变化 + 整页重排）之后，这一行的点击再也送不到
+        // `on_click`。查了嵌套 stateful 元素、坐标、提示条位移都排除不掉，
+        // 与其留一个时灵时不灵的入口，不如只留一个能用的（见 §4.31）。
+        let lens = app.gantt_filter.owner.clone();
+        block = block.child(bar_row(
+            ("own", 0usize),
+            match lens.as_deref() {
+                Some(name) if name.trim().is_empty() => "▸ 我自己".to_string(),
+                _ => "我自己".to_string(),
+            },
+            pal.text_quaternary,
+            my_open,
+            max_open,
+            pal,
+        ));
+        for (i, o) in owner_stats.iter().enumerate() {
+            let active = lens.as_deref() == Some(o.name.as_str());
+            let label = if active {
+                format!("▸ {}", truncate(&o.name, 7))
+            } else {
+                truncate(&o.name, 8)
+            };
+            block = block.child(bar_row(
+                ("own", i + 1),
+                label,
+                pal.brand,
+                o.open,
+                max_open,
+                pal,
+            ));
+            // 把「等我验收」单独标出来：那一格压的是我自己，最容易漏
+            if o.awaiting_me > 0 {
+                block = block.child(
+                    div()
+                        .pl(px(10.0))
+                        .text_size(px(11.0))
+                        .text_color(pal.danger)
+                        .child(format!("其中 {} 项等我验收", o.awaiting_me)),
+                );
+            }
+        }
+        Some(block)
+    };
+
     div()
         .flex_1()
         .min_h(px(0.0))
@@ -399,7 +485,8 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
                         .child(group_block)
                         .child(prio_block),
                 )
-                .child(list_block),
+                .child(list_block)
+                .when_some(owner_block, |d, b| d.child(b)),
         )
         .into_any_element()
 }
