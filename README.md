@@ -303,6 +303,28 @@ cargo test             # 运行单元测试
 cargo build --release  # release 构建
 ```
 
+### 一键发布
+
+发版走 `scripts/release.ps1`，把 preflight / test / build / pack / verify / upload 串成一条命令，
+中途任何一步不对就停在那里，不会把没验过的包推上去：
+
+```powershell
+# 在仓库根目录。构建约 13 分钟，建议后台起再翻日志
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1
+powershell -File scripts\release.ps1 -Upload          # 同时替换 GitHub Release 资产
+powershell -File scripts\release.ps1 -SkipBuild       # 只重打包与自检
+powershell -File scripts\release.ps1 -Launch -DataPath C:\path\stress.json   # 起打包后的程序做界面复验
+scripts\release.cmd                                    # 后台启动，进度看 dist\release-pipeline.log
+```
+
+preflight 会确认 `fxc.exe` 在位（缺了会静默退化成体积更大的着色器变通构建）、
+清掉继承来的 `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS`、把 `CARGO_TARGET_DIR` 钉在仓库内，
+并且**只结束路径在本仓库 target 下的运行实例**——你正在用的那份程序不会被它关掉。
+
+自检包含：zip 成员齐全、CRC 通过、包内 exe 与刚编出的 exe **sha256 相同**、
+exe 新于最新源文件、PE 头确认是 x64、版本号取自 `Cargo.toml`。
+`-Upload` 之后还会回读 GitHub 记录的 `digest` 再比一次。
+
 ### 沙盒环境（无 MSVC）
 
 本仓库在无 Visual Studio 的 Windows 沙盒里用 GNU 工具链验证过：
