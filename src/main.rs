@@ -302,12 +302,18 @@ impl TodoApp {
     }
 
     /// 当前导航下可见的任务（已按分组与优先级排序）。
+    ///
+    /// 除了导航（智能清单 / 清单 / 标签），还要过一遍**负责人范围**：
+    /// 侧边栏点某个负责人，四个视图 + 清单计数都要一起收窄，否则就会出现
+    /// 「甘特图只剩张三、任务列表还是所有人」——同一个名字在两个地方含义不同，
+    /// 这类漂移在本仓库已经栽过两次（IMPLEMENTATION-NOTES §4.20 / §4.21）。
     pub fn visible_todos(&self) -> Vec<&Todo> {
         let mut v: Vec<&Todo> = self
             .data
             .todos
             .iter()
             .filter(|t| self.nav_matches(t))
+            .filter(|t| self.gantt_filter.accepts_owner(&t.owner))
             .collect();
         logic::sort_todos(&mut v, self.now);
         v
@@ -334,9 +340,15 @@ impl TodoApp {
         }
     }
 
-    /// 智能清单的未完成计数。
+    /// 智能清单的未完成计数（同样受负责人范围影响，好让侧边栏的数字
+    /// 和点进去看到的列表对得上）。
     pub fn smart_count(&self, s: SmartList) -> usize {
-        self.data.todos.iter().filter(|t| s.matches(t, self.now)).count()
+        self.data
+            .todos
+            .iter()
+            .filter(|t| s.matches(t, self.now))
+            .filter(|t| self.gantt_filter.accepts_owner(&t.owner))
+            .count()
     }
 
     /// 添加任务。标题里若含可识别的时间，会自动设为截止时间。

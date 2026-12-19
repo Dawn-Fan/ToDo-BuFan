@@ -656,11 +656,11 @@ impl GanttFilter {
     }
 
     /// 负责人匹配。空字符串代表「我自己」这一档，不能当成「不限」。
+    ///
+    /// 判定本身住在 `model::owner_matches`，这里只是把字段拆开传过去，
+    /// 好让侧边栏的清单 / 标签计数和筛选器共用同一份定义。
     pub fn accepts_owner(&self, owner: &str) -> bool {
-        match self.owner.as_deref() {
-            None => true,
-            Some(want) => owner.trim() == want.trim(),
-        }
+        crate::model::owner_matches(owner, self.owner.as_deref())
     }
 
     /// 标签为空集合时表示不限；否则任务需命中其中任意一个。

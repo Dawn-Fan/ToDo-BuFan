@@ -143,6 +143,20 @@ impl TaskList {
     }
 }
 
+/// 负责人范围判定的**唯一**实现。
+///
+/// `None` = 不限；`Some(want)` = 只要这个人，其中 `Some("")` 是「我自己」那一档
+/// （任务负责人为空）。空串绝不能当成「不限」——那是本功能最容易踩的歧义。
+///
+/// `GanttFilter::accepts_owner` 也走这里。判定逻辑一旦有两份，迟早对不上
+/// （IMPLEMENTATION-NOTES §4.20）。
+pub fn owner_matches(owner: &str, want: Option<&str>) -> bool {
+    match want {
+        None => true,
+        Some(want) => owner.trim() == want.trim(),
+    }
+}
+
 /// 一个负责人的负荷统计。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerStat {
@@ -445,17 +459,33 @@ impl AppData {
 
     /// 某清单下未完成任务数。
     pub fn open_count_in_list(&self, list_id: u64) -> usize {
+        self.open_count_in_list_scoped(list_id, None)
+    }
+
+    /// 某清单下未完成任务数，可叠加「只看某负责人」范围。
+    ///
+    /// `owner` 传 `None` 表示不限；传 `Some("")` 表示只看我自己那一档
+    /// （空负责人）。侧边栏的清单计数必须走这个版本，否则会出现
+    /// 「所有 1 条、工作 2 条」这种自相矛盾的数字。
+    pub fn open_count_in_list_scoped(&self, list_id: u64, owner: Option<&str>) -> usize {
         self.todos
             .iter()
             .filter(|t| t.list_id == list_id && !t.completed)
+            .filter(|t| owner_matches(&t.owner, owner))
             .count()
     }
 
     /// 某标签下未完成任务数。
     pub fn open_count_in_tag(&self, tag: &str) -> usize {
+        self.open_count_in_tag_scoped(tag, None)
+    }
+
+    /// 同 [`AppData::open_count_in_list_scoped`]，用于标签区。
+    pub fn open_count_in_tag_scoped(&self, tag: &str, owner: Option<&str>) -> usize {
         self.todos
             .iter()
             .filter(|t| !t.completed && t.tags.iter().any(|x| x == tag))
+            .filter(|t| owner_matches(&t.owner, owner))
             .count()
     }
 
@@ -1241,6 +1271,53 @@ mod tests {
 
         assert_eq!(data.open_count_in_list(2), 1, "已完成任务不计入未完成数");
         assert_eq!(data.open_count_in_list(INBOX_LIST_ID), 0);
+    }
+
+    #[test]
+    fn scoped_counts_follow_the_owner_lens() {
+        // 侧边栏点「张三」之后，清单和标签的数字必须一起变，
+        // 否则会出现「所有 1 条、工作 2 条」这种自相矛盾的读数。
+        let mut data = AppData::default();
+        data.lists
+            .push(TaskList::new(2, "工作".into(), 0xFF9A2E, "briefcase".into(), 1));
+        let mut mk = |id: u64, owner: &str, tag: &str| {
+            let mut t = Todo::new(id, format!("任务{id}"), 2, None, Priority::None);
+            t.owner = owner.into();
+            t.tags.push(tag.into());
+            t
+        };
+        data.todos.push(mk(1, "张三", "汇报"));
+        data.todos.push(mk(2, "", "汇报"));
+        data.todos.push(mk(3, "李四", "汇报"));
+        let mut done = mk(4, "张三", "汇报");
+        done.completed = true;
+        data.todos.push(done);
+        data.sync_tags();
+
+        assert_eq!(data.open_count_in_list_scoped(2, None), 3, "不限负责人");
+        assert_eq!(
+            data.open_count_in_list_scoped(2, Some("张三")),
+            1,
+            "已完成的张三任务不能算进「未完成 1」"
+        );
+        assert_eq!(data.open_count_in_list_scoped(2, Some("")), 1, "空串是「我自己」");
+        assert_eq!(data.open_count_in_list_scoped(2, Some("王五")), 0);
+        assert_eq!(data.open_count_in_tag_scoped("汇报", Some("李四")), 1);
+        assert_eq!(
+            data.open_count_in_tag("汇报"),
+            3,
+            "不带范围的旧接口仍然等于 None 版本"
+        );
+    }
+
+    #[test]
+    fn owner_lens_empty_string_is_me_not_unlimited() {
+        // 这是本功能最容易写错的一处：Some("") 必须是「只看我自己」，不是「不限」。
+        assert!(owner_matches("", Some("")));
+        assert!(!owner_matches("张三", Some("")));
+        assert!(owner_matches("  张三 ", Some("张三")), "两侧空白要抹平");
+        assert!(owner_matches("张三", None));
+        assert!(owner_matches("", None));
     }
 
     #[test]
