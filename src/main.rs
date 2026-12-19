@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-//! dida-gpui（应用名「Todo不烦」）—— 用 Rust + GPUI 构建的四栏待办应用。
+//! todo-bufan（应用名「Todo不烦」）—— 用 Rust + GPUI 构建的四栏待办应用。
 //!
 //! 四栏布局：
 //! 1. 最左窄图标栏：视图切换（任务 / 甘特图 / 统计）与全局操作；
@@ -25,7 +25,7 @@ mod views;
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
-use chrono::{Duration, Local, NaiveDate, Datelike};
+use chrono::{Datelike, Duration, Local, NaiveDate, Timelike};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder;
@@ -81,6 +81,30 @@ pub fn priority_color(p: Priority) -> u32 {
     }
 }
 
+/// 时间浮层当前编辑的是哪一端。
+///
+/// 浮层里只有一套日期格和一组时分滚轮，靠这个开关决定作用在开始还是截止上——
+/// 复制两套控件既放不下，也会让「改了哪个」变得含糊。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopTarget {
+    Start,
+    Due,
+}
+
+impl PopTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            PopTarget::Start => "开始",
+            PopTarget::Due => "截止",
+        }
+    }
+
+    /// 默认编辑截止：这是用得最多的一端，也保持老用户的肌肉记忆。
+    pub fn default_target() -> PopTarget {
+        PopTarget::Due
+    }
+}
+
 /// 应用主状态。
 /// 甘特图进行中的拖拽。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,6 +137,9 @@ pub struct TodoApp {
     pub owner_input: Entity<InputState>,
     /// 时间浮层当前展示的月份。`None` 表示跟随该任务的截止时间。
     pub time_pop_month: Option<NaiveDate>,
+    /// 时间浮层当前在编辑哪一端。需求：开始时间也要能单独设，
+    /// 而浮层只有一个日期格 + 一组滚轮，所以用「切端」而不是复制两套控件。
+    pub time_pop_target: PopTarget,
     /// 新建任务时选中的优先级
     pub new_priority: Priority,
     /// 「添加任务」下方是否展开时间/标签设置
@@ -262,6 +289,7 @@ impl TodoApp {
             time_input,
             owner_input,
             time_pop_month: None,
+            time_pop_target: PopTarget::default_target(),
             new_priority: Priority::None,
             add_expanded: false,
             selected: None,
@@ -853,34 +881,138 @@ impl TodoApp {
         cx.notify();
     }
 
-    /// 点月历格子：只换日期，保留原来的时分；原来没有时间则给 18:00 兜底。
+    /// 切换浮层编辑的是开始还是截止。
+    pub fn time_pop_set_target(&mut self, target: PopTarget, cx: &mut Context<Self>) {
+        if self.time_pop_target != target {
+            self.time_pop_target = target;
+            // 翻过的月份是跟着另一端记的，换端后不重置的话会停在错误的月份
+            self.time_pop_month = None;
+            cx.notify();
+        }
+    }
+
+    /// 浮层当前编辑端的时间戳。
+    ///
+    /// 那一端还没有值时给一个当天兜底——否则滚轮无从起步，
+    /// 用户打开浮层看到的会是空白而不是能转的东西。
+    /// 截止兜 18:00（与「今天 / 明天 / 下周」快捷按钮一致），开始兜 09:00。
+    pub fn pop_endpoint(&self, id: u64) -> Option<i64> {
+        let todo = self.data.todo_by_id(id)?;
+        let (cur, fallback_hour) = match self.time_pop_target {
+            PopTarget::Start => (todo.start_at, 9),
+            PopTarget::Due => (todo.due_at, 18),
+        };
+        Some(cur.unwrap_or_else(|| {
+            // 编辑开始时若已有截止，就以截止那天为起点，而不是硬跳到今天
+            let day = match self.time_pop_target {
+                PopTarget::Start => todo
+                    .due_at
+                    .map(gantt::date_of_ts)
+                    .unwrap_or_else(|| gantt::today_from_ts(self.now)),
+                _ => gantt::today_from_ts(self.now),
+            };
+            gantt::day_span_start(day) + (fallback_hour as i64) * 3600
+        }))
+    }
+
+    /// 写回编辑端，另一端原样保留。倒挂由 `set_todo_time` 里的
+    /// `normalize_time_pair` 统一处理，这里不再各写一份。
+    fn write_pop_endpoint(&mut self, id: u64, new_ts: i64, cx: &mut Context<Self>) {
+        let (mut start, mut due) = self
+            .data
+            .todo_by_id(id)
+            .map(|t| (t.start_at, t.due_at))
+            .unwrap_or((None, None));
+        match self.time_pop_target {
+            PopTarget::Start => start = Some(new_ts),
+            PopTarget::Due => due = Some(new_ts),
+        }
+        self.set_todo_time(id, start, due, cx);
+    }
+
+    /// 点月历格子：只换日期，保留原来的时分；原来没有时间则给兜底时刻。
+    ///
+    /// 两端行为刻意不同：
+    /// - 编辑**截止**时点日期 = 整段平移（开始跟着挪同样天数）。
+    ///   常见意图是「这件事改到下周了」，工期不该被悄悄改掉。
+    /// - 编辑**开始**时点日期 = 只动开始。
+    ///   意图是「晚点开工」，截止不能被牵连。
     pub fn time_pop_pick_day(&mut self, id: u64, day: NaiveDate, cx: &mut Context<Self>) {
         let Some(todo) = self.data.todo_by_id(id) else {
             return;
         };
         let (start, due) = (todo.start_at, todo.due_at);
-        let Some(new_due) = gantt::keep_time_on(day, due, 18) else {
-            return;
-        };
-        // 开始时间跟着移动同样的天数，否则跨天任务的工期会被悄悄改掉
-        let new_start = gantt::shift_start_for_new_due(start, due, new_due);
-        self.set_todo_time(id, new_start, Some(new_due), cx);
+        match self.time_pop_target {
+            PopTarget::Due => {
+                let Some(new_due) = gantt::keep_time_on(day, due.or(start), 18) else {
+                    return;
+                };
+                let new_start = gantt::shift_start_for_new_due(start, due, new_due);
+                self.set_todo_time(id, new_start, Some(new_due), cx);
+            }
+            PopTarget::Start => {
+                let Some(new_start) = gantt::keep_time_on(day, start.or(due), 9) else {
+                    return;
+                };
+                self.set_todo_time(id, Some(new_start), due, cx);
+            }
+        }
     }
 
-    /// 浮层里点「09:00」这类常用时刻：只改截止那天的时分，日期不动。
+    /// 浮层里把某端定到指定的 时:分，日期不动。
     pub fn time_pop_set_clock(&mut self, id: u64, hour: u32, minute: u32, cx: &mut Context<Self>) {
-        let Some(due) = self
-            .data
-            .todo_by_id(id)
-            .and_then(|t| t.due_at)
-            .or_else(|| Some(gantt::day_span_start(gantt::today_from_ts(self.now))))
-        else {
+        let Some(cur) = self.pop_endpoint(id) else {
             return;
         };
-        let Some(new_due) = gantt::set_clock(due, hour, minute) else {
+        let Some(new_ts) = gantt::set_clock(cur, hour, minute) else {
             return;
         };
-        self.apply_time_pop_clock(id, new_due, cx);
+        self.write_pop_endpoint(id, new_ts, cx);
+    }
+
+    /// 滚轮转了一格：`notches` 正数向下。只动时或分，另一端和日期都不碰。
+    pub fn time_pop_wheel(
+        &mut self,
+        id: u64,
+        hour: bool,
+        notches: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cur) = self.pop_endpoint(id) else {
+            return;
+        };
+        let Some(dt) = chrono::DateTime::from_timestamp(cur, 0) else {
+            return;
+        };
+        let local = dt.with_timezone(&chrono::Local);
+        let h = if hour {
+            gantt::wheel_step(local.hour(), 24, notches)
+        } else {
+            local.hour()
+        };
+        let m = if hour {
+            local.minute()
+        } else {
+            gantt::wheel_step(local.minute(), 60, notches)
+        };
+        self.time_pop_set_clock(id, h, m, cx);
+    }
+
+    /// 点滚轮里露出来的某一行：直接跳到那个值（比滚 40 格快得多）。
+    pub fn time_pop_pick_value(&mut self, id: u64, hour: bool, value: u32, cx: &mut Context<Self>) {
+        let Some(cur) = self.pop_endpoint(id) else {
+            return;
+        };
+        let Some(dt) = chrono::DateTime::from_timestamp(cur, 0) else {
+            return;
+        };
+        let local = dt.with_timezone(&chrono::Local);
+        let (h, m) = if hour {
+            (value, local.minute())
+        } else {
+            (local.hour(), value)
+        };
+        self.time_pop_set_clock(id, h, m, cx);
     }
 
     /// 浮层里的时 / 分步进。钳在当天之内，不会把日期悄悄改掉。
@@ -891,28 +1023,19 @@ impl TodoApp {
         delta_minutes: i32,
         cx: &mut Context<Self>,
     ) {
-        let Some(due) = self
-            .data
-            .todo_by_id(id)
-            .and_then(|t| t.due_at)
-            .or_else(|| Some(gantt::day_span_start(gantt::today_from_ts(self.now))))
-        else {
+        let Some(cur) = self.pop_endpoint(id) else {
             return;
         };
-        let Some(new_due) = gantt::nudge_clock(due, delta_hours, delta_minutes) else {
+        let Some(new_ts) = gantt::nudge_clock(cur, delta_hours, delta_minutes) else {
             return;
         };
-        self.apply_time_pop_clock(id, new_due, cx);
-    }
-
-    /// 改完时刻后写回。同一天内改时分不需要平移开始时间，
-    /// 真出现「开始晚于截止」由 `set_todo_time` 里的 normalize 兜底并提示。
-    fn apply_time_pop_clock(&mut self, id: u64, new_due: i64, cx: &mut Context<Self>) {
-        let start = self.data.todo_by_id(id).and_then(|t| t.start_at);
-        self.set_todo_time(id, start, Some(new_due), cx);
+        self.write_pop_endpoint(id, new_ts, cx);
     }
 
     /// 浮层里的自然语言框：解析失败**不关闭浮层也不丢输入**，只在提示条说明。
+    ///
+    /// 和日期格、滚轮一样作用于**当前选中的那一端**——浮层里所有控件都服从同一个
+    /// 开关，否则「切到开始，然后打字却改了截止」会比没有这个开关更让人困惑。
     pub fn time_pop_apply_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected else { return };
         let text = self.time_input.read(cx).value().trim().to_string();
@@ -928,9 +1051,13 @@ impl TodoApp {
             Some(t) => (t.start_at, t.due_at),
             None => return,
         };
-        // 开始时间按同样的天数一起挪，保住工期
-        let new_start = gantt::shift_start_for_new_due(start, old_due, ts);
-        self.set_todo_time(id, new_start, Some(ts), cx);
+        let (new_start, new_due) = if self.time_pop_target == PopTarget::Due {
+            // 编辑截止时开始按同样的天数一起挪，保住工期
+            (gantt::shift_start_for_new_due(start, old_due, ts), Some(ts))
+        } else {
+            (Some(ts), old_due)
+        };
+        self.set_todo_time(id, new_start, new_due, cx);
         self.time_pop_month = None;
         self.time_input
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1809,7 +1936,7 @@ fn main() {
                 window_min_size: Some(size(px(1040.0), px(620.0))),
                 window_background: WindowBackgroundAppearance::Opaque,
                 titlebar: Some(titlebar),
-                app_id: Some("dida-todo".into()),
+                app_id: Some("todo-bufan".into()),
                 focus: true,
                 show: true,
                 ..TitleBar::window_options()

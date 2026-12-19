@@ -169,7 +169,7 @@ UAC 是「让人类确认这次改动」的最后一道闸。我能读屏幕、�
 ## 7. 装完之后，回到仓库怎么构建
 
 ```bash
-cd dida-gpui
+cd todo-bufan
 
 # 便携工具链（仓库自带，别用系统 Rust）
 TC="$(cd .. && pwd)/.toolchain"
@@ -177,7 +177,7 @@ export RUSTUP_HOME="$TC/rustup" CARGO_HOME="$TC/cargo"
 export PATH="$TC/mingw-tools/mingw64/bin:$CARGO_HOME/bin:$PATH"
 
 # 正在跑的程序会占住 exe，不杀掉链接阶段会报「拒绝访问 (os error 5)」
-taskkill //F //IM dida-gpui.exe
+taskkill //F //IM todo-bufan.exe
 
 # 标准 release：这次**不要**设 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS= \
@@ -190,7 +190,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-g
 三个不能省的细节：
 
 - `-j 2`：默认并行度下 rustc 会在编译大依赖时内存访问违规崩溃。
-- 先杀 `dida-gpui.exe`：链接步骤写不进被占用的 exe。
+- 先杀 `todo-bufan.exe`：链接步骤写不进被占用的 exe。
 - **`CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS` 必须显式清空**，
   否则它可能从上一个 shell / 脚本里继承成 `true`，你以为在做标准 release，
   其实还是那个绕过 SDK 的变通版。
@@ -222,14 +222,14 @@ Get-ChildItem ".\target\x86_64-pc-windows-gnu\release\build" -Recurse -Filter sh
 |---|---|---|
 | `panic: Failed to find fxc.exe` | SDK 没装成功，或只装了 UWP/Managed 组件 | 跑第 5 节；确实装不到注册表路径就用 `GPUI_FXC_PATH` |
 | `Shader compilation failed for ...` | 找到了 fxc 但目标档位不对 / 路径含奇怪字符 | 看它报的 stderr；确认用的是 `x64\` 下的 fxc，不是 `x86\` |
-| 链接阶段 `拒绝访问 (os error 5)` | 旧的 `dida-gpui.exe` 还在跑 | `taskkill //F //IM dida-gpui.exe` 再编 |
+| 链接阶段 `拒绝访问 (os error 5)` | 旧的 `todo-bufan.exe` 还在跑 | `taskkill //F //IM todo-bufan.exe` 再编 |
 | 编译中途 rustc 崩溃（内存访问违规） | 并行度太高 | 确认带了 `-j 2` |
 | winget 卡在下载 | 微软 CDN 慢 | 换路线 B，或换网络后重跑（会续传） |
 | 屏幕变暗但谁都点不动 | 残留 `consent.exe` 占住安全桌面 | 见 6.4 |
 
 ## 10. 装完之后要做的事
 
-1. 标准 release 重新出包，替换 `outputs/dida-gpui.exe`；
+1. 标准 release 重新出包，替换 `outputs/todo-bufan.exe`；
 2. 用真实数据跑一次冒烟（照例先备份数据文件）；
 3. 把 README 里那一节从「没有 SDK 怎么办」改成「本机已装，变通方案留给别的机器」；
 4. 补一条 `chore(build)` 提交。

@@ -9,7 +9,7 @@ use gpui_kit::{Hsla, rgb, rgba};
 /// 界面字体：Windows 上使用微软雅黑。
 pub const UI_FONT: &str = "Microsoft YaHei UI";
 
-/// 品牌蓝（对齐滴答清单主色）。
+/// 品牌蓝。
 pub const BRAND: u32 = 0x4A7BF7;
 /// 品牌蓝悬停态。
 pub const BRAND_HOVER: u32 = 0x3D6BE8;

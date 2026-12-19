@@ -407,7 +407,7 @@ pub fn group_of(t: &Todo, now: i64) -> Group {
     }
 }
 
-/// 把时间戳格式化成「今天 10:00」这类贴近滴答清单的写法。
+/// 把时间戳格式化成「今天 10:00」这类口语化相对日期写法。
 pub fn due_label(ts: i64, now: i64) -> String {
     let Some(dt) = DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&Local)) else {
         return String::new();

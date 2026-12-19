@@ -1,6 +1,6 @@
-# Todo不烦（dida-gpui）
+# Todo不烦（ToDo-BuFan）
 
-用 Rust + GPUI 构建的四栏待办应用。包名与工程目录沿用 `dida-gpui`，应用显示名为 **Todo不烦**。
+用 Rust + GPUI 构建的四栏待办应用。包名 / 二进制名 / 工程目录统一为 `todo-bufan`，应用显示名为 **Todo不烦**。
 
 ## 界面结构
 
@@ -197,11 +197,14 @@ cd testkit && cargo test --release bench_scale -- --ignored --nocapture
 - macOS：`~/Library/Application Support/todo-bufan/todos.json`
 - Linux：`~/.config/todo-bufan/todos.json`
 
-> 改名前的数据目录是 `dida-gpui`。启动时如果新目录里还没有数据，会自动把旧目录里的
-> `todos.json` 与 `files/` 附件目录整体搬过来；新目录已有数据时不会覆盖。
+> 最早的数据目录叫 `dida-gpui`（那是本项目改名前的工程名）。启动时如果新目录里还没有
+> 数据，会自动把旧目录里的 `todos.json` 与 `files/` 附件目录整体搬过来；新目录已有数据时
+> 不会覆盖。这个旧名字在代码里是 `LEGACY_APP_DIR`，**不能跟着一起改**——
+> 它指向用户磁盘上真实存在的路径，改了老数据就再也找不回来。
 
-数据格式为 v3 对象结构（`lists` / `tags` / `todos` / `next_attachment_id`）。
-v1 的裸任务数组与 v2 对象都会自动识别并迁移，旧任务归入收集箱，优先级、标签、时间都不丢。
+数据格式为 v5 对象结构（`lists` / `tags` / `todos` / `next_attachment_id`，
+任务上另有 `owner` 与 `hand_log`）。v1 的裸任务数组与 v2 / v3 / v4 对象都会自动识别并
+迁移，旧任务归入收集箱，优先级、标签、时间都不丢。
 
 附件实体存放在数据文件同级的 `files/` 目录下，按附件 ID 分目录：
 
@@ -239,7 +242,7 @@ v1 的裸任务数组与 v2 对象都会自动识别并迁移，旧任务归入�
 需要 Rust 工具链（rustup）。GPUI 生态目前是 pre-1.0，依赖已锁定在验证过的组合：`gpui-kit 0.7.3` + `gpui-apple-hig`(git main)。
 
 ```bash
-cd dida-gpui
+cd todo-bufan
 cargo run              # 本机运行
 cargo test             # 运行单元测试
 cargo build --release  # release 构建

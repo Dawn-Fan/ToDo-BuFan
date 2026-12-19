@@ -32,9 +32,17 @@ const HEAD_H: f32 = HEAD_TOP + HEAD_BOT;
 
 pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
     let zoom = Zoom::from_u8(app.gantt_zoom);
-    let timeline = Timeline::new(app.gantt_anchor_date(), zoom, app.gantt_avail_w);
     // 甘特图不跟随左侧导航，改用自带筛选器（需求 GANTT-16 起）
     let filtered = app.gantt_todos();
+    // 月档列宽按内容自适应。取 **filtered** 而不是全量：
+    // 「只看某人」时列宽不该还被别人那条长标题撑开，否则范围收窄看着像没生效。
+    let titles: Vec<&str> = if zoom == Zoom::Month {
+        filtered.iter().map(|t| t.title.as_str()).collect()
+    } else {
+        Vec::new()
+    };
+    let timeline =
+        Timeline::new_with_titles(app.gantt_anchor_date(), zoom, app.gantt_avail_w, &titles);
     let bars = build_bars(&filtered, &timeline);
     let total_dated = filtered.iter().filter(|t| t.due_at.is_some()).count();
     let any_dated_at_all = app.data.todos.iter().filter(|t| t.due_at.is_some()).count();
@@ -748,7 +756,9 @@ fn bar_element(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(truncate(&b.title, 18)),
+                        // 截断长度和月档列宽估算必须同一个值，否则「按最长标题定宽」
+                        // 算的是整条、画的是截断后，两边对不上
+                        .child(truncate(&b.title, crate::gantt::BAR_TITLE_CHARS)),
                 ),
         )
 }
