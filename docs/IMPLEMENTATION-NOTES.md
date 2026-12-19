@@ -620,6 +620,43 @@ AppData::default()                 // 解析失败时静默给空数据
 
 ---
 
+### 4.34 沙箱里跑不动 cargo：不是项目坏了，是删除门禁挡住了构建缓存
+
+补测这一轮时，`cargo test` 在沙箱里连续三种失败，每次都像「环境坏了」：
+
+1. `cargo: command not found` → 便携工具链的 PATH 没导对；
+2. `failed to stat 'C:/Users/40423/.gitconfig'` → 沙箱读不到用户主目录，
+   把 `HOME` 指到一个可写目录并放一份最小 `.gitconfig` 就过了；
+3. `--offline` 说 `can't checkout ... you are in the offline mode`，
+   联网又报 `客户端证书中未提供任何凭据`（Schannel 拿不到凭据）→ 沙箱出网受限；
+4. 最隐蔽的一条：真正开始编译时，提交门禁里的 cargo 被
+   `SANDBOX_SAFE_DELETE_NOT_COMPLETED` 拦下，目标是
+   `.../build/testkit/<hash>/fingerprint/output-test-lib-testkit`。
+
+第 4 条值得单独记：cargo 每次重跑 build script 都会先删掉旧的 fingerprint 文件再写新的，
+这是它的正常记账，不是清理用户数据。而本仓库的删除策略会拦下沙箱里的 `DeleteFileW`。
+换个全新的 `CARGO_TARGET_DIR` **也一样**——因为这不是「残留文件要清」，是构建本身的固定动作。
+
+结论与做法：
+
+- **编译、测试、打包这类命令一律走本机执行**（`sandbox_permissions=require_escalated`），
+  不要在沙箱里反复换 flag 试。判定标准很干净：一旦报 `SAFE_DELETE_NOT_COMPLETED`
+  且目标是 `target/` 里的东西，就是通道问题，不是代码问题。
+- 本机执行时**必须显式带 `+stable-x86_64-pc-windows-gnu` 和
+  `--target x86_64-pc-windows-gnu`**。漏掉就会掉进 msvc host 工具链，
+  然后撞上 mingw 的 `link.exe`（那是个建硬链接的工具，不是链接器），
+  报出一串 `link: extra operand` 的假象。
+- 拼 PATH 时用 `...;$PATH`，别整体覆盖——覆盖掉 `/usr/bin` 之后连 `tail` 都没有。
+
+另外包体积变小了：本次 exe 36,145,311 字节、zip 11,284,620 字节，
+而上一版 release 资产是 15.03 MB。本轮改动只是布局与测试，撑不起这个差值，
+我也没有确认旧包 exe 的确切体积，**所以不下结论**。
+能确认的是构建日志首行的 `debug_assertions=[]`（不是变通构建）、
+`Finished release profile in 13m 22s`，以及 GitHub 回读的 `digest`
+`sha256:3b28953a…0c5a` 与本地一致。
+
+---
+
 ## 5. 附件模块的实现要点
 
 ### 5.1 为什么复制而不是引用
@@ -756,3 +793,6 @@ git config core.hooksPath .githooks
     默认 fixture 只有 1~3 条时，「挤不下 / 按钮被顶出屏幕」永远测不到（§4.33）
 21. 布局选择（均分 vs 换行 vs 滚动）依据的是「条目数有没有上限」，
     还是「和旁边那行长得不一样」？后者是错的判断标准
+22. 构建命令报「删不掉 target 里的文件」时，先确认是不是执行通道的问题，
+    而不是去改项目——cargo 每次重跑 build script 都要删旧 fingerprint，
+    这是它的正常记账（§4.34）
