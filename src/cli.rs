@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! --view=tasks|calendar|gantt|stats   启动后直接进入指定视图
-//! --nav=all|today|overdue|next7|inbox|done|list:<id>|tag:<名称>
+//! --nav=all|today|overdue|awaiting|next7|inbox|done|list:<id>|tag:<名称>
 //! --data=<路径>                改用指定的数据文件（不写则用默认位置）
 //! --dark                       以深色主题启动
 //! --help, -h                   显示用法
@@ -117,7 +117,7 @@ pub const USAGE: &str = "\
 用法：dida-gpui [参数]
 
   --view=tasks|calendar|gantt|stats  启动后直接进入指定视图
-  --nav=<导航>                all | today | overdue | next7 | inbox | done | list:<ID> | tag:<名称>
+  --nav=<导航>                all | today | overdue | awaiting | next7 | inbox | done | list:<ID> | tag:<名称>
   --zoom=day|week|month       甘特图缩放档位（配合 --view=gantt 使用）
   --date=<日期>               甘特图窗口锚点，支持 2027-01-05 或「下周一」这类写法
   --show-completed            甘特图显示已完成任务（默认隐藏）

@@ -411,6 +411,120 @@ fn nav_arrow(
         )
 }
 
+/// 交接操作按钮的动作类型。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandAction {
+    Report,
+    Accept,
+    Reject,
+    Assign,
+    Chase,
+}
+
+/// 负责人候选芯片。
+fn owner_chip(
+    idx: usize,
+    name: &str,
+    active: bool,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+    todo_id: u64,
+    value: String,
+) -> impl IntoElement {
+    let icon_is_mine = value.is_empty();
+    let chip_icon = if icon_is_mine {
+        IconName::UserRound
+    } else {
+        IconName::User
+    };
+    div()
+        .id(("detail_owner", idx))
+        .h(px(26.0))
+        .px(px(9.0))
+        .rounded(px(13.0))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .border_1()
+        .border_color(if active { pal.brand } else { pal.border })
+        .bg(if active { pal.brand_soft } else { rgba(0x00000000).into() })
+        .hover(|s| s.bg(pal.hover))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_todo_owner(todo_id, &value, cx);
+        }))
+        .child(
+            svg()
+                .path(chip_icon.path())
+                .size(px(12.0))
+                .text_color(if active { pal.brand } else { pal.text_quaternary }),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(if active { pal.brand } else { pal.text_secondary })
+                .child(truncate(name, 8)),
+        )
+}
+
+/// 球在谁手上的标记。
+fn state_badge(state: crate::hand::HandState, pal: &Palette) -> impl IntoElement {
+    let (fg, bg) = match state {
+        crate::hand::HandState::Mine => (pal.text_tertiary, pal.chip_bg),
+        crate::hand::HandState::Waiting => (pal.brand, pal.brand_soft),
+        // 等我验收用警示色：这是欠在我自己的事，最容易烂尾
+        crate::hand::HandState::AwaitingMe => (pal.danger, pal.danger_soft),
+        crate::hand::HandState::Done => (pal.success, pal.chip_bg),
+    };
+    div()
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded(px(11.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .bg(bg)
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(state.label())
+}
+
+/// 交接动作按钮。
+fn action_btn(
+    id: &'static str,
+    label: &'static str,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+    todo_id: u64,
+    action: HandAction,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(26.0))
+        .px(px(9.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .border_1()
+        .border_color(pal.border)
+        .hover(|s| s.bg(pal.hover))
+        .text_size(px(11.5))
+        .text_color(pal.text_secondary)
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            let note = String::new();
+            match action {
+                HandAction::Report => this.log_hand_report(todo_id, note, cx),
+                HandAction::Accept => this.set_todo_done(todo_id, true, cx),
+                HandAction::Reject => this.reject_hand(todo_id, note, 2, cx),
+                HandAction::Assign => this.copy_assign_text(todo_id, cx),
+                HandAction::Chase => this.copy_chase_text(todo_id, cx),
+            }
+        }))
+        .child(label)
+}
+
 /// 快捷时间按钮：把截止时间设为「今天/明天/下周」的 18:00，开始时间提前一小时。
 fn quick_time_btn(
     id: &'static str,
@@ -492,6 +606,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let subtasks = todo.subtasks.clone();
     let start = todo.start_at;
     let due = todo.due_at;
+    let owner = todo.owner.clone();
     let now = app.now;
 
     // ── 头部：状态 + 关闭 ──
@@ -704,6 +819,170 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                         .child(truncate(&lname, 10)),
                 ),
         );
+    }
+
+    // ── 负责人 / 交接 ──
+    // 用 flex_col 装三块：候选芯片 + 状态与操作 + 交接记录。
+    // 详情面板只有 340px 宽，横向排会挤成一团。
+    let mut owner_col = div().flex().flex_col().gap(px(6.0));
+
+    // 候选：我自己 + 已出现过的负责人（复用标签那套自动收集，不用先建花名册）
+    let mut owner_chips = div().flex().flex_wrap().gap(px(5.0));
+    let cur_owner = owner.clone();
+    owner_chips = owner_chips.child(owner_chip(
+        0,
+        "我自己",
+        cur_owner.is_empty(),
+        pal,
+        cx,
+        id,
+        String::new(),
+    ));
+    for (i, name) in app.data.distinct_owners().into_iter().enumerate() {
+        owner_chips = owner_chips.child(owner_chip(
+            i + 1,
+            &name.name,
+            cur_owner == name.name,
+            pal,
+            cx,
+            id,
+            name.name.clone(),
+        ));
+    }
+    owner_col = owner_col.child(owner_chips);
+
+    // 手输新名字
+    owner_col = owner_col.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().flex_1().min_w(px(0.0)).child(Input::new(&app.owner_input)))
+            .child(
+                div()
+                    .id("owner_apply")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(pal.brand_soft)
+                    .text_size(px(12.0))
+                    .text_color(pal.brand)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_owner_input(id, window, cx);
+                    }))
+                    .child("指派"),
+            ),
+    );
+
+    // 状态 + 操作
+    let state = crate::hand::hand_state(&owner, completed, &todo.hand_log);
+    let mut act_row = div().flex().flex_wrap().items_center().gap(px(5.0));
+    act_row = act_row.child(state_badge(state, pal));
+    match state {
+        crate::hand::HandState::Waiting => {
+            act_row = act_row.child(action_btn(
+                "hand_report",
+                "记录他做完了",
+                pal,
+                cx,
+                id,
+                HandAction::Report,
+            ));
+            act_row = act_row.child(action_btn(
+                "hand_chase",
+                "复制催办",
+                pal,
+                cx,
+                id,
+                HandAction::Chase,
+            ));
+        }
+        crate::hand::HandState::AwaitingMe => {
+            act_row = act_row.child(action_btn(
+                "hand_accept",
+                "验收通过",
+                pal,
+                cx,
+                id,
+                HandAction::Accept,
+            ));
+            act_row = act_row.child(action_btn(
+                "hand_reject",
+                "退回",
+                pal,
+                cx,
+                id,
+                HandAction::Reject,
+            ));
+        }
+        crate::hand::HandState::Mine => {
+            act_row = act_row.child(action_btn(
+                "hand_assign",
+                "复制指派话术",
+                pal,
+                cx,
+                id,
+                HandAction::Assign,
+            ));
+        }
+        crate::hand::HandState::Done => {}
+    }
+    if state != crate::hand::HandState::Mine && !matches!(state, crate::hand::HandState::Done) {
+        act_row = act_row.child(action_btn(
+            "hand_assign_copy",
+            "复制指派话术",
+            pal,
+            cx,
+            id,
+            HandAction::Assign,
+        ));
+    }
+    owner_col = owner_col.child(act_row);
+
+    // 交接记录：最近几条，看得出转手几次、上次说了什么
+    if !todo.hand_log.is_empty() {
+        let mut log = div().flex().flex_col().gap(px(2.0));
+        for (i, ev) in todo.hand_log.iter().rev().take(3).enumerate() {
+            let when = due_label(ev.at, now);
+            let body = if ev.note.trim().is_empty() {
+                ev.kind.label().to_string()
+            } else {
+                format!("{} · {}", ev.kind.label(), truncate(&ev.note, 16))
+            };
+            log = log.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .flex_none()
+                            .text_color(pal.text_quaternary)
+                            .child(when),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(10.5))
+                            .text_color(if i == 0 {
+                                pal.text_secondary
+                            } else {
+                                pal.text_quaternary
+                            })
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(body),
+                    ),
+            );
+        }
+        owner_col = owner_col.child(log);
     }
 
     // ── 前置任务 ──
@@ -1093,6 +1372,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .child(field("优先级", pal, prio_row))
                 // 清单
                 .child(field("所属清单", pal, list_row))
+                // 负责人 / 交接
+                .child(field("负责人", pal, owner_col))
                 // 前置任务
                 .child(field("前置任务", pal, dep_row))
                 // 标签

@@ -15,6 +15,7 @@ mod cli;
 mod deps;
 mod files;
 mod gantt;
+mod hand;
 mod logic;
 mod model;
 mod nl_time;
@@ -108,6 +109,8 @@ pub struct TodoApp {
     pub dep_input: Entity<InputState>,
     /// 时间浮层里的自然语言输入框
     pub time_input: Entity<InputState>,
+    /// 详情面板里的负责人输入框
+    pub owner_input: Entity<InputState>,
     /// 时间浮层当前展示的月份。`None` 表示跟随该任务的截止时间。
     pub time_pop_month: Option<NaiveDate>,
     /// 新建任务时选中的优先级
@@ -174,6 +177,8 @@ impl TodoApp {
         let dep_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索前置任务"));
         let time_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("如：下周三下午3点 / 12月25日 09:30"));
+        let owner_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入负责人姓名后点指派"));
         let list_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("清单名称"));
         let gantt_jump_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("跳到：下周一 / 2027-01-05"));
@@ -255,6 +260,7 @@ impl TodoApp {
             tag_input,
             dep_input,
             time_input,
+            owner_input,
             time_pop_month: None,
             new_priority: Priority::None,
             add_expanded: false,
@@ -436,6 +442,180 @@ impl TodoApp {
         self.view_mode = mode;
         self.hint = None;
         self.reminder_open = false;
+        cx.notify();
+    }
+
+    /// 侧边栏点负责人：切换「只看这个人」的范围，再点一次取消。
+    ///
+    /// 和清单一样只允许这一个写入口（NAV-04 的延伸），否则又会漂出第二份状态。
+    /// 空字符串代表「我自己」这一档，不能当成「不限」。
+    pub fn toggle_owner_filter(&mut self, owner: Option<String>, cx: &mut Context<Self>) {
+        self.gantt_filter.owner = if self.gantt_filter.owner == owner {
+            None
+        } else {
+            owner
+        };
+        self.hint = None;
+        cx.notify();
+    }
+
+    pub fn clear_scope(&mut self, cx: &mut Context<Self>) {
+        if self.gantt_filter.is_scoped() {
+            self.gantt_filter.list_ids = Vec::new();
+            self.gantt_filter.owner = None;
+            self.nav = Nav::Smart(SmartList::All);
+            cx.notify();
+        }
+    }
+
+    /// 提醒中心面板是否展开
+    /// 显式设完成状态（验收通过走这里，而不是 toggle——toggle 会把已完成的又打开）。
+    pub fn set_todo_done(&mut self, id: u64, done: bool, cx: &mut Context<Self>) {
+        let now = Local::now().timestamp();
+        let Some(t) = self.data.todo_by_id_mut(id) else {
+            return;
+        };
+        t.completed = done;
+        t.completed_at = if done { Some(now) } else { None };
+        self.touch_now();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 把负责人输入框里的名字应用上去，并清空输入框。
+    pub fn apply_owner_input(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.owner_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.set_todo_owner(id, &name, cx);
+        self.owner_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.hint = Some(format!("已指派给「{name}」").into());
+        cx.notify();
+    }
+
+    // ── 交接 / 委派 ───────────────────────────────────────
+
+    /// 把任务派给某人（或收回到自己手上）。会追加一条交接事件。
+    pub fn set_todo_owner(&mut self, id: u64, owner: &str, cx: &mut Context<Self>) {
+        let now = Local::now().timestamp();
+        let owner = owner.trim().to_string();
+        let Some(t) = self.data.todo_by_id_mut(id) else {
+            return;
+        };
+        let changed = t.owner != owner;
+        t.owner = owner.clone();
+        if changed {
+            let kind = if owner.is_empty() {
+                // 收回自己手上不算「派出去」，但也不能什么都不留，
+                // 否则日志里看不到这件事什么时候回到我这
+                hand::HandKind::Rejected
+            } else {
+                hand::HandKind::Handed
+            };
+            hand::push_event(
+                &mut t.hand_log,
+                hand::HandEvent { at: now, kind, note: owner.clone() },
+            );
+        }
+        self.touch_now();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 记录对方反馈（做完了）→ 球转到我这边，进「等我验收」。
+    pub fn log_hand_report(&mut self, id: u64, note: String, cx: &mut Context<Self>) {
+        let now = Local::now().timestamp();
+        let Some(t) = self.data.todo_by_id_mut(id) else {
+            return;
+        };
+        hand::push_event(
+            &mut t.hand_log,
+            hand::HandEvent { at: now, kind: hand::HandKind::Reported, note },
+        );
+        self.touch_now();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 验收不通过 → 退回给对方，同时把完成状态清掉并顺延截止（不然它一直挂着逾期）。
+    /// `extra_days` 是给对方的宽限天数。
+    pub fn reject_hand(&mut self, id: u64, note: String, extra_days: i64, cx: &mut Context<Self>) {
+        let now = Local::now().timestamp();
+        let Some(t) = self.data.todo_by_id_mut(id) else {
+            return;
+        };
+        hand::push_event(
+            &mut t.hand_log,
+            hand::HandEvent { at: now, kind: hand::HandKind::Rejected, note },
+        );
+        t.completed = false;
+        t.completed_at = None;
+        if let Some(due) = t.due_at {
+            t.due_at = Some(due + extra_days.max(0) * 86_400);
+        }
+        self.touch_now();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 当前负责人候选：已出现过的 + 任务上正在用的，去重后按使用频次排序。
+    pub fn owner_candidates(&self, query: &str) -> Vec<String> {
+        let q = query.trim().to_lowercase();
+        self.data
+            .distinct_owners()
+            .into_iter()
+            .map(|o| o.name)
+            .filter(|n| q.is_empty() || n.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    /// 生成并复制「指派话术」，粘到微信 / 钉钉就能发。
+    pub fn copy_assign_text(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(t) = self.data.todo_by_id(id) else {
+            return;
+        };
+        if t.owner.trim().is_empty() {
+            self.hint = Some("先填负责人再复制指派话术".into());
+            cx.notify();
+            return;
+        }
+        let text = hand::assign_text(
+            &t.title,
+            t.owner.trim(),
+            &t.due_at.map(|d| due_label(d, self.now)).unwrap_or_default(),
+            &t.notes,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.hint = Some(format!("已复制指派话术，可直接发给「{}」", t.owner.trim()).into());
+        cx.notify();
+    }
+
+    /// 生成并复制「催办话术」。
+    pub fn copy_chase_text(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(t) = self.data.todo_by_id(id) else {
+            return;
+        };
+        if t.owner.trim().is_empty() {
+            self.hint = Some("这条任务还没有负责人，没什么可催的".into());
+            cx.notify();
+            return;
+        }
+        let now_ts = Local::now().timestamp();
+        let waited = t
+            .hand_log
+            .last()
+            .map(|e| (now_ts - e.at) / 86_400)
+            .unwrap_or(0);
+        let text = hand::chase_text(
+            &t.title,
+            t.owner.trim(),
+            &t.due_at.map(|d| due_label(d, self.now)).unwrap_or_default(),
+            waited,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.hint = Some(format!("已复制催办话术，可发给「{}」", t.owner.trim()).into());
         cx.notify();
     }
 

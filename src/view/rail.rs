@@ -171,6 +171,9 @@ pub fn reminder_row(
                 .rounded_full()
                 .bg(match r.kind {
                     logic::ReminderKind::Overdue => pal.danger,
+                    logic::ReminderKind::AwaitingMe => pal.brand,
+                    // 该催了用橙色：还没到「已经逾期」的红，但需要我动一下
+                    logic::ReminderKind::Chase => rgb(crate::view::palette::FLAG_MEDIUM).into(),
                     logic::ReminderKind::Today => pal.brand,
                     logic::ReminderKind::Upcoming => pal.text_quaternary,
                 }),
@@ -184,7 +187,12 @@ pub fn reminder_row(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .child(truncate(&title, 14)),
+                // 带上负责人，否则「该催了」列出一堆任务却不知道催谁
+                .child(if r.owner.is_empty() {
+                    truncate(&title, 14)
+                } else {
+                    format!("{} · {}", truncate(&title, 10), truncate(&r.owner, 5))
+                }),
         )
         .child(
             div()

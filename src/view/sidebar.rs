@@ -620,6 +620,55 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         col = col.child(tag_section);
     }
 
+    // ── 负责人 ──
+    // 只在真的派活给别人时才出现，纯个人使用不会平白多出一段空列表。
+    let owners = app.data.distinct_owners();
+    if !owners.is_empty() {
+        col = col.child(section_label("负责人", pal));
+        let mut owner_section = div().flex().flex_col().gap(px(1.0)).px(px(8.0));
+        let my_active = app.gantt_filter.owner.as_deref() == Some("");
+        owner_section = owner_section.child(nav_row(
+            ("owner", 0usize),
+            IconName::UserRound,
+            pal.text_secondary,
+            "我自己".to_string(),
+            app.data.my_open_count(),
+            RowState { active: my_active, danger_count: false, muted: false, tip: Some("只看我自己手上的事") },
+            pal,
+            cx,
+            |this, _, cx| this.toggle_owner_filter(Some(String::new()), cx),
+        ));
+        for (i, o) in owners.iter().enumerate() {
+            let name = o.name.clone();
+            let active = app.gantt_filter.owner.as_deref() == Some(name.as_str());
+            let click_name = name.clone();
+            owner_section = owner_section.child(nav_row(
+                ("owner", i + 1),
+                IconName::User,
+                pal.text_secondary,
+                name.clone(),
+                o.open,
+                // 等我验收的数量用警示色：那是欠在我自己的事
+                RowState {
+                    active,
+                    danger_count: o.awaiting_me > 0,
+                    muted: false,
+                    tip: if o.awaiting_me > 0 {
+                        None
+                    } else {
+                        Some("只看这个人手上的事")
+                    },
+                },
+                pal,
+                cx,
+                move |this, _, cx| {
+                    this.toggle_owner_filter(Some(click_name.clone()), cx);
+                },
+            ));
+        }
+        col = col.child(owner_section);
+    }
+
     // 已归档清单
     let archived: Vec<_> = app.data.lists.iter().filter(|l| l.archived).collect();
     if !archived.is_empty() {

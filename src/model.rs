@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use crate::files::Attachment;
 
 /// 当前数据格式版本号。
-pub const DATA_VERSION: u32 = 4;
+pub const DATA_VERSION: u32 = 5;
 
 /// 收集箱清单的固定 ID：迁移旧数据时所有任务都归入这里。
 pub const INBOX_LIST_ID: u64 = 1;
@@ -143,6 +143,18 @@ impl TaskList {
     }
 }
 
+/// 一个负责人的负荷统计。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerStat {
+    pub name: String,
+    /// 未完成
+    pub open: usize,
+    /// 反馈完了等我验收
+    pub awaiting_me: usize,
+    /// 含已完成
+    pub total: usize,
+}
+
 /// 标签定义：标签本身是自由文本，这里额外记录它的颜色。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TagDef {
@@ -203,6 +215,16 @@ pub struct Todo {
     /// 完成时间（Unix 时间戳秒）；未完成时为 None
     #[serde(default)]
     pub completed_at: Option<i64>,
+    /// 负责人（自由文本，空 = 我自己做）。
+    ///
+    /// 和标签一样是自由文本：不用先建花名册，输过一次就进候选。
+    #[serde(default)]
+    pub owner: String,
+    /// 交接事件日志（指派 / 反馈 / 退回），最后一条即当前状态。
+    ///
+    /// 状态不单独存字段，一律由 [`crate::hand::hand_state`] 推导。
+    #[serde(default)]
+    pub hand_log: Vec<crate::hand::HandEvent>,
 }
 
 fn default_list_id() -> u64 {
@@ -232,6 +254,8 @@ impl Todo {
             deps: Vec::new(),
             created_at: Local::now().timestamp(),
             completed_at: None,
+            owner: String::new(),
+            hand_log: Vec::new(),
         }
     }
 
@@ -433,6 +457,90 @@ impl AppData {
             .iter()
             .filter(|t| !t.completed && t.tags.iter().any(|x| x == tag))
             .count()
+    }
+
+    /// 从任务上收集出现过的负责人，按未完成任务数降序、同名合并。
+    ///
+    /// 和标签一样是「自动收集」：不用先建花名册，派过一次就进候选。
+    /// 空 owner 不在这里出现——那是「我自己」，由侧边栏单独一项承载。
+    pub fn distinct_owners(&self) -> Vec<OwnerStat> {
+        use std::collections::HashMap;
+        let mut map: HashMap<String, OwnerStat> = HashMap::new();
+        for t in &self.todos {
+            let name = t.owner.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let e = map.entry(name.to_string()).or_insert(OwnerStat {
+                name: name.to_string(),
+                open: 0,
+                awaiting_me: 0,
+                total: 0,
+            });
+            e.total += 1;
+            if !t.completed {
+                e.open += 1;
+            }
+            if crate::hand::hand_state(&t.owner, t.completed, &t.hand_log)
+                == crate::hand::HandState::AwaitingMe
+            {
+                e.awaiting_me += 1;
+            }
+        }
+        let mut out: Vec<OwnerStat> = map.into_values().collect();
+        // 未完成的多的排前面，同样多时按名字稳定排序，避免每次启动顺序跳动
+        out.sort_by(|a, b| {
+            b.open
+                .cmp(&a.open)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        out
+    }
+
+    /// 我自己手上（owner 为空）的未完成任务数。
+    pub fn my_open_count(&self) -> usize {
+        self.todos
+            .iter()
+            .filter(|t| t.owner.trim().is_empty() && !t.completed)
+            .count()
+    }
+
+    /// 重命名负责人：把所有任务上的旧名字换成新名字。
+    ///
+    /// 自由文本负责人一定会遇到打错字的情况，没有改名入口就只能手动逐条改。
+    pub fn rename_owner(&mut self, from: &str, to: &str) {
+        let to = to.trim();
+        if to.is_empty() || from == to {
+            return;
+        }
+        for t in &mut self.todos {
+            if t.owner.trim() == from {
+                t.owner = to.to_string();
+            }
+        }
+    }
+
+    /// 把某个负责人的任务全部转给另一个人；`to` 为空表示收回到自己手上。
+    pub fn reassign_owner(&mut self, from: &str, to: &str, now: i64) -> usize {
+        let mut moved = 0;
+        for t in &mut self.todos {
+            if t.owner.trim() != from {
+                continue;
+            }
+            t.owner = to.trim().to_string();
+            moved += 1;
+            if !to.trim().is_empty() {
+                crate::hand::push_event(
+                    &mut t.hand_log,
+                    crate::hand::HandEvent {
+                        at: now,
+                        kind: crate::hand::HandKind::Handed,
+                        note: to.trim().to_string(),
+                    },
+                );
+            }
+        }
+        moved
     }
 
     /// 重命名标签，同时更新所有引用它的任务。
@@ -1562,6 +1670,116 @@ mod tests {
             .push(Todo::new(1, "季度复盘".into(), INBOX_LIST_ID, None, Priority::High));
         data.next_id = 2;
         data
+    }
+
+    #[test]
+    fn distinct_owners_aggregates_and_sorts_by_open_load() {
+        let mut data = AppData::default();
+        let mk = |id: u64, owner: &str, completed: bool| {
+            let mut t = Todo::new(id, format!("任务{id}"), INBOX_LIST_ID, None, Priority::None);
+            t.owner = owner.into();
+            t.completed = completed;
+            t
+        };
+        data.todos.push(mk(1, "张三", false));
+        data.todos.push(mk(2, "张三", false));
+        data.todos.push(mk(3, "李四", false));
+        data.todos.push(mk(4, "李四", true));
+        data.todos.push(mk(5, "", false));
+        data.todos.push(mk(6, "  王五  ", false));
+        data.next_id = 7;
+
+        let owners = data.distinct_owners();
+        let names: Vec<&str> = owners.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, vec!["张三", "李四", "王五"], "按未完成数降序，空白名不算");
+        assert_eq!(owners[0].open, 2);
+        assert_eq!(owners[0].total, 2);
+        assert_eq!(owners[1].total, 2, "已完成的也要计入总数，只算未完成");
+        assert_eq!(owners[1].open, 1);
+        assert_eq!(
+            owners[2].name, "王五",
+            "首尾空白要在收集时就抹掉，否则侧边栏会出现看起来一样的两项"
+        );
+        assert_eq!(data.my_open_count(), 1, "空 owner 就是我自己那一档");
+    }
+
+    #[test]
+    fn owner_tie_breaks_alphabetically_not_by_hash_order() {
+        // HashMap 迭代顺序不稳定，不加二级排序的话每次启动侧边栏顺序都会跳
+        let mut data = AppData::default();
+        for (i, name) in ["丙", "甲", "乙"].iter().enumerate() {
+            let mut t = Todo::new(
+                i as u64 + 1,
+                format!("任务{i}"),
+                INBOX_LIST_ID,
+                None,
+                Priority::None,
+            );
+            t.owner = name.to_string();
+            data.todos.push(t);
+        }
+        let once: Vec<String> = data.distinct_owners().into_iter().map(|o| o.name).collect();
+        // 字典序是 Unicode 码点序：丙 U+4E19 < 乙 U+4E59 < 甲 U+7532，
+        // 不是笔画或拼音序——这里要的就是「稳定」，不是「符合中文习惯」
+        assert_eq!(once, vec!["丙", "乙", "甲"]);
+    }
+
+    #[test]
+    fn awaiting_me_is_counted_separately() {
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "等他做完".into(), INBOX_LIST_ID, None, Priority::None);
+        t.owner = "张三".into();
+        t.hand_log.push(crate::hand::HandEvent {
+            at: 100,
+            kind: crate::hand::HandKind::Handed,
+            note: String::new(),
+        });
+        t.hand_log.push(crate::hand::HandEvent {
+            at: 200,
+            kind: crate::hand::HandKind::Reported,
+            note: "已交付".into(),
+        });
+        data.todos.push(t);
+        let s = &data.distinct_owners()[0];
+        assert_eq!(s.awaiting_me, 1, "球在我这边的数量要能单独看到");
+        assert_eq!(s.open, 1);
+    }
+
+    #[test]
+    fn rename_and_reassign_owner_update_every_task() {
+        let mut data = AppData::default();
+        for i in 0..3u64 {
+            let mut t = Todo::new(i + 1, format!("任务{i}"), INBOX_LIST_ID, None, Priority::None);
+            t.owner = "张三".into();
+            data.todos.push(t);
+        }
+        let mut other = Todo::new(9, "别人的".into(), INBOX_LIST_ID, None, Priority::None);
+        other.owner = "李四".into();
+        data.todos.push(other);
+
+        data.rename_owner("张三", "老张");
+        assert_eq!(data.todos.iter().filter(|t| t.owner == "老张").count(), 3);
+        assert_eq!(data.todos.iter().filter(|t| t.owner == "张三").count(), 0);
+        assert_eq!(data.todo_by_id(9).unwrap().owner, "李四", "不能误伤别人");
+
+        // 改名不能把空目标也写进去
+        data.rename_owner("老张", "  ");
+        assert_eq!(data.todos.iter().filter(|t| t.owner == "老张").count(), 3);
+
+        // 转派要留交接事件，否则「什么时候转给谁的」查不到
+        let moved = data.reassign_owner("李四", "王五", 5_000);
+        assert_eq!(moved, 1);
+        let t = data.todo_by_id(9).unwrap();
+        assert_eq!(t.owner, "王五");
+        assert_eq!(t.hand_log.len(), 1, "转派应记一条 Handed");
+        assert_eq!(t.hand_log[0].kind, crate::hand::HandKind::Handed);
+
+        // 收回自己手上时不记 Handed（那不是派出去）
+        let back = data.reassign_owner("王五", "", 6_000);
+        assert_eq!(back, 1);
+        let t = data.todo_by_id(9).unwrap();
+        assert!(t.owner.is_empty());
+        assert_eq!(t.hand_log.len(), 1, "收回不该再多记一条");
     }
 
     #[test]

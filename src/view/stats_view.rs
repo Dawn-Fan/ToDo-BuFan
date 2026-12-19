@@ -120,10 +120,10 @@ fn block_title(text: &'static str, pal: &Palette) -> impl IntoElement {
 
 pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl IntoElement {
     let now = app.now;
-    // 跟随侧边栏选中的清单（NAV-04），但保留已完成——否则完成率会被算成 100%。
+    // 跟随侧边栏范围（清单 + 负责人），但保留已完成——否则完成率会被算成 100%。
     // 这里刻意不用 gantt_todos()，那个默认还叠了「隐藏已完成」。
-    let scoped = crate::gantt::todos_in_selected_lists(&app.data.todos, &app.gantt_filter.list_ids);
-    let todos: Vec<&crate::model::Todo> = scoped;
+    let todos: Vec<&crate::model::Todo> =
+        crate::gantt::scoped_todos(&app.data.todos, &app.gantt_filter);
     let total = todos.len();
     let done = todos.iter().filter(|t| t.completed).count();
     let open = total - done;
@@ -134,25 +134,12 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
     } else {
         ((done as f64 / total as f64) * 100.0).round() as u8
     };
-    // 跟随侧边栏清单时要在标题里说明，否则数字变了用户不知道原因
-    let list_note = {
-        let ids = &app.gantt_filter.list_ids;
-        if ids.is_empty() {
-            None
-        } else if ids.len() > 1 {
-            Some(format!("· 已按 {}/{} 个清单统计", ids.len(), app.data.lists.len()))
-        } else {
-            Some(format!(
-                "· 只统计「{}」",
-                app.data
-                    .lists
-                    .iter()
-                    .find(|l| l.id == ids[0])
-                    .map(|l| l.name.clone())
-                    .unwrap_or_else(|| format!("清单 {}", ids[0]))
-            ))
-        }
-    };
+    // 收窄生效时必须在标题旁说明范围，否则数字变了没人知道为什么。
+    // 文案统一由 GanttFilter::scope_note 生成，日历那边用的是同一个函数。
+    let list_note = app
+        .gantt_filter
+        .scope_note(&app.data.lists)
+        .map(|s| format!("· 只统计 {s}"));
 
     let toolbar = div()
         .h(px(52.0))
@@ -371,6 +358,45 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
         ));
     }
 
+    // ── 按负责人：谁压了多少、谁在等我 ──
+    let owner_stats = app.data.distinct_owners();
+    let owner_block = if owner_stats.is_empty() {
+        None
+    } else {
+        let max_open = owner_stats.iter().map(|o| o.open).max().unwrap_or(1).max(1);
+        let mut block = div()
+            .w_full()
+            .p(px(16.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(block_title("按负责人", pal));
+        for (i, o) in owner_stats.iter().enumerate() {
+            block = block.child(bar_row(
+                ("own", i),
+                truncate(&o.name, 8),
+                pal.brand,
+                o.open,
+                max_open,
+                pal,
+            ));
+            // 把「等我验收」单独标出来：那一格压的是我自己，最容易漏
+            if o.awaiting_me > 0 {
+                block = block.child(
+                    div()
+                        .pl(px(10.0))
+                        .text_size(px(11.0))
+                        .text_color(pal.danger)
+                        .child(format!("其中 {} 项等我验收", o.awaiting_me)),
+                );
+            }
+        }
+        Some(block)
+    };
+
     div()
         .flex_1()
         .min_h(px(0.0))
@@ -399,7 +425,8 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
                         .child(group_block)
                         .child(prio_block),
                 )
-                .child(list_block),
+                .child(list_block)
+                .when_some(owner_block, |d, b| d.child(b)),
         )
         .into_any_element()
 }

@@ -1,20 +1,9 @@
 //! 复现「输入任务就闪退」的最小测试：验证 add_todo 路径上的时间解析是否安全。
 //!
-//! 这里重复声明了一遍模块，因为集成测试是独立的 crate，看不到 lib 的模块树。
+//! 模块直接取自 testkit 这个 lib crate——早先这里把 `#[path]` 树又抄了一遍，
+//! 结果主工程加一个模块就得记得来改这里，否则整个集成测试编译失败。
 
-#[path = "../../src/deps.rs"]
-pub mod deps;
-
-#[path = "../../src/files.rs"]
-pub mod files;
-
-#[path = "../../src/model.rs"]
-pub mod model;
-
-#[path = "../../src/nl_time.rs"]
-pub mod nl_time;
-
-use nl_time::parse_natural;
+use testkit::nl_time::parse_natural;
 
 #[test]
 fn title_parsing_never_panics_on_realistic_inputs() {
