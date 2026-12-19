@@ -232,6 +232,54 @@ impl ReminderKind {
 /// 派出去超过这么多天没回音就算「该催」。
 pub const CHASE_GRACE_DAYS: i64 = 3;
 
+/// 从别的视图跳回任务列表看某个任务时，需要动哪些状态才能让它真的可见。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpPlan {
+    /// 跳过去之后导航放在哪。
+    pub nav: Nav,
+    /// 是否要清掉「只看某人」的范围。
+    pub clear_owner: bool,
+    /// 给用户看的说明：替他改了什么。空表示什么都没动。
+    pub reasons: Vec<&'static str>,
+}
+
+/// 某个导航会不会显示这个任务。**这是唯一的判定实现**——
+/// 任务列表取数（`TodoApp::nav_matches`）和跳转前的可见性预判都走它。
+///
+/// 之前跳转逻辑自己写了一份，漏了「清单 / 标签导航也过滤已完成」，
+/// 结果已完成的任务明明「在」那个清单里却根本不显示，跳过去还是看不见。
+/// 两处一份定义就是这个下场（NOTES §4.20）。
+pub fn nav_shows(nav: &Nav, t: &Todo, now: i64) -> bool {
+    match nav {
+        Nav::Smart(s) => s.matches(t, now),
+        Nav::List(id) => t.list_id == *id && !t.completed,
+        Nav::Tag(name) => !t.completed && t.tags.iter().any(|x| x == name),
+    }
+}
+
+/// 计算跳转方案：能不动就不动，实在挡住才动，动过的全部记下来给用户看。
+pub fn plan_jump_to_todo(current_nav: &Nav, owner: Option<&str>, t: &Todo, now: i64) -> JumpPlan {
+    let mut reasons = Vec::new();
+    let nav = if nav_shows(current_nav, t, now) {
+        current_nav.clone()
+    } else if t.completed {
+        reasons.push("该任务已完成，已切到「已完成」");
+        Nav::Smart(SmartList::Done)
+    } else {
+        reasons.push("该任务不在当前清单里，已切到「所有」");
+        Nav::Smart(SmartList::All)
+    };
+    let clear_owner = owner.is_some_and(|want| !crate::model::owner_matches(&t.owner, Some(want)));
+    if clear_owner {
+        reasons.push("已取消「只看某人」的范围");
+    }
+    JumpPlan {
+        nav,
+        clear_owner,
+        reasons,
+    }
+}
+
 /// 提醒中心里的一条。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reminder {
@@ -463,6 +511,83 @@ mod tests {
         let mut t = Todo::new(id, format!("任务{id}"), INBOX_LIST_ID, due, Priority::None);
         t.completed = completed;
         t
+    }
+
+    #[test]
+    fn jump_keeps_nav_when_task_is_already_visible() {
+        let now = ts("2026-12-19 10:00");
+        let t = todo(1, Some(ts("2026-12-19 18:00")), false);
+        let plan = plan_jump_to_todo(&Nav::Smart(SmartList::Today), None, &t, now);
+        assert_eq!(plan.nav, Nav::Smart(SmartList::Today), "本来就可见就别动导航");
+        assert!(!plan.clear_owner);
+        assert!(plan.reasons.is_empty(), "没动就不该有说明");
+    }
+
+    #[test]
+    fn jump_to_completed_task_goes_to_done_list_not_all() {
+        // 关键陷阱：`所有` 也过滤已完成，落到「所有」等于跳过去还是看不见
+        let now = ts("2026-12-19 10:00");
+        let t = todo(2, Some(ts("2026-12-19 18:00")), true);
+        let plan = plan_jump_to_todo(&Nav::Smart(SmartList::Today), None, &t, now);
+        assert_eq!(plan.nav, Nav::Smart(SmartList::Done));
+        assert_eq!(plan.reasons.len(), 1, "要告诉用户切到哪了");
+    }
+
+    #[test]
+    fn jump_from_list_nav_to_other_list_falls_back_to_all() {
+        let now = ts("2026-12-19 10:00");
+        let t = todo(3, None, false); // 在收集箱
+        let plan = plan_jump_to_todo(&Nav::List(9), None, &t, now);
+        assert_eq!(plan.nav, Nav::Smart(SmartList::All));
+        // 未完成任务不该被丢进「已完成」
+        assert_ne!(plan.nav, Nav::Smart(SmartList::Done));
+    }
+
+    #[test]
+    fn nav_shows_matches_the_list_view_filter() {
+        // 清单 / 标签导航会过滤已完成；跳转预判必须知道这件事，
+        // 否则会以为「任务在这个清单里」而跳过去，结果列表是空的
+        let now = ts("2026-12-19 10:00");
+        let mut done = todo(9, None, true);
+        done.list_id = 7;
+        done.tags.push("汇报".into());
+
+        assert!(
+            !nav_shows(&Nav::List(7), &done, now),
+            "已完成的任务不在清单导航里显示"
+        );
+        assert!(
+            !nav_shows(&Nav::Tag("汇报".into()), &done, now),
+            "已完成的任务不在标签导航里显示"
+        );
+
+        let plan = plan_jump_to_todo(&Nav::List(7), None, &done, now);
+        assert_eq!(
+            plan.nav,
+            Nav::Smart(SmartList::Done),
+            "从清单导航点已完成任务，应落到「已完成」而不是留在原清单"
+        );
+    }
+
+    #[test]
+    fn jump_clears_owner_only_when_it_blocks() {
+        let now = ts("2026-12-19 10:00");
+        let mut zhang = todo(4, None, false);
+        zhang.owner = "张三".into();
+
+        let blocked = plan_jump_to_todo(&Nav::Smart(SmartList::All), Some("李四"), &zhang, now);
+        assert!(blocked.clear_owner, "范围指向别人时必须清掉");
+        assert!(blocked.reasons.iter().any(|r| r.contains("只看某人")));
+
+        let same = plan_jump_to_todo(&Nav::Smart(SmartList::All), Some("张三"), &zhang, now);
+        assert!(!same.clear_owner, "范围正好是这个人就别动");
+
+        // 「我自己」这一档（空串）同样算范围：有负责人的任务被挡住时要清
+        let mine = plan_jump_to_todo(&Nav::Smart(SmartList::All), Some(""), &zhang, now);
+        assert!(mine.clear_owner, "空串是「我自己」，不是「不限」");
+
+        let none = plan_jump_to_todo(&Nav::Smart(SmartList::All), None, &zhang, now);
+        assert!(!none.clear_owner);
     }
 
     #[test]

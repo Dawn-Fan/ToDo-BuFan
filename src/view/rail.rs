@@ -160,8 +160,9 @@ pub fn reminder_row(
         .hover(|s| s.bg(pal.hover))
         .on_click(move |_, window, cx| {
             app.update(cx, |this, cx| {
-                this.set_view_mode(crate::ViewMode::Tasks, cx);
-                this.select_todo(Some(id), window, cx);
+                // 统一走 focus_todo：它会顺带切视图、解掉挡住该任务的导航与范围，
+                // 并把「替你改了什么」写进提示条
+                this.focus_todo(id, window, cx);
             });
         })
         .child(

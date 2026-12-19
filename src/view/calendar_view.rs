@@ -156,11 +156,11 @@ fn cell_task(
         .gap(px(3.0))
         .cursor_pointer()
         .hover(|s| s.bg(pal.hover))
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             app.update(cx, |this, cx| {
-                this.selected = Some(id);
-                this.hint = None;
-                cx.notify();
+                // 之前这里直接写 this.selected，既没同步上一个任务的备注，
+                // 也没切到任务列表——而详情面板只在任务列表渲染，等于点了没反应
+                this.focus_todo(id, window, cx);
             });
         })
         .child(

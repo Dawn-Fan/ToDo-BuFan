@@ -352,11 +352,9 @@ impl TodoApp {
     }
 
     fn nav_matches(&self, t: &Todo) -> bool {
-        match &self.nav {
-            Nav::Smart(s) => s.matches(t, self.now),
-            Nav::List(id) => t.list_id == *id && !t.completed,
-            Nav::Tag(name) => !t.completed && t.tags.iter().any(|x| x == name),
-        }
+        // 判定住在 logic 里，跳转前的可见性预判用的是同一个函数——
+        // 两份实现迟早对不上（见 logic::nav_shows 的注释）
+        logic::nav_shows(&self.nav, t, self.now)
     }
 
     /// 当前导航的标题。
@@ -1756,6 +1754,43 @@ impl TodoApp {
                 .update(cx, |state, cx| state.set_value(notes, window, cx));
         }
         cx.notify();
+    }
+    /// 从甘特图 / 日历 / 统计 / 提醒中心点某个任务时走这里。
+    ///
+    /// 详情面板只在任务列表视图渲染（`main.rs` 的 `view_mode == Tasks` 判定），
+    /// 所以光 `select_todo` 是不够的——状态设了、界面没变，用户看到的就是
+    /// 「点了没反应」。这和之前「提示条只在任务列表渲染」是同一类 bug。
+    ///
+    /// 跳之前先算一遍 `plan_jump_to_todo`：导航或「只看某人」把它挡住了就解掉，
+    /// 并把替他改了什么写进提示条，否则筛选器看起来像自己在乱跳。
+    pub fn focus_todo(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(todo) = self.data.todo_by_id(id) else {
+            return;
+        };
+        let plan = logic::plan_jump_to_todo(
+            &self.nav,
+            self.gantt_filter.owner.as_deref(),
+            todo,
+            self.now,
+        );
+        let notes: Vec<&'static str> = plan.reasons.clone();
+        if plan.clear_owner {
+            self.gantt_filter.owner = None;
+        }
+        if self.nav != plan.nav {
+            // 走和 set_nav 同样的联动：清单筛选是导航的派生值，只写一个会漂
+            let target = plan.nav.clone();
+            self.nav = target.clone();
+            self.gantt_filter.list_ids = logic::list_ids_from_nav(&target);
+        }
+        if !notes.is_empty() {
+            self.hint = Some(SharedString::from(notes.join("；")));
+        }
+        if self.view_mode != ViewMode::Tasks {
+            self.view_mode = ViewMode::Tasks;
+        }
+        self.reminder_open = false;
+        self.select_todo(Some(id), window, cx);
     }
 }
 

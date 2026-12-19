@@ -254,7 +254,9 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .hover(|s| s.bg(if selected { pal.selected } else { pal.hover }))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_todo(Some(id), window, cx);
+                    // 走 focus_todo 而不是裸 select_todo：详情面板只在任务列表渲染，
+                    // 在甘特图里只选中会让界面毫无变化（看起来像点坏了）
+                    this.focus_todo(id, window, cx);
                 }))
                 .child(circle_checkbox(
                     ("gantt_chk", id),
@@ -724,7 +726,7 @@ fn bar_element(
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.9))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_todo(Some(id), window, cx);
+                    this.focus_todo(id, window, cx);
                 }))
                 .child(
                     div()
