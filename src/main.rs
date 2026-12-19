@@ -865,8 +865,14 @@ impl TodoApp {
     // ── 人员档案（v9）────────────────────────────────────
 
     pub fn select_person(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
-        // 换人时丢掉上一格的编辑态：留着会把 A 的输入内容提交到 B 的行上。
-        self.editing_cell = None;
+        // 这里**不能**清掉 editing_cell。
+        // 点击会从最内层元素向祖先冒泡：点行末的 ✎ 时，先跑 ✎ 的 handler 设好编辑态，
+        // 紧接着父行的 handler 也会跑过来。上一版在这里写了 `editing_cell = None`，
+        // 于是编辑态刚建立就被抹掉，表现就是「点 ✎ 完全没反应」（用户实测到的缺陷）。
+        //
+        // 原来加这句是担心「换人后把 A 的内容提交到 B」——但不会：
+        // commit_cell_edit 用的是开始编辑时捕获的 pid，跟当前选中项无关。
+        // 一份状态只有一个写入点，别处再清一次迟早会漂（§4.20）。
         self.pending_person_delete = None;
         self.selected_person = id;
         cx.notify();

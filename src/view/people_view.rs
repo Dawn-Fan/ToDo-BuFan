@@ -135,7 +135,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     .child(format!("{}", idx + 1)),
             );
 
-        for f in fields.iter() {
+        for (fi, f) in fields.iter().enumerate() {
             let key = f.key.clone();
             let raw = p.get(&key).to_string();
             let cell_key = (pid, key.clone());
@@ -161,12 +161,14 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                                 .h(px(26.0))
                                 .child(Input::new(&app.cell_input).appearance(false).bordered(false).h_full()),
                         )
-                        .child(mini_btn(("pv_ok", pid), "✓", pal.ok(), cx, move |this, _w, cx| {
-                            this.commit_cell_edit(ok_key.0, ok_key.1.clone(), _w, cx);
+                        .child(mini_btn(format!("pv-ok-{pid}-{fi}"), "✓", pal.ok(), cx, move |this, w, cx| {
+                            cx.stop_propagation();
+                            this.commit_cell_edit(ok_key.0, ok_key.1.clone(), w, cx);
                         }))
-                        .child(mini_btn(("pv_no", pid), "✗", pal.text_tertiary, cx, move |this, _w, cx| {
+                        .child(mini_btn(format!("pv-no-{pid}-{fi}"), "✗", pal.text_tertiary, cx, move |this, w, cx| {
+                            cx.stop_propagation();
                             let _ = cancel_key;
-                            this.cancel_cell_edit(_w, cx);
+                            this.cancel_cell_edit(w, cx);
                         })),
                 );
                 continue;
@@ -177,15 +179,39 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             } else {
                 raw.clone()
             };
+            // 整格可点，不是只点一个小 ✎。
+            // 原型里承诺的是「点任意单元格即可修改」，我实现时换成了 17px 的笔形图标，
+            // 既偏离了你验收过的设计，也让热区小到实测时点不中。
+            let edit_cell = cell_key.clone();
+            let cell_secret = is_secret;
+            let cell_revealed = revealed;
             let mut cell = div()
+                .id(format!("pv-cell-{pid}-{fi}"))
                 .w(w)
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(4.0))
                 .overflow_hidden()
+                .cursor_pointer()
+                .px(px(4.0))
+                .rounded(px(R_CHIP))
                 .text_size(px(12.0))
+                .hover(|s| s.bg(pal.hover))
                 .text_color(if raw.is_empty() { pal.text_quaternary } else if is_secret && !revealed { pal.text_tertiary } else { pal.text_secondary })
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    // 冒泡会走到父行的 select_person，所以这里自己把「选中 + 进入编辑」
+                    // 一起做掉，再止住冒泡，避免两个 handler 对同一份状态各写一半。
+                    cx.stop_propagation();
+                    this.select_person(Some(edit_cell.0), cx);
+                    // 敏感列还没展开时，点格子先展开而不是直接进编辑态——
+                    // 编辑框里会回填明文，等于绕过了「主动展开」这一步。
+                    if cell_secret && !cell_revealed {
+                        this.toggle_reveal(edit_cell.0, edit_cell.1.clone(), cx);
+                    } else {
+                        this.begin_cell_edit(edit_cell.0, edit_cell.1.clone(), w, cx);
+                    }
+                }))
                 .child(if raw.is_empty() && !is_secret {
                     "—".to_string()
                 } else if raw.is_empty() {
@@ -201,7 +227,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 let rev_key = cell_key.clone();
                 cell = cell.child(
                     div()
-                        .id(("pv_eye", pid))
+                        .id(format!("pv-eye-{pid}-{fi}"))
                         .flex_none()
                         .cursor_pointer()
                         .px(px(3.0))
@@ -209,43 +235,21 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                         .text_color(pal.text_tertiary)
                         .hover(|s| s.text_color(pal.brand))
                         .on_click(cx.listener(move |this, _, _w, cx| {
-                            // 阻止冒泡在 GPUI 里靠 hit-test 顺序，这里改成把这一格
-                            // 做成独立的可点元素，父行的 on_click 仍会触发 ——
-                            // 结果是「展开的同时选中这一行」，符合直觉，不额外处理。
+                            cx.stop_propagation();
                             this.toggle_reveal(rev_key.0, rev_key.1.clone(), cx);
                         }))
                         .child(if revealed { "🙈" } else { "👁" }),
                 );
                 if revealed {
                     let cp_val = raw.clone();
-                    cell = cell.child(mini_btn(("pv_cp", pid), "复制", pal.brand, cx, {
+                    cell = cell.child(mini_btn(format!("pv-cp-{pid}-{fi}"), "复制", pal.brand, cx, {
                         let v = cp_val.clone();
-                        move |this, _w, cx| this.copy_person_field(v.clone(), cx)
+                        move |this, _w, cx| {
+                            cx.stop_propagation();
+                            this.copy_person_field(v.clone(), cx)
+                        }
                     }));
                 }
-            }
-            if !is_secret || revealed {
-                let ed_key = cell_key.clone();
-                // 提示文案在闭包外算好：闭包是 'static 的，借用 f 会活不过这一轮渲染。
-                let tip: &'static str = if f.key == crate::people::K_NAME { NAME_LOCKED_TIP } else { "就地修改" };
-                cell = cell.child(
-                    div()
-                        .id(("pv_pen", pid))
-                        .flex_none()
-                        .cursor_pointer()
-                        .px(px(3.0))
-                        .text_size(px(11.0))
-                        .text_color(pal.text_quaternary)
-                        .hover(|s| s.text_color(pal.brand))
-                        .tooltip(move |window, cx| {
-                            use gpui_kit::component::tooltip::Tooltip;
-                            Tooltip::new(tip).build(window, cx)
-                        })
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.begin_cell_edit(ed_key.0, ed_key.1.clone(), w, cx);
-                        }))
-                        .child("✎"),
-                );
             }
             row = row.child(cell);
         }
@@ -398,7 +402,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     root.into_any_element()
 }
 
-const NAME_LOCKED_TIP: &str = "姓名请点下方「改名」——改名要同步所有任务上的负责人";
+// 姓名被点时由 `begin_cell_edit` 在提示条里说明原因——
+// 在用户刚做完动作的那一刻解释，比预先挂 tooltip 更容易被看到。
 const EXPORT_TIP: &str = "导出 CSV 时，身份证与桌面密码这两列**永远不会写进文件**。界面上可以展开查看和复制，那是你当下的动作；落成文件就脱离本机控制了。";
 const REVEAL_TIP: &str = "有敏感字段处于展开状态。离开电脑前点 🙈 收回；展开 30 秒后也会自动收回。";
 
