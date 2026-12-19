@@ -12,6 +12,60 @@ use super::palette::Palette;
 use crate::model::Settings;
 use crate::{SettingKey, TodoApp};
 
+/// 整行可点的动作按钮（搬家 / 导出 / 恢复这类要弹系统对话框的操作）。
+fn action_row(
+    n: usize,
+    label: &'static str,
+    desc: &'static str,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+    on_click: impl Fn(&mut TodoApp, &mut Window, &mut Context<TodoApp>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(("set_act", n))
+        .w_full()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(pal.border)
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .hover(|s| s.bg(pal.hover))
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.brand)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(pal.text_tertiary)
+                .child(desc),
+        )
+}
+
+/// 字节数转可读单位。附件多起来目录能到几百 MB，不换算看不出体量。
+fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
 /// 一行设置：左侧名称 + 当前值说明，右侧操作控件。
 fn setting_row(
     n: usize,
@@ -281,6 +335,112 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         pal,
         stepper(10, SettingKey::BackupKeep, -1, pal, cx),
     ));
+
+    body = body.child(section("数据位置与备份", pal));
+
+    // 数据目录单独一块：路径可能很长，需要完整显示 + 换行，不适合塞进 setting_row
+    let (dir, relocated) = (app.data_dir_display(), app.is_relocated());
+    let usage = app.data_usage();
+    body = body.child(
+        div()
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text_quaternary)
+                    .child("当前保存位置"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.text)
+                    .child(dir.display().to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_tertiary)
+                    .child(format!(
+                        "{} · {} 个文件{}",
+                        human_bytes(usage.bytes),
+                        usage.files,
+                        if usage.capped { "（数量已达统计上限）" } else { "" }
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(if relocated { pal.brand } else { pal.text_quaternary })
+                    .child(if relocated {
+                        "已搬家。指路牌在默认目录的 location.json，别删它；删了会退回读默认位置那份旧数据。"
+                            .to_string()
+                    } else {
+                        "默认位置（%APPDATA%\\todo-bufan）。搬家会复制一份到新目录并保留原件。"
+                            .to_string()
+                    }),
+            ),
+    );
+
+    body = body.child(action_row(
+        20,
+        "更改保存位置…",
+        "复制一份到新目录后重启生效；原数据保留不动，失败也不会丢",
+        pal,
+        cx,
+        move |this, window, cx| this.change_data_dir(window, cx),
+    ));
+    body = body.child(action_row(
+        21,
+        "打开数据文件夹",
+        "在资源管理器里查看，便于自行备份或拷到别的机器",
+        pal,
+        cx,
+        move |this, _window, cx| this.open_data_dir(cx),
+    ));
+    body = body.child(action_row(
+        22,
+        "导出备份到…",
+        "把数据 + 附件整套复制成一个带时间戳的文件夹",
+        pal,
+        cx,
+        move |this, window, cx| this.export_data(window, cx),
+    ));
+    body = body.child(action_row(
+        23,
+        if app.pending_import.is_some() {
+            "确认恢复（会先保留当前数据）"
+        } else {
+            "从备份恢复…"
+        },
+        "恢复前当前数据会改名保留，选错文件夹也能退回去",
+        pal,
+        cx,
+        move |this, window, cx| {
+            if this.pending_import.is_some() {
+                this.confirm_import_data(window, cx);
+            } else {
+                this.begin_import_data(window, cx);
+            }
+        },
+    ));
+    if app.pending_restart {
+        body = body.child(action_row(
+            24,
+            "立即重启生效",
+            "搬家 / 恢复之后必须重启，数据目录在进程内只解析一次",
+            pal,
+            cx,
+            move |this, _window, cx| this.restart_app(cx),
+        ));
+    }
 
     body = body
         .child(

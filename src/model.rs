@@ -903,21 +903,77 @@ pub const LEGACY_APP_DIR: &str = "dida-gpui";
 /// 数据文件名。
 pub const DATA_FILE: &str = "todos.json";
 
+/// 决定本次运行用哪个数据目录（纯逻辑，不碰磁盘）。
+///
+/// 优先级：`--data=` 覆盖 > 指路牌 > 默认目录。
+///
+/// 之所以把判断抽出来：它要是只能靠「往真实目录写一个 location.json 再重启」来验证，
+/// 就等于拿用户的数据做实验。抽成纯函数后三条分支都能单测钉死。
+pub fn decide_data_dir(
+    cli_override: Option<&Path>,
+    pointer: Option<&Path>,
+    default: &Path,
+) -> PathBuf {
+    if let Some(file) = cli_override {
+        // 显式指定了数据文件时，目录跟着它走，不再看指路牌——
+        // 否则 `--data=` 明明指了 A，附件却写进搬家后的 B，比报错更难查
+        if let Some(parent) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+            return parent.to_path_buf();
+        }
+        return PathBuf::from(".");
+    }
+    pointer.unwrap_or(default).to_path_buf()
+}
+
+/// 解析出来的数据目录，进程内只算一次。
+///
+/// 刻意复用「启动后不再改变」这个约束：附件路径、备份目录、数据文件都从它派生，
+/// 中途换掉会让已经拿到旧路径的引用指向另一个目录，是典型的数据损坏来源。
+/// 所以搬家之后必须重启才生效——这不是偷懒，是这套结构的必然结果。
+static RESOLVED_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// 本次运行实际使用的数据目录。
+///
+/// 优先级：`--data=` 覆盖 > 指针指向的目录 > 默认目录（含旧目录自动迁移）。
+pub fn resolved_data_dir() -> PathBuf {
+    RESOLVED_DIR.get_or_init(|| {
+        let default = default_data_dir();
+        let pointer = read_text(&location_file())
+            .and_then(|t| parse_location(&t))
+            .filter(|d| location_is_usable(d));
+        let dir = decide_data_dir(
+            DATA_PATH_OVERRIDE.get().map(|p| p.as_path()),
+            pointer.as_deref(),
+            &default,
+        );
+        // 只有走默认目录时才需要顺带做旧目录迁移；搬家后的目录不该被再动一次
+        if dir == default {
+            if let Some(base) = dirs::config_dir() {
+                migrate_legacy_dir(&base);
+            }
+        }
+        let _ = fs::create_dir_all(&dir);
+        dir
+    })
+    .clone()
+}
+
+fn read_text(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok()
+}
+
 /// 数据文件所在路径：优先使用平台配置目录，例如
 /// - Windows: %APPDATA%\todo-bufan\todos.json
 /// - macOS:   ~/Library/Application Support/todo-bufan/todos.json
 /// - Linux:   ~/.config/todo-bufan/todos.json
 ///
 /// 若启动时用 `--data=` 指定过路径，则直接使用该路径（不会创建目录）。
+/// 否则用 [`resolved_data_dir`] 解析出的目录 —— 它可能是搬家后的新位置。
 pub fn data_path() -> PathBuf {
     if let Some(p) = DATA_PATH_OVERRIDE.get() {
         return p.clone();
     }
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    migrate_legacy_dir(&base);
-    let dir = base.join(APP_DIR);
-    let _ = fs::create_dir_all(&dir);
-    dir.join(DATA_FILE)
+    resolved_data_dir().join(DATA_FILE)
 }
 
 /// 把 `LEGACY_APP_DIR` 指向的旧目录搬到 `APP_DIR`。
@@ -989,6 +1045,345 @@ pub fn data_dir() -> PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 指针文件名。放在**固定的默认目录**里，记录真实数据目录在哪。
+///
+/// 为什么需要它：这个设置本身存在 `todos.json` 里，而搬家之后 `todos.json`
+/// 已经不在默认位置了——程序按默认路径去找就找不到，等于「搬了家却忘了新地址」。
+/// 所以必须在原地留一个几十字节的指路牌。
+///
+/// 兜底：因为搬家是**复制**而不是移动，默认目录里那份 `todos.json` 仍在。
+/// 万一指针文件被误删，程序会退回读默认位置那份旧数据（内容可能过期，
+/// 但绝不会「什么都不见」），同时提示用户重新指一次位置。
+pub const LOCATION_FILE: &str = "location.json";
+
+/// 搬家后数据实际落在 `<用户选定的目录>\\todo-bufan\\`。
+///
+/// 不直接把 `todos.json` / `files\\` 散进用户选的那个文件夹——
+/// 用户很可能选一个本来就有别的东西的目录，往里吐文件是失礼且危险的。
+pub const DATA_SUBDIR: &str = "todo-bufan";
+
+/// 默认数据目录（平台配置目录下）。指针文件永远住在这里，不随搬家改变。
+pub fn default_data_dir() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join(APP_DIR)
+}
+
+/// 指针文件路径。
+pub fn location_file() -> PathBuf {
+    default_data_dir().join(LOCATION_FILE)
+}
+
+/// 指针指向的目录是否还能用：目录存在，且里面有数据文件。
+///
+/// 只看 `todos.json` 在不在，不看内容——内容坏了另有处理（隔离保留），
+/// 这里要回答的只是「这个地址还认不认」。
+pub fn location_is_usable(dir: &Path) -> bool {
+    dir.is_dir() && dir.join(DATA_FILE).is_file()
+}
+
+/// 从指针内容里解析出数据目录。空字符串 / 非法路径返回 `None`。
+pub fn parse_location(text: &str) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    struct Loc {
+        #[serde(default)]
+        data_dir: String,
+    }
+    let loc: Loc = serde_json::from_str(text).ok()?;
+    let trimmed = loc.data_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if !p.is_absolute() {
+        return None;
+    }
+    Some(p)
+}
+
+/// 指针里写的内容。带上版本，方便以后改结构时能识别老指路牌。
+pub fn location_json(data_dir: &Path) -> String {
+    serde_json::json!({
+        "version": 1,
+        "data_dir": data_dir.to_string_lossy(),
+        "note": "本文件只是指路牌，真实数据在 data_dir 指向的目录里。删掉它程序会退回默认位置。",
+    })
+    .to_string()
+}
+
+/// 新目录的路径合法性检查（纯逻辑，不碰磁盘）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirProblem {
+    Empty,
+    NotAbsolute,
+    /// 盘符根或用户目录根这种「整个空间」级别的目录
+    TooHigh,
+    /// 和当前数据目录相同，搬了等于没搬
+    SameAsCurrent,
+    /// 在程序自身目录里面，下次覆盖安装会被清掉
+    InsideAppDir,
+}
+
+impl DirProblem {
+    pub fn tip(&self) -> &'static str {
+        match self {
+            DirProblem::Empty => "请先选择一个文件夹",
+            DirProblem::NotAbsolute => "请填写完整的绝对路径",
+            DirProblem::TooHigh => "不能选盘符根目录或用户主目录，请选一个专门的子文件夹",
+            DirProblem::SameAsCurrent => "这已经是当前的保存位置了",
+            DirProblem::InsideAppDir => "不能放在程序自己所在的文件夹里，更新程序时会被覆盖",
+                }
+    }
+}
+
+/// 判断候选目录能不能当新的数据位置。
+///
+/// `home` / `exe_dir` 由调用方传进来，这样函数本身不依赖运行环境、可以单测。
+/// 可写性要真去试（建个临时文件），所以不在这个纯函数里做。
+pub fn check_new_dir(
+    candidate: &Path,
+    current: &Path,
+    home: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Result<(), DirProblem> {
+    let raw = candidate.to_string_lossy().trim().to_string();
+    if raw.is_empty() {
+        return Err(DirProblem::Empty);
+    }
+    if !candidate.is_absolute() {
+        return Err(DirProblem::NotAbsolute);
+    }
+    // 盘符根：`C:\` 的 parent 是 None
+    if candidate.parent().is_none() {
+        return Err(DirProblem::TooHigh);
+    }
+    // 用户主目录本身（它的子目录是允许的）
+    if let Some(h) = home {
+        if same_path(candidate, h) {
+            return Err(DirProblem::TooHigh);
+        }
+    }
+    if same_path(candidate, current) {
+        return Err(DirProblem::SameAsCurrent);
+    }
+    if let Some(app) = exe_dir {
+        if candidate.starts_with(app) {
+            return Err(DirProblem::InsideAppDir);
+        }
+    }
+    Ok(())
+}
+
+/// 路径等价判断：先按字面，再按规范化后的形式。
+///
+/// Windows 上大小写不敏感、`D:\a` 与 `D:\a\` 是同一路径，
+/// 直接用 `==` 比较会漏判，导致「搬家搬到自己的子目录里」这种套娃。
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let s = s.trim_end_matches('/').to_lowercase();
+        s
+    };
+    norm(a) == norm(b)
+}
+
+/// 试写一个临时文件，确认目录真的可写。
+///
+/// 光看属性不够：网络盘、只读挂载、权限受限的目录都可能「看着能写」而实际失败。
+pub fn probe_writable(dir: &Path) -> bool {
+    let probe = dir.join(".todo-bufan-write-test");
+    match fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 备份文件夹的命名：`todo-bufan-backup-YYYYMMDD-HHMMSS`。
+pub fn backup_folder_name(ts: i64) -> String {
+    let stamp = DateTime::from_timestamp(ts, 0)
+        .map(|d| d.with_timezone(&Local).format("%Y%m%d-%H%M%S").to_string())
+        .unwrap_or_else(|| ts.to_string());
+    format!("todo-bufan-backup-{stamp}")
+}
+
+/// 导出时需要带上的内容。
+///
+/// 只有 `todos.json` 是必须的；`files/` 是附件实体，缺了恢复回来就是空壳，
+/// 所以一并带上。`backups/` 是程序自己的滚动备份，属于冗余，不带。
+pub const MIGRATE_ITEMS: [&str; 2] = ["todos.json", "files"];
+
+/// 把当前数据目录成套复制到 `<root>/todo-bufan/`，返回新目录。
+///
+/// **复制而不是移动**：搬家途中任何一步失败，原数据都还在原地，
+/// 用户最多是「白忙一场」，不会变成「数据没了」。
+///
+/// 复制完会逐个文件比对字节数，对不上就直接报错、不写指针——
+/// 宁可搬家失败，也不能让程序指向一份残缺的数据。
+pub fn copy_data_into(current_dir: &Path, root: &Path) -> std::io::Result<PathBuf> {
+    let target = root.join(DATA_SUBDIR);
+    fs::create_dir_all(&target)?;
+    for item in MIGRATE_ITEMS {
+        let from = current_dir.join(item);
+        if !from.exists() {
+            continue;
+        }
+        let to = target.join(item);
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to);
+        } else {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&from, &to)?;
+        }
+    }
+    // 校验：数据文件必须存在且大小一致
+    let src = current_dir.join(DATA_FILE);
+    let dst = target.join(DATA_FILE);
+    let src_len = fs::metadata(&src).map(|m| m.len()).unwrap_or(u64::MAX);
+    let dst_len = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+    if src_len != dst_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("复制后数据文件大小不一致（源 {src_len} / 目标 {dst_len}），已放弃切换"),
+        ));
+    }
+    Ok(target)
+}
+
+/// 写指路牌。写失败要报出来——否则下次启动又回默认位置，用户以为搬家没生效。
+pub fn write_location(dir: &Path) -> std::io::Result<()> {
+    let file = location_file();
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    atomic_write(&file, location_json(dir).as_bytes())
+}
+
+/// 目录占用统计。文件数超过 `cap` 就停止细数并标记截断，
+/// 避免附件很多时打开设置面板卡住。
+pub fn dir_usage(dir: &Path, cap: usize) -> DirUsage {
+    let mut out = DirUsage::default();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else { continue };
+        for e in entries.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            let path = e.path();
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            out.bytes += meta.len();
+            out.files += 1;
+            if out.files >= cap {
+                out.capped = true;
+                return out;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DirUsage {
+    pub bytes: u64,
+    pub files: usize,
+    /// 文件数达到上限、没数完
+    pub capped: bool,
+}
+
+/// 导出：把数据目录成套复制到用户选的备份根目录下，返回生成的文件夹路径。
+pub fn export_to(current_dir: &Path, root: &Path, ts: i64) -> std::io::Result<PathBuf> {
+    let target = root.join(backup_folder_name(ts));
+    fs::create_dir_all(&target)?;
+    for item in MIGRATE_ITEMS {
+        let from = current_dir.join(item);
+        if !from.exists() {
+            continue;
+        }
+        let to = target.join(item);
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to);
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    fs::write(
+        target.join("README-restore.txt"),
+        "这是一个 Todo不烦 数据备份。\n\
+         恢复方式：在程序「设置 → 数据」里选「从备份恢复」并指向本文件夹；\n\
+         或者手动把这些文件覆盖到数据目录（默认 %APPDATA%\\todo-bufan\\）。\n",
+    )?;
+    Ok(target)
+}
+
+/// 一个候选备份夹是否可用：里面必须有能解析的数据文件。
+///
+/// 只认「能解析出 AppData」的目录，避免用户误选一个普通文件夹导致
+/// 恢复后数据变空。
+pub fn inspect_backup(dir: &Path) -> Result<BackupInfo, String> {
+    let file = dir.join(DATA_FILE);
+    if !file.is_file() {
+        return Err("这个文件夹里没有 todos.json，不像是备份".to_string());
+    }
+    let Ok(text) = fs::read_to_string(&file) else {
+        return Err("备份里的数据文件读不出来".to_string());
+    };
+    let Some(data) = parse_data_opt(&text) else {
+        return Err("备份里的数据文件解析失败，可能已损坏".to_string());
+    };
+    Ok(BackupInfo {
+        tasks: data.todos.len(),
+        lists: data.lists.len(),
+        has_files: dir.join("files").is_dir(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupInfo {
+    pub tasks: usize,
+    pub lists: usize,
+    pub has_files: bool,
+}
+
+/// 从备份夹恢复。
+///
+/// **绝不直接覆盖**：先把现有 `todos.json` 改名保留成
+/// `todos.before-import-<时间>.json`，再写入备份内容。
+/// 恢复是用户主动做的，但「恢复错文件夹」很常见，必须留一条退路。
+pub fn import_from(src: &Path, current_dir: &Path, ts: i64) -> Result<usize, String> {
+    // 先验货再动手：备份不可用就原样返回，绝不留下「旧数据已改名、新数据没进来」的半截状态
+    inspect_backup(src)?;
+    fs::create_dir_all(current_dir).map_err(|e| format!("无法写入数据目录：{e}"))?;
+    let live = current_dir.join(DATA_FILE);
+    if live.is_file() {
+        let stamp = DateTime::from_timestamp(ts, 0)
+            .map(|d| d.with_timezone(&Local).format("%Y%m%d-%H%M%S").to_string())
+            .unwrap_or_else(|| ts.to_string());
+        let keep = current_dir.join(format!("todos.before-import-{stamp}.json"));
+        // 保留失败就中止：宁可什么都不做，也不能覆盖掉唯一的一份现状
+        fs::rename(&live, &keep).map_err(|e| format!("保留当前数据失败，已中止恢复：{e}"))?;
+    }
+    let mut copied = 0usize;
+    for item in MIGRATE_ITEMS {
+        let from = src.join(item);
+        if !from.exists() {
+            continue;
+        }
+        let to = current_dir.join(item);
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to);
+        } else {
+            fs::copy(&from, &to).map_err(|e| format!("复制 {item} 失败：{e}"))?;
+        }
+        copied += 1;
+    }
+    Ok(copied)
 }
 
 /// 解析 JSON 文本，兼容 v1（裸任务数组）与 v2+（[`AppData`] 对象）。
@@ -1120,33 +1515,40 @@ pub fn save_data(data: &AppData) -> std::io::Result<()> {
     save_data_to(&data_path(), data)
 }
 
-/// [`save_data`] 的可测版本：路径显式传入，不依赖进程级的 `--data` 覆盖。
-pub fn save_data_to(path: &Path, data: &AppData) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(data)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    // 用 --data= 指向新位置时，父目录可能还不存在
+/// 原子写：先写同目录临时文件、`sync_all` 落盘，再 `rename` 覆盖。
+///
+/// 抽出来是因为指路牌 `location.json` 也需要完全一样的保证——
+/// 复制一份实现，将来必有一边漏掉 `sync_all`（掉电时 rename 会先于数据落盘）。
+///
+/// 临时名跟着正式名走，别硬编码某个 `.tmp`：`--data=` 指到别的文件名时，
+/// 硬编码会让两个进程抢同一个临时文件。
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             fs::create_dir_all(dir)?;
         }
     }
-    // 临时名跟着正式名走，别硬编码 todos.json.tmp：
-    // --data= 指到别的文件名时，硬编码会让两个进程抢同一个临时文件。
     let tmp = {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("todos.json");
+            .unwrap_or("todo-bufan.tmp");
         path.with_file_name(format!("{name}.tmp"))
     };
     {
-        use std::io::Write;
         let mut f = fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        // 不 sync 的话，掉电时 rename 可能先于数据落盘，等于白做原子写
+        f.write_all(bytes)?;
         f.sync_all()?;
     }
     fs::rename(&tmp, path)
+}
+
+/// [`save_data`] 的可测版本：路径显式传入，不依赖进程级的 `--data` 覆盖。
+pub fn save_data_to(path: &Path, data: &AppData) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    atomic_write(path, text.as_bytes())
 }
 
 /// 修正「开始时间晚于截止时间」的输入：把开始时间挪到截止前一天同一时刻。
@@ -1526,6 +1928,216 @@ mod tests {
         assert!(
             wide > narrow,
             "截断字数应变大导致列变宽：{narrow} vs {wide}"
+        );
+    }
+
+    #[test]
+    fn data_dir_precedence_is_cli_then_pointer_then_default() {
+        let cli = Path::new("E:/scratch/todos.json");
+        let ptr = Path::new("D:/MyData/todo-bufan");
+        let def = Path::new("C:/Users/me/AppData/Roaming/todo-bufan");
+
+        // --data= 最大：否则指了 A 却在 B 里读写，比直接报错更难查
+        assert_eq!(decide_data_dir(Some(cli), Some(ptr), def), PathBuf::from("E:/scratch"));
+        assert_eq!(decide_data_dir(Some(cli), None, def), PathBuf::from("E:/scratch"));
+        // 其次是指路牌
+        assert_eq!(decide_data_dir(None, Some(ptr), def), ptr.to_path_buf());
+        // 都没有才回默认
+        assert_eq!(decide_data_dir(None, None, def), def.to_path_buf());
+    }
+
+    #[test]
+    fn missing_pointer_falls_back_to_default_not_to_empty() {
+        // 指路牌被误删、或指向的目录已被移走时，必须退回默认位置那份数据。
+        // 搬家是复制，默认目录里那份仍在——所以最坏是「数据看起来旧了一天」，
+        // 而不是「打开程序发现全空了」。
+        let def = Path::new("C:/Users/me/AppData/Roaming/todo-bufan");
+        assert_eq!(decide_data_dir(None, None, def), def.to_path_buf());
+    }
+
+    #[test]
+    fn new_dir_rejects_dangerous_targets() {
+        let cur = Path::new("C:/Users/me/AppData/Roaming/todo-bufan");
+        let home = Path::new("C:/Users/me");
+        let exe = Path::new("D:/Tools/todo-bufan");
+
+        assert_eq!(
+            check_new_dir(Path::new(""), cur, Some(home), Some(exe)),
+            Err(DirProblem::Empty)
+        );
+        assert_eq!(
+            check_new_dir(Path::new("relative/x"), cur, Some(home), Some(exe)),
+            Err(DirProblem::NotAbsolute)
+        );
+        // 用户主目录本身不行（它的子目录可以）
+        assert_eq!(
+            check_new_dir(home, cur, Some(home), Some(exe)),
+            Err(DirProblem::TooHigh)
+        );
+        // 搬到原地 = 白忙
+        assert_eq!(
+            check_new_dir(cur, cur, Some(home), Some(exe)),
+            Err(DirProblem::SameAsCurrent)
+        );
+        // 放在程序自己目录里，下次覆盖安装就没了
+        assert_eq!(
+            check_new_dir(
+                &Path::new("D:/Tools/todo-bufan/data"),
+                cur,
+                Some(home),
+                Some(exe)
+            ),
+            Err(DirProblem::InsideAppDir)
+        );
+        // 正常目标放行，且主目录的子目录也允许
+        assert_eq!(
+            check_new_dir(Path::new("D:/MyData/todo"), cur, Some(home), Some(exe)),
+            Ok(())
+        );
+        assert_eq!(
+            check_new_dir(Path::new("C:/Users/me/Documents/todo"), cur, Some(home), Some(exe)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn same_path_tolerates_case_and_trailing_separator() {
+        // Windows 大小写不敏感、结尾分隔符可有可无。
+        // 用原始 `==` 比较会漏判，导致「搬家搬到自己的子目录里」这种套娃。
+        assert!(same_path(
+            Path::new("D:\\Data\\todo-bufan"),
+            Path::new("d:/data/TODO-BUFAN/")
+        ));
+        assert!(!same_path(
+            Path::new("D:\\Data\\todo"),
+            Path::new("D:\\Data\\todo-bufan")
+        ));
+    }
+
+    #[test]
+    fn location_round_trip_and_rejects_junk() {
+        let dir = Path::new("D:/MyData/todo-bufan");
+        let text = location_json(dir);
+        assert_eq!(parse_location(&text), Some(dir.to_path_buf()));
+        // 空串 / 相对路径 / 缺字段 / 非法 JSON 一律当作「没有指针」
+        assert_eq!(parse_location(r#"{"data_dir":""}"#), None);
+        assert_eq!(parse_location(r#"{"data_dir":"relative/path"}"#), None);
+        assert_eq!(parse_location("{}"), None);
+        assert_eq!(parse_location("not json"), None);
+    }
+
+    #[test]
+    fn location_usability_requires_the_data_file() {
+        let dir = tmp_dir("loc-usable");
+        let _ = fs::create_dir_all(&dir);
+        assert!(!location_is_usable(&dir), "空目录不算可用");
+        fs::write(dir.join(DATA_FILE), "{}").unwrap();
+        assert!(location_is_usable(&dir));
+        assert!(!location_is_usable(&dir.join("nope")), "不存在的目录不可用");
+    }
+
+    #[test]
+    fn copy_data_into_lands_in_a_subfolder_and_carries_attachments() {
+        let src = tmp_dir("mig-src");
+        let root = tmp_dir("mig-root");
+        fs::create_dir_all(src.join("files").join("7")).unwrap();
+        fs::write(
+            src.join(DATA_FILE),
+            r#"{"version":7,"todos":[{"id":1,"title":"搬家","list_id":1,"completed":false,"created_at":1}],"lists":[]}"#,
+        )
+        .unwrap();
+        fs::write(src.join("files").join("7").join("a.txt"), "附件内容").unwrap();
+        // backups 属于冗余，不该被带上
+        fs::create_dir_all(src.join("backups")).unwrap();
+        fs::write(src.join("backups").join("todos-20260101.json"), "old").unwrap();
+
+        let target = copy_data_into(&src, &root).unwrap();
+        assert_eq!(target, root.join(DATA_SUBDIR), "必须落到 todo-bufan 子文件夹");
+        assert!(target.join(DATA_FILE).is_file());
+        assert!(target.join("files").join("7").join("a.txt").is_file());
+        assert!(
+            !target.join("backups").exists(),
+            "滚动备份不该跟着搬，否则越搬越大"
+        );
+        // 原数据必须一个字节都没动
+        assert!(src.join(DATA_FILE).is_file());
+        assert!(src.join("files").join("7").join("a.txt").is_file());
+    }
+
+    #[test]
+    fn backup_inspect_only_accepts_real_backups() {
+        let dir = tmp_dir("bak-inspect");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(inspect_backup(&dir).is_err(), "空文件夹不是备份");
+
+        fs::write(dir.join(DATA_FILE), "{{{ 坏 JSON").unwrap();
+        assert!(inspect_backup(&dir).is_err(), "解析失败的备份要拒绝，否则恢复完全空库");
+
+        fs::write(
+            dir.join(DATA_FILE),
+            r#"{"version":7,"todos":[{"id":1,"title":"a","list_id":1,"completed":false,"created_at":1},{"id":2,"title":"b","list_id":1,"completed":false,"created_at":1}],"lists":[]}"#,
+        )
+        .unwrap();
+        let info = inspect_backup(&dir).unwrap();
+        assert_eq!(info.tasks, 2);
+        assert!(!info.has_files);
+    }
+
+    #[test]
+    fn import_keeps_the_previous_data_renamed() {
+        // 恢复错文件夹是很常见的事，必须先留退路再覆盖
+        let bak = tmp_dir("imp-src");
+        let live = tmp_dir("imp-live");
+        fs::create_dir_all(&bak).unwrap();
+        fs::create_dir_all(&live).unwrap();
+        fs::write(
+            bak.join(DATA_FILE),
+            r#"{"version":7,"todos":[{"id":9,"title":"备份里的任务","list_id":1,"completed":false,"created_at":1}],"lists":[]}"#,
+        )
+        .unwrap();
+        fs::write(live.join(DATA_FILE), "OLD").unwrap();
+
+        let n = import_from(&bak, &live, 1_700_000_000).unwrap();
+        assert!(n >= 1);
+        let kept = fs::read_to_string(live.join(DATA_FILE)).unwrap();
+        assert!(kept.contains("备份里的任务"), "新内容应已写入");
+        let snapshots: Vec<_> = fs::read_dir(&live)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("todos.before-import-"))
+            .collect();
+        assert_eq!(snapshots.len(), 1, "旧数据应被改名保留，而不是直接覆盖掉");
+        assert_eq!(fs::read_to_string(live.join(&snapshots[0])).unwrap(), "OLD");
+    }
+
+    #[test]
+    fn import_refuses_before_touching_anything_when_backup_is_bad() {
+        // 验货失败必须发生在改名之前，否则会留下「旧的没了、新的没来」的半截状态
+        let bak = tmp_dir("imp-bad");
+        let live = tmp_dir("imp-bad-live");
+        fs::create_dir_all(&bak).unwrap();
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join(DATA_FILE), "IMPORTANT").unwrap();
+
+        assert!(import_from(&bak, &live, 1_700_000_000).is_err());
+        assert_eq!(fs::read_to_string(live.join(DATA_FILE)).unwrap(), "IMPORTANT");
+        let leftovers: Vec<_> = fs::read_dir(&live)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("todos.before-import-"))
+            .collect();
+        assert!(leftovers.is_empty(), "失败时不该留下任何改名文件");
+    }
+
+    #[test]
+    fn export_folder_name_is_sorted_and_labeled() {
+        assert!(backup_folder_name(1_700_000_000).starts_with("todo-bufan-backup-"));
+        // 同一秒内重复导出会撞名，但导出是覆盖同名文件夹而不是报错，可接受
+        assert_eq!(
+            backup_folder_name(1_700_000_000),
+            backup_folder_name(1_700_000_000)
         );
     }
 

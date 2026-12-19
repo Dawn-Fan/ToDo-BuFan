@@ -193,6 +193,10 @@ pub struct TodoApp {
     pub pending_empty_trash: bool,
     /// 设置面板是否展开（占用右侧详情栏，与选中任务互斥）。
     pub show_settings: bool,
+    /// 等用户重启生效（搬家 / 恢复之后置位），用来显示「立即重启」按钮。
+    pub pending_restart: bool,
+    /// 已验货、等待二次确认的备份文件夹。
+    pub pending_import: Option<PathBuf>,
     pub scrollbar_mode: u8,
     /// 当前时间戳缓存，避免一次渲染内多次系统调用导致分组不一致。
     pub now: i64,
@@ -392,6 +396,8 @@ impl TodoApp {
             pending_purge: None,
             pending_empty_trash: false,
             show_settings: args.settings,
+            pending_restart: false,
+            pending_import: None,
             now: Local::now().timestamp(),
         };
         app
@@ -2038,6 +2044,216 @@ impl TodoApp {
         }
         self.reminder_open = false;
         self.select_todo(Some(id), window, cx);
+    }
+    // ── 数据位置与备份（需求 SET-06~09）────────────────────
+
+    /// 换保存位置：选一个文件夹 → 校验 → **复制**成套数据进去 → 写指路牌 → 提示重启。
+    ///
+    /// 三个刻意的选择：
+    /// - 复制而非移动：中途失败原数据仍在原地，最坏是白忙一场，不是数据没了；
+    /// - 落到 `<选定目录>\todo-bufan\`：不往用户已有的文件夹里散文件；
+    /// - 必须重启才生效：数据目录是进程级一次性解析的，热切换会让已发出的
+    ///   附件路径、正在写的备份指向两个不同目录。
+    pub fn change_data_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = window;
+        let current = model::data_dir();
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = rfd::AsyncFileDialog::new()
+                .set_title("选择新的保存位置（会在里面建 todo-bufan 子文件夹）")
+                .pick_folder()
+                .await
+            else {
+                return;
+            };
+            let root = handle.path().to_path_buf();
+            let exe_dir = std::env::current_exe().ok().and_then(|p| {
+                p.parent().map(|d| d.to_path_buf())
+            });
+            let home = dirs::home_dir();
+            let work = cx
+                .background_executor()
+                .spawn(async move {
+                    match model::check_new_dir(
+                        &root,
+                        &current,
+                        home.as_deref(),
+                        exe_dir.as_deref(),
+                    ) {
+                        Err(p) => return (p.tip().to_string(), None),
+                        Ok(()) => {}
+                    }
+                    if !root.is_dir() {
+                        if let Err(e) = std::fs::create_dir_all(&root) {
+                            return (format!("无法创建目录：{e}"), None);
+                        }
+                    }
+                    if !model::probe_writable(&root) {
+                        return ("这个目录写不进去，换一个试试".to_string(), None);
+                    }
+                    match model::copy_data_into(&current, &root) {
+                        Ok(dir) => match model::write_location(&dir) {
+                            Ok(()) => (String::new(), Some(dir)),
+                            Err(e) => (format!("数据已复制，但指路牌写入失败：{e}"), None),
+                        },
+                        Err(e) => (format!("复制失败：{e}"), None),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let (err, ok) = work;
+                if let Some(dir) = ok {
+                    this.pending_restart = true;
+                    this.hint = Some(SharedString::from(format!(
+                        "已复制到 {}，重启后生效",
+                        dir.display()
+                    )));
+                } else {
+                    this.hint = Some(SharedString::from(err));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 重启程序。只在搬家 / 恢复之后提供，避免用户以为「改了就得重启」。
+    pub fn restart_app(&mut self, cx: &mut Context<Self>) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.hint = Some(SharedString::from("找不到自身路径，请手动重启程序"));
+            cx.notify();
+            return;
+        };
+        match std::process::Command::new(&exe).spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                self.hint = Some(SharedString::from(format!("启动新实例失败：{e}")));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 导出一套完整备份到用户选的文件夹。
+    pub fn export_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = window;
+        let dir = model::data_dir();
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = rfd::AsyncFileDialog::new()
+                .set_title("选择存放备份的文件夹")
+                .pick_folder()
+                .await
+            else {
+                return;
+            };
+            let root = handle.path().to_path_buf();
+            let ts = Local::now().timestamp();
+            let work = cx
+                .background_executor()
+                .spawn(async move { match model::export_to(&dir, &root, ts) {
+                    Ok(p) => (String::new(), Some(p)),
+                    Err(e) => (format!("导出失败：{e}"), None),
+                } })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let (err, ok) = work;
+                this.hint = Some(SharedString::from(match ok {
+                    Some(p) => format!("已导出到 {}", p.display()),
+                    None => err,
+                }));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 第一步：选备份文件夹并验货，把「有几个任务」报给用户确认。
+    /// 真正执行放在 `confirm_import_data`，避免选错文件夹就直接覆盖现状。
+    pub fn begin_import_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = rfd::AsyncFileDialog::new()
+                .set_title("选择要恢复的备份文件夹")
+                .pick_folder()
+                .await
+            else {
+                return;
+            };
+            let src = handle.path().to_path_buf();
+            let checked = src.clone();
+            let work = cx
+                .background_executor()
+                .spawn(async move { match model::inspect_backup(&checked) {
+                    Ok(info) => (String::new(), Some(info)),
+                    Err(e) => (e, None),
+                } })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let (err, info) = work;
+                match info {
+                    Some(i) => {
+                        let files = if i.has_files { "含附件" } else { "无附件目录" };
+                        this.pending_import = Some(src.clone());
+                        this.hint = Some(SharedString::from(format!(
+                            "备份：{} 个任务 / {} 个清单 / {files}。再点一次「确认恢复」才会执行，当前数据会先改名保留。",
+                            i.tasks, i.lists
+                        )));
+                    }
+                    None => {
+                        this.pending_import = None;
+                        this.hint = Some(SharedString::from(err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 第二步：真正恢复。
+    pub fn confirm_import_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = window;
+        let Some(src) = self.pending_import.clone() else {
+            return;
+        };
+        self.pending_import = None;
+        let dir = model::data_dir();
+        let ts = Local::now().timestamp();
+        let work = model::import_from(&src, &dir, ts);
+        match work {
+            Ok(n) => {
+                self.pending_restart = true;
+                self.hint = Some(SharedString::from(format!(
+                    "已恢复（{n} 项内容）。原数据已改名保留在数据目录里，重启后加载新数据"
+                )));
+            }
+            Err(e) => {
+                self.hint = Some(SharedString::from(e));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 打开当前数据目录（资源管理器）。
+    pub fn open_data_dir(&mut self, cx: &mut Context<Self>) {
+        let dir = model::data_dir();
+        if let Err(e) = files::open_with_system(&dir) {
+            self.hint = Some(SharedString::from(format!("打不开该目录：{e}")));
+        }
+        cx.notify();
+    }
+
+    /// 面板上显示的数据目录。`--data=` 指到具体文件时也要能看出在哪。
+    pub fn data_dir_display(&self) -> PathBuf {
+        model::data_dir()
+    }
+
+    /// 当前应用是不是在用搬家后的位置。
+    pub fn is_relocated(&self) -> bool {
+        model::data_dir() != model::default_data_dir()
+    }
+
+    /// 数据目录占用（限制文件数，附件多时不至于卡住界面）。
+    pub fn data_usage(&self) -> model::DirUsage {
+        model::dir_usage(&model::data_dir(), 4000)
     }
 }
 
