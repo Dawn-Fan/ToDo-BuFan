@@ -278,6 +278,11 @@ cargo +stable-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-g
 `opt-level` 仍是 3，产物约 45MB（debug 是 146MB）；代价是首次启动要多编译一次着色器。
 要真正的 release，就装 Windows SDK，或用 `GPUI_FXC_PATH` 指到一个可用的 `fxc.exe`。
 
+**装 SDK 的完整人工步骤（含 UAC 授权指引、验证命令、排查表）见
+[docs/WINDOWS-SDK-RELEASE-BUILD.md](docs/WINDOWS-SDK-RELEASE-BUILD.md)。**
+其中记了本机的实测现状（没有 VS Installer、SDK 注册表键不存在、winget 可用），
+以及为什么 UAC 那一下必须由人自己按。
+
 ### 核心逻辑测试
 
 `model.rs` / `nl_time.rs` / `logic.rs` / `gantt.rs` / `deps.rs` / `cli.rs` /
@@ -331,6 +336,7 @@ testkit/           纯逻辑测试工程（独立 workspace，不依赖 GPUI）
 | [docs/IMPLEMENTATION-NOTES.md](docs/IMPLEMENTATION-NOTES.md) | 本项目的技术选型、踩坑记录、复用检查表 |
 | [docs/PLAN-views-and-time-editing.md](docs/PLAN-views-and-time-editing.md) | 视图 / 时间编辑那一轮的设计与实施记录 |
 | [docs/PLAN-delegation.md](docs/PLAN-delegation.md) | 委派 / 负责人：为什么做成台账、砍掉了什么、验收到哪一步 |
+| [docs/WINDOWS-SDK-RELEASE-BUILD.md](docs/WINDOWS-SDK-RELEASE-BUILD.md) | 装 Windows SDK 补标准 release 的人工步骤与 UAC 授权指引 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 提交规范 |
 
 ## 提交规范
