@@ -184,6 +184,11 @@ pub struct TodoApp {
     pub is_dark: bool,
     /// 滚动条显示模式：0 = 滚动时、1 = 悬停、2 = 常驻（默认）。
     /// 用 u8 而不是直接存库枚举，是为了持久化时不依赖第三方类型的 serde 实现。
+    /// 回收站里等待二次确认的那条。切换导航 / 视图时清掉，
+    /// 免得「确认删除」的待命状态悄悄留到别的列表上。
+    pub pending_purge: Option<u64>,
+    /// 回收站「清空」的二次确认待命状态。
+    pub pending_empty_trash: bool,
     pub scrollbar_mode: u8,
     /// 当前时间戳缓存，避免一次渲染内多次系统调用导致分组不一致。
     pub now: i64,
@@ -197,7 +202,28 @@ impl Focusable for TodoApp {
 
 impl TodoApp {
     fn new(window: &mut Window, cx: &mut Context<Self>, args: &LaunchArgs) -> Self {
-        let data = load_data();
+        let mut data = load_data();
+        // 启动时回收超期 / 超量的条目。放在加载而不是每次删除时做：
+        // 回收站的清理是「慢慢堆积」的问题，没必要为每条删除都扫一遍全表。
+        let purged = data.prune_trash(
+            Local::now().timestamp(),
+            model::TRASH_KEEP_DAYS,
+            model::TRASH_KEEP_COUNT,
+        );
+        let mut purged_note: Option<String> = None;
+        if purged > 0 {
+            // 落盘失败不影响本次运行（内存里已经是对的），但必须说出来——
+            // 否则下次启动又会清一遍，用户看到的是「回收站自己反复少东西」
+            match save_data(&data) {
+                Ok(()) => {
+                    purged_note =
+                        Some(format!("回收站已自动清理 {purged} 项（超过保留期或数量上限）"));
+                }
+                Err(e) => {
+                    purged_note = Some(format!("回收站自动清理后保存失败：{e}"));
+                }
+            }
+        }
         let title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("添加任务，例如：今天10点开会")
         });
@@ -254,6 +280,12 @@ impl TodoApp {
                 )
                 .into(),
             );
+        }
+
+        // 回收站自动清理的结果优先显示：它是「数据少了」的解释，
+        // 比启动参数那类提示更要紧，不写清楚用户会以为东西被删丢了
+        if let Some(note) = purged_note {
+            hint = Some(SharedString::from(note));
         }
 
         // 甘特图初始筛选：默认隐藏已完成，两个开关可按启动参数翻转
@@ -316,6 +348,8 @@ impl TodoApp {
             hint,
             is_dark: args.dark,
             scrollbar_mode: 2,
+            pending_purge: None,
+            pending_empty_trash: false,
             now: Local::now().timestamp(),
         };
         app
@@ -344,17 +378,16 @@ impl TodoApp {
             .data
             .todos
             .iter()
-            .filter(|t| self.nav_matches(t))
-            .filter(|t| self.gantt_filter.accepts_owner(&t.owner))
+            .filter(|t| logic::in_scope_for_nav(&self.nav, t, self.now))
+            .filter(|t| self.gantt_filter.accepts_owner(&t.owner) || self.is_trash_nav())
             .collect();
         logic::sort_todos(&mut v, self.now);
         v
     }
 
-    fn nav_matches(&self, t: &Todo) -> bool {
-        // 判定住在 logic 里，跳转前的可见性预判用的是同一个函数——
-        // 两份实现迟早对不上（见 logic::nav_shows 的注释）
-        logic::nav_shows(&self.nav, t, self.now)
+    /// 当前导航是不是回收站。
+    pub fn is_trash_nav(&self) -> bool {
+        matches!(self.nav, Nav::Smart(logic::SmartList::Trash))
     }
 
     /// 当前导航的标题。
@@ -371,13 +404,13 @@ impl TodoApp {
     }
 
     /// 智能清单的未完成计数（同样受负责人范围影响，好让侧边栏的数字
-    /// 和点进去看到的列表对得上）。
+    /// 和点进去看到的列表对得上）。回收站那档数的是被删的条数。
     pub fn smart_count(&self, s: SmartList) -> usize {
         self.data
             .todos
             .iter()
-            .filter(|t| s.matches(t, self.now))
-            .filter(|t| self.gantt_filter.accepts_owner(&t.owner))
+            .filter(|t| logic::in_scope_for_nav(&Nav::Smart(s), t, self.now))
+            .filter(|t| self.gantt_filter.accepts_owner(&t.owner) || s == SmartList::Trash)
             .count()
     }
 
@@ -434,8 +467,56 @@ impl TodoApp {
         cx.notify();
     }
 
+    /// 删除任务 = 进回收站（软删除）。
+    ///
+    /// 附件实体**保留在磁盘**：删掉的话恢复回来就是个空壳，
+    /// 那比不能恢复更糟。真正清磁盘只发生在彻底删除与超期清理时。
     pub fn remove_todo(&mut self, id: u64, cx: &mut Context<Self>) {
-        // 任务上的附件实体一并清掉，避免数据目录里堆孤儿文件
+        let now = Local::now().timestamp();
+        let Some(t) = self.data.todo_by_id_mut(id) else {
+            return;
+        };
+        if t.is_deleted() {
+            return;
+        }
+        t.deleted_at = Some(now);
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        self.data.sync_tags();
+        self.persist();
+        self.hint = Some(SharedString::from("已移入回收站，可在「回收站」里恢复"));
+        cx.notify();
+    }
+
+    /// 从回收站恢复。原清单已经不在了就落到收集箱，并告知用户。
+    pub fn restore_todo(&mut self, id: u64, cx: &mut Context<Self>) {
+        // 先读一遍：`todo_by_id_mut` 会可变借用整个 data，之后再读 lists 就冲突了
+        let (title, list_id) = match self.data.todo_by_id(id) {
+            Some(t) => (t.title.clone(), t.list_id),
+            None => return,
+        };
+        let moved = !self.data.lists.iter().any(|l| l.id == list_id);
+        let Some(t) = self.data.todo_by_id_mut(id) else {
+            return;
+        };
+        t.deleted_at = None;
+        if moved {
+            t.list_id = model::INBOX_LIST_ID;
+        }
+        self.data.sync_tags();
+        self.persist();
+        self.hint = Some(SharedString::from(if moved {
+            format!("已恢复「{title}」，原清单不存在，已放入收集箱")
+        } else {
+            format!("已恢复「{title}」")
+        }));
+        cx.notify();
+    }
+
+    /// **不可逆**地删除一条：连同附件实体一起从磁盘抹掉。只应由二次确认后
+    /// 的按钮调用；回收站里的条目走这里，正常任务走 `remove_todo`。
+    pub fn purge_todo(&mut self, id: u64, cx: &mut Context<Self>) {
         for att in self.data.take_todo_attachments(id) {
             let _ = files::remove(&att);
             self.expanded_attachments.retain(|x| *x != att.id);
@@ -449,6 +530,17 @@ impl TodoApp {
         cx.notify();
     }
 
+    /// 清空回收站（不可逆）。
+    pub fn empty_trash(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self.data.trash_todos().into_iter().map(|t| t.id).collect();
+        let n = ids.len();
+        for id in ids {
+            self.purge_todo(id, cx);
+        }
+        self.hint = Some(SharedString::from(format!("已永久删除 {n} 项")));
+        cx.notify();
+    }
+
     pub fn set_nav(&mut self, nav: Nav, cx: &mut Context<Self>) {
         self.sync_notes(cx);
         // 清单筛选跟随导航（阶段 D）：侧边栏是唯一的清单选择入口，
@@ -456,6 +548,8 @@ impl TodoApp {
         self.gantt_filter.list_ids = logic::list_ids_from_nav(&nav);
         self.nav = nav;
         self.selected = None;
+        // 「确认删除」的待命状态不能跨导航留着
+        self.pending_purge = None;
         self.show_new_list = false;
         self.editing_list = None;
         self.hint = None;
@@ -1348,7 +1442,7 @@ impl TodoApp {
             .data
             .todos
             .iter()
-            .filter(|t| t.id != id && !taken.contains(&t.id))
+            .filter(|t| t.id != id && !taken.contains(&t.id) && !t.is_deleted())
             .filter(|t| q.is_empty() || t.title.to_lowercase().contains(&q))
             .filter(|t| !deps::would_cycle(&self.data.todos, id, t.id))
             .map(|t| (t.id, t.title.clone()))

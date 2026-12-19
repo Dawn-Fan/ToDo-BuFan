@@ -21,7 +21,16 @@ use std::sync::OnceLock;
 use crate::files::Attachment;
 
 /// 当前数据格式版本号。
-pub const DATA_VERSION: u32 = 5;
+pub const DATA_VERSION: u32 = 6;
+
+/// 回收站条目保留天数，超期自动永久删除。
+pub const TRASH_KEEP_DAYS: i64 = 30;
+
+/// 回收站条目数上限，超出后从最旧的开始永久删除。
+///
+/// 两个上限都要有：只按天数，批量删几百条会把数据文件撑爆；
+/// 只按条数，一条误删放半年就再也找不回来。
+pub const TRASH_KEEP_COUNT: usize = 500;
 
 /// 收集箱清单的固定 ID：迁移旧数据时所有任务都归入这里。
 pub const INBOX_LIST_ID: u64 = 1;
@@ -239,6 +248,14 @@ pub struct Todo {
     /// 状态不单独存字段，一律由 [`crate::hand::hand_state`] 推导。
     #[serde(default)]
     pub hand_log: Vec<crate::hand::HandEvent>,
+    /// 删除时刻。`Some` = 在回收站里，`None` = 正常存在。
+    ///
+    /// 用「同一份 todos + 标记位」而不是独立的 `trash` 数组：恢复时不用处理
+    /// ID 冲突、不用搬对象，任务上的子任务 / 附件 / 交接日志原样保留。
+    /// 代价是**所有读取路径都得过滤**，所以判定收口在 [`Todo::is_deleted`]，
+    /// 并由 `trash_is_invisible_everywhere` 那条测试兜着。
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
 }
 
 fn default_list_id() -> u64 {
@@ -270,7 +287,13 @@ impl Todo {
             completed_at: None,
             owner: String::new(),
             hand_log: Vec::new(),
+            deleted_at: None,
         }
+    }
+
+    /// 是否在回收站里。**所有读取路径都走这个判定**，不要各自写 `deleted_at.is_some()`。
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_at.is_some()
     }
 
     /// 是否已到期：未完成且截止时间早于当前时刻。
@@ -497,6 +520,10 @@ impl AppData {
         use std::collections::HashMap;
         let mut map: HashMap<String, OwnerStat> = HashMap::new();
         for t in &self.todos {
+            // 回收站里的任务不算任何人的负荷——它已经不在待办里了
+            if t.is_deleted() {
+                continue;
+            }
             let name = t.owner.trim();
             if name.is_empty() {
                 continue;
@@ -528,10 +555,46 @@ impl AppData {
     }
 
     /// 我自己手上（owner 为空）的未完成任务数。
+    /// 回收站里的任务，按删除时间倒序（最新删的在最上面）。
+    pub fn trash_todos(&self) -> Vec<&Todo> {
+        let mut v: Vec<&Todo> = self.todos.iter().filter(|t| t.is_deleted()).collect();
+        v.sort_by(|a, b| {
+            b.deleted_at
+                .unwrap_or(0)
+                .cmp(&a.deleted_at.unwrap_or(0))
+                .then(b.id.cmp(&a.id))
+        });
+        v
+    }
+
+    pub fn trash_count(&self) -> usize {
+        self.todos.iter().filter(|t| t.is_deleted()).count()
+    }
+
+    /// 清掉超期与超量的回收站条目，返回被**永久**删除的条数。
+    ///
+    /// 两个上限都要有：只按天数，用户批量删几百条就会把数据文件撑爆；
+    /// 只按条数，一条误删放半年就再也找不回来。
+    pub fn prune_trash(&mut self, now: i64, keep_days: i64, keep_count: usize) -> usize {
+        let cutoff = now - keep_days.max(0) * 86_400;
+        let mut doomed: Vec<u64> = self
+            .trash_todos()
+            .into_iter()
+            .enumerate()
+            .filter(|(i, t)| *i >= keep_count || t.deleted_at.unwrap_or(0) < cutoff)
+            .map(|(_, t)| t.id)
+            .collect();
+        doomed.sort_unstable();
+        let n = doomed.len();
+        self.todos.retain(|t| !doomed.contains(&t.id));
+        n
+    }
+
+    /// 我自己手上（owner 为空）的未完成任务数。回收站里的不算。
     pub fn my_open_count(&self) -> usize {
         self.todos
             .iter()
-            .filter(|t| t.owner.trim().is_empty() && !t.completed)
+            .filter(|t| t.owner.trim().is_empty() && !t.completed && !t.is_deleted())
             .count()
     }
 
@@ -1271,6 +1334,112 @@ mod tests {
 
         assert_eq!(data.open_count_in_list(2), 1, "已完成任务不计入未完成数");
         assert_eq!(data.open_count_in_list(INBOX_LIST_ID), 0);
+    }
+
+    #[test]
+    fn deleted_task_is_invisible_in_every_read_path() {
+        // 软删除最大的风险就是「漏一处过滤，已删任务从某个角落冒出来」。
+        // 这条测试把每个取数入口都点一遍，漏一个就红。
+        let now = 1_700_000_000;
+        let mut data = AppData::default();
+        data.lists
+            .push(TaskList::new(2, "工作".into(), 0xFF9A2E, "briefcase".into(), 1));
+        let mut alive = Todo::new(1, "活着".into(), 2, Some(now - 100), Priority::High);
+        alive.tags.push("汇报".into());
+        let mut gone = Todo::new(2, "已删".into(), 2, Some(now - 100), Priority::High);
+        gone.tags.push("汇报".into());
+        gone.deleted_at = Some(now - 60);
+        data.todos.push(alive);
+        data.todos.push(gone);
+        data.sync_tags();
+
+        // 甘特图两条取数路径
+        let refs: Vec<&Todo> = data.todos.iter().collect();
+        let f = crate::gantt::GanttFilter::default();
+        assert_eq!(
+            crate::gantt::filter_todos(&refs, &f, now)
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "甘特图筛选不该看到已删任务"
+        );
+        assert_eq!(
+            crate::gantt::scoped_todos(&data.todos, &f)
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "日历 / 统计的取数不该看到已删任务"
+        );
+        // 提醒中心两档
+        assert_eq!(crate::logic::reminder_count(&data.todos, now), 1);
+        assert_eq!(
+            crate::logic::build_reminders(&data.todos, now, 9)
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "铃铛里不该出现已删任务"
+        );
+        // 负责人负荷与「我自己」计数
+        let mut zhang = Todo::new(3, "派出去".into(), 2, None, Priority::None);
+        zhang.owner = "张三".into();
+        zhang.deleted_at = Some(now - 10);
+        data.todos.push(zhang);
+        assert_eq!(
+            data.distinct_owners()
+                .into_iter()
+                .map(|o| o.name)
+                .collect::<Vec<_>>(),
+            Vec::<String>::new(),
+            "已删的派活不该算进任何人的负荷"
+        );
+        // 回收站自己那一份
+        assert_eq!(data.trash_count(), 2);
+        assert_eq!(
+            data.trash_todos()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![3, 2],
+            "按删除时间倒序：刚删的 3 在 2 前面"
+        );
+    }
+
+    #[test]
+    fn trash_prune_respects_both_limits() {
+        let now: i64 = 1_700_000_000;
+        let day: i64 = 86_400;
+        let mut data = AppData::default();
+        for i in 0..5u64 {
+            let mut t = Todo::new(i, format!("删{i}"), INBOX_LIST_ID, None, Priority::None);
+            // 0 号最旧（40 天前），4 号最新
+            t.deleted_at = Some(now - (40 - i as i64 * 5) * day);
+            data.todos.push(t);
+        }
+        // 只超期，不超量
+        let n = data.prune_trash(now, 30, 500);
+        assert_eq!(n, 2, "40 天前和 35 天前那两条超期；正好 30 天的那条要留下");
+        assert_eq!(data.trash_count(), 3);
+
+        // 只超量，不超期：留 2 条，从最旧的开始丢
+        let n = data.prune_trash(now, 365, 2);
+        assert_eq!(n, 1, "超出上限的最旧一条应被清掉");
+        assert_eq!(data.trash_count(), 2);
+        let left: Vec<u64> = data.trash_todos().iter().map(|t| t.id).collect();
+        assert_eq!(left, vec![4, 3], "留下的应是最新两条，且按删除时间倒序");
+    }
+
+    #[test]
+    fn v5_data_loads_with_nothing_in_trash() {
+        // 旧文件没有 deleted_at 字段，读进来必须全是「没被删」
+        // （completed / created_at 没有 serde 默认值，所以样例里要给全）
+        let json = r#"{"version":5,"lists":[],"tags":[],"todos":[{"id":1,"title":"老任务","list_id":1,"completed":false,"created_at":1600000000}],"next_id":2,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1}"#;
+        let data = parse_data(json);
+        assert_eq!(data.todos.len(), 1);
+        assert!(!data.todos[0].is_deleted(), "缺字段应视为未删除");
+        assert_eq!(data.trash_count(), 0);
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub enum SmartList {
     Next7Days,
     Inbox,
     Done,
+    /// 回收站（软删除的任务）
+    Trash,
 }
 
 impl SmartList {
@@ -30,10 +32,11 @@ impl SmartList {
             SmartList::Next7Days => "最近 7 天",
             SmartList::Inbox => "收集箱",
             SmartList::Done => "已完成",
+            SmartList::Trash => "回收站",
         }
     }
 
-    pub fn all() -> [SmartList; 7] {
+    pub fn all() -> [SmartList; 8] {
         [
             SmartList::All,
             SmartList::Today,
@@ -42,6 +45,7 @@ impl SmartList {
             SmartList::Next7Days,
             SmartList::Inbox,
             SmartList::Done,
+            SmartList::Trash,
         ]
     }
 
@@ -55,6 +59,7 @@ impl SmartList {
             SmartList::Next7Days => "calendar-range",
             SmartList::Inbox => "inbox",
             SmartList::Done => "circle-check",
+            SmartList::Trash => "trash",
         }
     }
 
@@ -68,6 +73,7 @@ impl SmartList {
             SmartList::Next7Days => "next7",
             SmartList::Inbox => "inbox",
             SmartList::Done => "done",
+            SmartList::Trash => "trash",
         }
     }
 
@@ -84,6 +90,7 @@ impl SmartList {
             "最近7天" | "最近 7 天" | "未来7天" => return Some(SmartList::Next7Days),
             "收集箱" => return Some(SmartList::Inbox),
             "已完成" => return Some(SmartList::Done),
+            "回收站" | "已删除" | "垃圾桶" => return Some(SmartList::Trash),
             _ => {}
         }
         Self::all().into_iter().find(|s| s.key() == lower)
@@ -92,6 +99,9 @@ impl SmartList {
     /// 判断任务是否属于该智能清单。`now` 为当前时间戳，便于测试。
     pub fn matches(self, t: &Todo, now: i64) -> bool {
         match self {
+            // 回收站是唯一一个「只要被删掉的」，其余各档都只看活着的任务；
+            // 这层区分由 [`in_scope_for_nav`] 统一负责，别在这里各写一遍
+            SmartList::Trash => t.is_deleted(),
             SmartList::All => !t.completed,
             SmartList::Overdue => group_of(t, now) == Group::Overdue,
             // 判定与提醒中心、侧边栏计数共用同一个函数，避免三处数字对不上
@@ -232,6 +242,18 @@ impl ReminderKind {
 /// 派出去超过这么多天没回音就算「该催」。
 pub const CHASE_GRACE_DAYS: i64 = 3;
 
+/// 任务列表取数判定：这个任务在当前导航下该不该出现。
+///
+/// 把「活着的」和「属于这个导航」合成**一个**函数，是因为回收站是唯一的例外——
+/// 它只显示被删的。如果各处自己拼 `!deleted && nav_matches`，
+/// 迟早有一处忘了加过滤，已删任务就从某个角落冒出来（NOTES §4.20）。
+pub fn in_scope_for_nav(nav: &Nav, t: &Todo, now: i64) -> bool {
+    if matches!(nav, Nav::Smart(SmartList::Trash)) {
+        return t.is_deleted();
+    }
+    !t.is_deleted() && nav_shows(nav, t, now)
+}
+
 /// 从别的视图跳回任务列表看某个任务时，需要动哪些状态才能让它真的可见。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JumpPlan {
@@ -345,7 +367,7 @@ pub fn build_reminders(todos: &[Todo], now: i64, per_group: usize) -> Vec<Remind
     ] {
         let mut group: Vec<Reminder> = todos
             .iter()
-            .filter(|t| !t.completed)
+            .filter(|t| !t.completed && !t.is_deleted())
             .filter_map(|t| {
                 reminder_kind(t, now, day_start, day_end, week_end).filter(|k| *k == kind)?;
                 Some(Reminder {
@@ -372,7 +394,7 @@ pub fn reminder_count(todos: &[Todo], now: i64) -> usize {
     let week_end = day_start + 7 * 86_400;
     todos
         .iter()
-        .filter(|t| !t.completed)
+        .filter(|t| !t.completed && !t.is_deleted())
         .filter(|t| reminder_kind(t, now, day_start, day_end, week_end).is_some())
         .count()
 }

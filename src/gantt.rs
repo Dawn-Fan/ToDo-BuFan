@@ -895,6 +895,7 @@ pub fn filter_todos<'a>(todos: &[&'a Todo], f: &GanttFilter, now: i64) -> Vec<&'
     todos
         .iter()
         .copied()
+        .filter(|t| !t.is_deleted())
         .filter(|t| !(f.hide_completed && t.completed))
         .filter(|t| !f.only_overdue || is_overdue_at(t, now))
         .filter(|t| f.accepts_priority(t.priority))
@@ -912,6 +913,7 @@ pub fn filter_todos<'a>(todos: &[&'a Todo], f: &GanttFilter, now: i64) -> Vec<&'
 pub fn scoped_todos<'a>(todos: &'a [Todo], f: &GanttFilter) -> Vec<&'a Todo> {
     todos
         .iter()
+        .filter(|t| !t.is_deleted())
         .filter(|t| f.accepts_list(t.list_id))
         .filter(|t| f.accepts_owner(&t.owner))
         .collect()
