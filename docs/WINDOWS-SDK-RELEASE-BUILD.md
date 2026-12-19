@@ -205,12 +205,13 @@ cargo +stable-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-g
 ## 8. 怎么确认这次「真的」走了 fxc 预编译
 
 ```powershell
-$repo = 'C:\Users\40423\.qwenworkcn\workspace\339e2b68-1539-466f-94ae-0652ea43db57\dida-gpui'
-Get-ChildItem "$repo\target\x86_64-pc-windows-gnu\release\build" -Recurse -Filter shaders_bytes.rs |
+# 在仓库根目录下执行，不用填绝对路径
+Get-ChildItem ".\target\x86_64-pc-windows-gnu\release\build" -Recurse -Filter shaders_bytes.rs |
     Select-Object FullName, Length, LastWriteTime
 ```
 
-- 有 `shaders_bytes.rs` 且体积在几十 KB 量级 → fxc 跑过了，着色器是**预编译**进二进制的。
+- 有 `shaders_bytes.rs` 且体积在几百 KB（本机实测 368KB）→ fxc 跑过了，
+  着色器是**预编译**进二进制的。
 - 找不到这个文件 → 要么编译失败，要么 `debug_assertions` 还是开着的（回到第 7 节第三条）。
 
 再补一个体感判据：标准 release 的冷启动**没有**那 100–300ms 的着色器编译停顿。
