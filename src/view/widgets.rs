@@ -74,7 +74,7 @@ pub fn circle_checkbox(
     }))
 }
 
-/// 优先级色条：任务行最左侧的竖条，对应滴答清单的行首色条。
+/// 优先级色条：任务行最左侧的竖条。
 /// `None` 档返回透明占位，保持所有行文字对齐；已完成任务置灰。
 pub fn priority_bar(priority: Priority, completed: bool) -> impl IntoElement {
     let color: Hsla = if priority == Priority::None {

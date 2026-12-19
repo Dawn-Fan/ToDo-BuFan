@@ -11,11 +11,9 @@ fi
 repo="$(git rev-parse --show-toplevel)"
 workspace="$(cd "$repo/.." && pwd)"
 tc="$workspace/.toolchain"
-# 测试工程已收进仓库；旧的外部目录 dida-core-test 仅作兼容回退
+# 测试工程已收进仓库，不再回退到任何外部目录——
+# 旧的外部路径既不存在也不该被引用（会牵出已废弃的产品名）
 test_proj="$repo/testkit"
-if [[ ! -d "$test_proj" && -d "$workspace/dida-core-test" ]]; then
-  test_proj="$workspace/dida-core-test"
-fi
 
 # 没有沙盒工具链时（如 CI 或他人克隆）跳过，避免阻塞提交；
 # 但测试工程缺失是异常，必须报错而不是静默放行

@@ -717,7 +717,7 @@ pub fn set_data_path(path: impl Into<PathBuf>) -> bool {
     DATA_PATH_OVERRIDE.set(path.into()).is_ok()
 }
 
-/// 应用数据目录名（改名前叫 `dida-gpui`）。
+/// 应用数据目录名。改名前的旧目录名见 `LEGACY_APP_DIR`。
 pub const APP_DIR: &str = "todo-bufan";
 
 /// 改名前的旧数据目录名。启动时若新目录里还没有数据，会把旧目录搬过来。
@@ -743,7 +743,7 @@ pub fn data_path() -> PathBuf {
     dir.join(DATA_FILE)
 }
 
-/// 把旧目录 `dida-gpui` 里的数据搬到新目录 `todo-bufan`。
+/// 把 `LEGACY_APP_DIR` 指向的旧目录搬到 `APP_DIR`。
 ///
 /// 规则：
 /// - 旧目录不存在，或新目录里已经有 `todos.json` 时什么都不做（绝不覆盖用户数据）；
@@ -1593,7 +1593,7 @@ mod tests {
             .is_empty());
     }
 
-    // ── 数据目录迁移（dida-gpui → todo-bufan）──────────────
+    // ── 数据目录迁移（LEGACY_APP_DIR → APP_DIR）────────────
 
     fn temp_base(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1732,7 +1732,7 @@ mod tests {
     /// 每个用例自己的临时目录；不能共用 process::id()，测试是并行跑的。
     fn tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "dida-persist-{tag}-{}-{:?}",
+            "bufan-persist-{tag}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

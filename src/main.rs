@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-//! dida-gpui（应用名「Todo不烦」）—— 用 Rust + GPUI 构建的四栏待办应用。
+//! todo-bufan（应用名「Todo不烦」）—— 用 Rust + GPUI 构建的四栏待办应用。
 //!
 //! 四栏布局：
 //! 1. 最左窄图标栏：视图切换（任务 / 甘特图 / 统计）与全局操作；
@@ -1936,7 +1936,7 @@ fn main() {
                 window_min_size: Some(size(px(1040.0), px(620.0))),
                 window_background: WindowBackgroundAppearance::Opaque,
                 titlebar: Some(titlebar),
-                app_id: Some("dida-todo".into()),
+                app_id: Some("todo-bufan".into()),
                 focus: true,
                 show: true,
                 ..TitleBar::window_options()

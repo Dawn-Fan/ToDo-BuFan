@@ -361,6 +361,9 @@ cannot read dida_gpui::TodoApp while it is already being updated
 fatal runtime error: failed to initiate panic, error 5, aborting
 ```
 
+（日志里的 `dida_gpui` 是当时的 crate 名，现已改名 `todo_bufan`。
+这段是真实历史输出，原样保留——改掉引文就等于篡改证据。）
+
 原因是在 `render(app: &TodoApp, …, cx: &mut Context<TodoApp>)` 的调用链里又写了
 `cx.entity().read(cx)`。`Context<TodoApp>` 已经持有这个实体的可变借用，再 read 一次
 就是重入，GPUI 直接 panic；而且这个 panic 走的是 `abort`，**连 backtrace 都拿不到**。
@@ -605,11 +608,11 @@ cx.spawn(async move |this, cx| {
 
 测试工程需要单独维护一份 `Cargo.toml`，只列纯逻辑依赖（`serde` / `serde_json` /
 `chrono` / `dirs` / `regex`），并在里面写一个空的 `[workspace]` 把它声明成独立
-workspace——否则它会被上层的 `dida-gpui` 包吸收，`cargo test` 就会连带编译整个
+workspace——否则它会被上层的 `todo-bufan` 包吸收，`cargo test` 就会连带编译整个
 GPUI 依赖树，提交门禁跑不动。
 
 **它为什么必须在仓库里**：最初这个工程放在仓库外的同级目录，结果一次提交里
-`git add ../dida-core-test/...` 直接报错，代码入库了、测试模块的 `#[path]` 注册
+`git add ../<外部测试工程>/...` 直接报错，代码入库了、测试模块的 `#[path]` 注册
 却没进去——换台机器就是「测试引用了不存在的模块」。测试工程属于项目本身，
 应当跟着仓库走。
 

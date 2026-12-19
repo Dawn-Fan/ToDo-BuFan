@@ -147,6 +147,28 @@ pub const LEGACY_APP_DIR: &str = "dida-gpui";
 改名脚本必须用词边界匹配（`(^|[^a-z])dida([^a-z]|$)`），
 否则会连 `Candidate` / `dedup_candidates` / `apply_candidate` 一起改坏。
 
+### 5.1 实际执行结果
+
+逐条精确替换（不是全局 sed），完成后 `src/` 里 `dida` 与「滴答清单」双双清零。
+刻意保留的三处，都写了对应说明：
+
+| 位置 | 为什么留 |
+|---|---|
+| `LEGACY_APP_DIR = "dida-gpui"` | 磁盘上真实存在的旧数据目录，见 BRAND-03 |
+| README 数据目录一节 | 告诉用户老数据在哪、怎么搬，见 BRAND-06 同段说明 |
+| NOTES §4.22 的报错引文 `dida_gpui::TodoApp` | 历史崩溃日志是证据，改掉等于篡改；已加括注说明当时的 crate 名 |
+
+另外顺手清掉了 `.githooks/pre-commit` 里指向外部 `dida-core-test` 的死回退——
+那个目录早已不存在，留着既是品牌引用也是误导。
+
+**没做成的一件事**：本地工程目录 `dida-gpui/` 没能改名。子目录可以随便改，
+顶层报「另一个程序正在使用此文件」，说明是托管工作区运行时占着这个目录句柄。
+目录名不属于 git 内容，克隆下来不受影响；释放后 `ren dida-gpui todo-bufan` 即可。
+记在 BRAND-06。
+
+**验证**：`cargo build` 产物变成 `todo-bufan.exe`，`Cargo.lock` 包名同步更新，
+295 个测试全绿、零警告。
+
 ## 6. 验收标准
 
 **自动测试**

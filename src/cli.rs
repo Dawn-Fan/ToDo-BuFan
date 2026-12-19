@@ -114,7 +114,7 @@ pub fn parse_priority_list(text: &str) -> Result<Vec<String>, String> {
 
 /// 用法说明文本。
 pub const USAGE: &str = "\
-用法：dida-gpui [参数]
+用法：todo-bufan [参数]
 
   --view=tasks|calendar|gantt|stats  启动后直接进入指定视图
   --nav=<导航>                all | today | overdue | awaiting | next7 | inbox | done | list:<ID> | tag:<名称>

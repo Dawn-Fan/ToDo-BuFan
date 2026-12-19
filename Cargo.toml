@@ -1,8 +1,8 @@
 [package]
-name = "dida-gpui"
+name = "todo-bufan"
 version = "0.1.0"
 edition = "2021"
-description = "A minimal Dida365-style todo app built with Rust, GPUI and Apple HIG components"
+description = "A four-pane todo app built with Rust, GPUI and Apple HIG components"
 
 [dependencies]
 # Apple HIG 组件库（整套 macOS 风格控件），底层基于跨平台的 gpui-kit
