@@ -2314,7 +2314,7 @@ mod tests {
         let mut data = AppData::default();
         data.lists
             .push(TaskList::new(2, "工作".into(), 0xFF9A2E, "briefcase".into(), 1));
-        let mut mk = |id: u64, owner: &str, tag: &str| {
+        let mk = |id: u64, owner: &str, tag: &str| {
             let mut t = Todo::new(id, format!("任务{id}"), 2, None, Priority::None);
             t.owner = owner.into();
             t.tags.push(tag.into());

@@ -1,0 +1,33 @@
+Todo不烦 (ToDo-BuFan) {version} — Windows x64
+
+【怎么运行】
+1. 把压缩包里三个文件一起解压到任意文件夹
+2. 双击 todo-bufan.exe
+3. 首次运行会自动创建数据文件，不需要提前建：
+   %APPDATA%\todo-bufan\todos.json
+
+【没有安装步骤，也不需要管理员权限】
+单文件绿色版，不写注册表、不装服务。删除文件夹即卸载，
+但请先备份上面那个 todos.json（程序自己也会在同目录 backups 子文件夹里留每日备份）。
+
+【如果 Windows 提示"已保护你的电脑"】
+本程序没有代码签名证书（签名需要购买证书并走验证流程），SmartScreen 可能拦截。
+点"更多信息"再点"仍要运行"即可。这是预期行为，不是病毒。
+
+【命令行参数（可选，主要用于排查问题）】
+  todo-bufan.exe --help              查看全部参数
+  --view=tasks|calendar|gantt|stats  指定启动视图
+  --nav=today|overdue|done|trash     指定启动清单
+  --zoom=day|week|month              甘特图缩放档位
+  --data="D:\path\todos.json"        指定数据文件（换设备 / 做试验时用）
+  --dark                             深色主题启动
+  --settings                         启动即打开设置面板
+
+【数量没有上限】
+清单、标签、负责人、子任务、附件都可以一直加。侧边栏可以滚动，
+详情面板里的清单行和负责人行会自动换行，不会因为条目变多就把
+「+」按钮顶出屏幕或者把名字截断。
+
+【系统要求】
+Windows 10 / 11 x64。程序使用 GPU 加速渲染，极老显卡上若出现黑屏，
+更新集成显卡驱动后再试。
