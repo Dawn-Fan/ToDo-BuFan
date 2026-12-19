@@ -113,6 +113,40 @@ pub fn tag_chip(name: &str, color: u32, pal: &Palette) -> impl IntoElement {
         )
 }
 
+/// 决定一行里显示几个标签、折掉几个。
+///
+/// 单独抽出来是因为列表行和详情面板都要用，而「折几个」这个判断
+/// 写两遍迟早会漂（§4.20）。纯函数，直接单测。
+///
+/// 返回 `(显示的数量, 被折掉的数量)`。`per_row` 已经在 `Settings::clamp`
+/// 里钳到 1..=8，这里不再兜底——兜底会让越界值悄悄生效而不是暴露出来。
+pub fn split_tags(total: usize, per_row: usize) -> (usize, usize) {
+    if total <= per_row {
+        (total, 0)
+    } else {
+        (per_row, total - per_row)
+    }
+}
+
+/// 「+N」折叠标记。刻意不可点：它只是说明「这里还有」，
+/// 真正的全部标签在详情面板里。做成可点的入口反而多一个状态要维护。
+pub fn more_tag_chip(count: usize, pal: &Palette) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(pal.chip_bg)
+        .flex_none()
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(pal.text_tertiary)
+                .child(format!("+{count}")),
+        )
+}
+
 /// 带图标的元信息条目（清单名、日期等）。
 pub fn meta_item(icon: IconName, text: String, color: Hsla) -> impl IntoElement {
     div()
@@ -266,4 +300,44 @@ pub fn progress_bar(progress: u8, color: Hsla, track: Hsla, width: f32) -> impl 
                 .rounded(px(2.0))
                 .bg(color),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_tags;
+
+    #[test]
+    fn under_the_limit_shows_everything() {
+        assert_eq!(split_tags(0, 3), (0, 0));
+        assert_eq!(split_tags(2, 3), (2, 0));
+    }
+
+    #[test]
+    fn exactly_at_the_limit_does_not_show_a_marker() {
+        // 差一错误的经典位置：刚好等于上限时不该冒出「+0」。
+        // 上一轮两个缺陷都是「超过 N 个」这个边界没测到，这条钉死等号那侧。
+        assert_eq!(split_tags(3, 3), (3, 0));
+        assert_eq!(split_tags(1, 1), (1, 0));
+    }
+
+    #[test]
+    fn one_past_the_limit_folds_exactly_the_overflow() {
+        assert_eq!(split_tags(4, 3), (3, 1));
+        assert_eq!(split_tags(10, 3), (3, 7));
+        assert_eq!(split_tags(5, 1), (1, 4), "上限 1 时也要留一个，不能整行空掉");
+    }
+
+    #[test]
+    fn shown_plus_hidden_always_equals_total() {
+        for total in 0..40usize {
+            for per in 1..=8usize {
+                let (shown, hidden) = split_tags(total, per);
+                assert_eq!(shown + hidden, total, "total={total} per={per}");
+                assert!(shown <= per.min(total), "显示数不能同时超过上限和总数");
+                if hidden > 0 {
+                    assert_eq!(shown, per, "既然折了，就该正好显示满上限");
+                }
+            }
+        }
+    }
 }

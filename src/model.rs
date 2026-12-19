@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use crate::files::Attachment;
 
 /// 当前数据格式版本号。
-pub const DATA_VERSION: u32 = 7;
+pub const DATA_VERSION: u32 = 8;
 
 /// 回收站条目保留天数，超期自动永久删除。
 pub const TRASH_KEEP_DAYS: i64 = 30;
@@ -391,6 +391,28 @@ pub struct Settings {
     /// 每日备份保留份数
     #[serde(default = "default_backup_keep")]
     pub backup_keep: usize,
+    /// 任务行 / 详情面板里最多直接显示几个标签，其余折成「+N」。
+    /// 标签数量没有上限，一行放不下就会把后面的元信息（截止日期、备注图标）顶掉，
+    /// 所以折不折、折几个要可调。见 BUG-03 / BUG-04。
+    #[serde(default = "default_tags_per_row")]
+    pub tags_per_row: usize,
+    /// 开机自启动。真正的状态在注册表 Run 键里，这里只是「我希望是这样」，
+    /// 启动时会用实际注册表状态覆盖它——否则用户手动删了 Run 键，界面还在说已开启。
+    #[serde(default)]
+    pub autostart: bool,
+    /// 点关闭按钮时最小化到任务栏而不是退出。
+    /// 注意这是「任务栏常驻」而不是「系统托盘」：GPUI 0.3.9 没有任何 tray API
+    /// （gpui-pre / gpui-base / gpui-kit 三个 crate 里 grep 命中 0），
+    /// 做真托盘要手写 Shell_NotifyIcon 加独立消息循环。
+    #[serde(default = "default_true")]
+    pub close_to_taskbar: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_tags_per_row() -> usize {
+    3
 }
 
 fn default_scrollbar_mode() -> u8 {
@@ -435,6 +457,9 @@ impl Default for Settings {
             trash_keep_days: default_trash_days(),
             trash_keep_count: default_trash_count(),
             backup_keep: default_backup_keep(),
+            tags_per_row: default_tags_per_row(),
+            autostart: false,
+            close_to_taskbar: default_true(),
         }
     }
 }
@@ -452,6 +477,8 @@ impl Settings {
         self.trash_keep_days = self.trash_keep_days.clamp(7, 90);
         self.trash_keep_count = self.trash_keep_count.clamp(50, 2000);
         self.backup_keep = self.backup_keep.clamp(3, 60);
+        // 上限 8：再多就等于没折，一行放不下照样会把元信息顶掉。
+        self.tags_per_row = self.tags_per_row.clamp(1, 8);
     }
 }
 
@@ -478,6 +505,14 @@ pub struct AppData {
     /// 用户设置。老文件里没有就是全默认值，不需要迁移代码。
     #[serde(default)]
     pub settings: Settings,
+    /// 负责人花名册：派给过谁就永久记着。
+    ///
+    /// 之前候选名单是**纯粹**从 `todos[].owner` 现算的，于是把张三最后一件任务
+    /// 改派给李四，张三立刻从候选里消失——用户看到的就是「建第 5 个人会覆盖掉
+    /// 原来某个」，见 BUG-05。花名册记的是「我打过交道的人」，与当前谁在做事无关，
+    /// 所以它只增不减（除非手动删除空闲的人）。
+    #[serde(default)]
+    pub owners: Vec<String>,
 }
 
 fn current_version() -> u32 {
@@ -490,6 +525,7 @@ impl Default for AppData {
             version: DATA_VERSION,
             lists: vec![TaskList::inbox()],
             tags: Vec::new(),
+            owners: Vec::new(),
             todos: Vec::new(),
             next_id: 1,
             next_list_id: INBOX_LIST_ID + 1,
@@ -530,6 +566,28 @@ impl AppData {
 
         // 依赖关系收拾成合法 DAG：去重、去自环、去悬挂引用、破环
         crate::deps::sanitize(&mut self.todos);
+
+        // 花名册：去空白、去重，并把「任务上正挂着但没登记过的人」补进来。
+        // 后者是为了手改 JSON 或从旧版本（没有 owners 字段）升上来时，
+        // 已经在岗的人不会凭空从候选里缺一个。
+        {
+            let mut seen: Vec<String> = Vec::new();
+            let mut out: Vec<String> = Vec::new();
+            for n in self.owners.iter().chain(
+                self.todos
+                    .iter()
+                    .filter(|t| !t.is_deleted())
+                    .map(|t| &t.owner),
+            ) {
+                let n = n.trim();
+                if n.is_empty() || seen.iter().any(|s| s == n) {
+                    continue;
+                }
+                seen.push(n.to_string());
+                out.push(n.to_string());
+            }
+            self.owners = out;
+        }
 
         let max_todo = self.todos.iter().map(|t| t.id).max().unwrap_or(0);
         self.next_id = self.next_id.max(max_todo + 1);
@@ -630,9 +688,67 @@ impl AppData {
     ///
     /// 和标签一样是「自动收集」：不用先建花名册，派过一次就进候选。
     /// 空 owner 不在这里出现——那是「我自己」，由侧边栏单独一项承载。
+    /// 登记一个负责人到花名册。空名、纯空白不算新登记；已存在也不重复。
+    /// 返回是否真的新增了，调用方据此决定要不要提示用户。
+    ///
+    /// 这是花名册的**唯一**写入口。视图里不许直接 push `owners`——
+    /// 两处能改同一个状态就一定会漂（IMPLEMENTATION-NOTES §4.20）。
+    pub fn note_owner(&mut self, name: &str) -> bool {
+        let n = name.trim();
+        if n.is_empty() {
+            return false;
+        }
+        if self.owners.iter().any(|o| o == n) {
+            return false;
+        }
+        self.owners.push(n.to_string());
+        true
+    }
+
+    /// 从花名册里删掉一个人。
+    ///
+    /// **只允许删手上没有未完成任务的人**：否则「删除」会变成悄悄改派，
+    /// 而那些任务从此在负责人视图里查无此人。有活的人返回 false。
+    pub fn forget_owner(&mut self, name: &str) -> bool {
+        let n = name.trim();
+        let busy = self
+            .todos
+            .iter()
+            .any(|t| !t.is_deleted() && !t.completed && t.owner.trim() == n);
+        if busy {
+            return false;
+        }
+        let before = self.owners.len();
+        self.owners.retain(|o| o.trim() != n);
+        self.owners.len() != before
+    }
+
+    /// 这个人手上还有没有未完成的活。侧边栏用它决定要不要给删除按钮。
+    pub fn owner_is_idle(&self, name: &str) -> bool {
+        let n = name.trim();
+        !self
+            .todos
+            .iter()
+            .any(|t| !t.is_deleted() && !t.completed && t.owner.trim() == n)
+    }
+
     pub fn distinct_owners(&self) -> Vec<OwnerStat> {
         use std::collections::HashMap;
         let mut map: HashMap<String, OwnerStat> = HashMap::new();
+        // 先把花名册整个铺进去（负荷 0），再让任务去累加。
+        // 这样「手上暂时没活的人」仍然留在候选里，不会一改派就消失。
+        for name in &self.owners {
+            let n = name.trim();
+            if n.is_empty() {
+                continue;
+            }
+            map.entry(n.to_string()).or_insert(OwnerStat {
+                name: n.to_string(),
+                open: 0,
+                awaiting_me: 0,
+                total: 0,
+            });
+        }
         for t in &self.todos {
             // 回收站里的任务不算任何人的负荷——它已经不在待办里了
             if t.is_deleted() {
@@ -1407,6 +1523,9 @@ pub fn parse_data_opt(text: &str) -> Option<AppData> {
             version: DATA_VERSION,
             lists: vec![TaskList::inbox()],
             tags: Vec::new(),
+            // v1 根本没有负责人概念，留空即可；normalize() 会把任务上挂着的
+            // owner 补进花名册，不需要在这里手写迁移。
+            owners: Vec::new(),
             todos,
             next_id: 1,
             next_list_id: INBOX_LIST_ID + 1,
@@ -2199,6 +2318,132 @@ mod tests {
         data.todos.push(t);
         data.sync_tags();
         assert_eq!(data.tags.len(), 10, "标签数量不该有隐性上限");
+    }
+
+    #[test]
+    fn owner_survives_being_reassigned() {
+        // BUG-05 的原始场景：用户建到第 5 个负责人，发现「覆盖了原来的某一个」。
+        // 根因是候选名单纯粹从 todos[].owner 现算——张三最后一件任务改派出去，
+        // 张三就不在任何列表里了。花名册必须让他留着，负荷记 0。
+        let mut data = AppData::default();
+        for (i, name) in ["张三", "李四", "王五", "赵六"].iter().enumerate() {
+            let mut t = Todo::new(i as u64 + 1, format!("任务{}", i + 1), INBOX_LIST_ID, None, Priority::None);
+            t.owner = (*name).to_string();
+            data.todos.push(t);
+            data.note_owner(name);
+        }
+        assert_eq!(data.distinct_owners().len(), 4);
+
+        // 把张三唯一那件任务改派给新来的「孙七」
+        data.note_owner("孙七");
+        data.todos
+            .iter_mut()
+            .find(|t| t.owner == "张三")
+            .unwrap()
+            .owner = "孙七".into();
+
+        let stats = data.distinct_owners();
+        let names: Vec<&str> = stats.iter().map(|o| o.name.as_str()).collect();
+        assert!(names.contains(&"张三"), "张三没任务了也该留在候选里，实际 {names:?}");
+        assert!(names.contains(&"孙七"));
+        assert_eq!(names.len(), 5, "五个人必须同时在场");
+        // 但负荷只算活：张三 open 归零，不能还挂着 1
+        let z = data
+            .distinct_owners()
+            .into_iter()
+            .find(|o| o.name == "张三")
+            .unwrap();
+        assert_eq!((z.open, z.total), (0, 0), "改派后张三名下不该再有任务");
+    }
+
+    #[test]
+    fn note_owner_is_idempotent_and_ignores_blank() {
+        let mut data = AppData::default();
+        assert!(data.note_owner("张三"));
+        assert!(!data.note_owner("张三"), "重复登记不该再加一条");
+        assert!(!data.note_owner("  张三  "), "trim 之后同名");
+        assert!(!data.note_owner("   "), "空白不算人");
+        assert_eq!(data.owners.len(), 1);
+    }
+
+    #[test]
+    fn normalize_absorbs_owners_that_only_exist_on_tasks() {
+        // 老文件（v7 及以前）根本没有 owners 字段。升上来之后如果只认花名册，
+        // 在岗的人会凭空消失，所以 normalize 要把任务上的 owner 补进册子。
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "老数据".into(), INBOX_LIST_ID, None, Priority::None);
+        t.owner = "李四".into();
+        data.todos.push(t);
+        assert!(data.owners.is_empty(), "构造时确实没登记过");
+        data.normalize();
+        assert_eq!(data.owners, vec!["李四".to_string()]);
+    }
+
+    #[test]
+    fn forget_owner_refuses_anyone_with_open_work() {
+        // 删人不能变成悄悄改派：手上还有活的人一律拒绝。
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "在做".into(), INBOX_LIST_ID, None, Priority::None);
+        t.owner = "张三".into();
+        data.todos.push(t);
+        data.note_owner("张三");
+        data.note_owner("王五");
+
+        assert!(!data.forget_owner("张三"), "张三名下有未完成任务，不许删");
+        assert!(data.owners.iter().any(|o| o == "张三"));
+        assert!(data.forget_owner("王五"), "王五空闲，可以删");
+        assert!(!data.owners.iter().any(|o| o == "王五"));
+        // 干完活之后就允许删了
+        data.todos[0].completed = true;
+        data.todos[0].completed_at = Some(1_700_000_000);
+        assert!(data.forget_owner("张三"));
+    }
+
+    #[test]
+    fn deleted_tasks_do_not_keep_a_person_busy() {
+        // 扔进回收站的任务不该继续占着「这人还有活」，否则删不掉也说不通。
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "待删".into(), INBOX_LIST_ID, None, Priority::None);
+        t.owner = "赵六".into();
+        t.deleted_at = Some(1_700_000_000);
+        data.todos.push(t);
+        data.note_owner("赵六");
+        assert!(data.owner_is_idle("赵六"), "唯一那件在回收站，应视为空闲");
+        assert!(data.forget_owner("赵六"));
+    }
+
+    #[test]
+    fn v7_file_without_owners_or_new_settings_loads() {
+        // 老文件缺 owners 也缺新设置字段，serde(default) 要能兜住，
+        // 且不能把 close_to_taskbar 的默认值兜成 false（默认是 true）。
+        let json = r#"{"version":7,"lists":[],"tags":[],"todos":[{"id":1,"title":"老任务","list_id":1,"completed":false,"created_at":1600000000,"owner":"张三"}],"next_id":2,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1}"#;
+        let data: AppData = serde_json::from_str(json).expect("v7 必须能读");
+        assert!(data.owners.is_empty(), "文件里没有就是空，由 normalize 补");
+        assert!(data.settings.close_to_taskbar);
+        assert_eq!(data.settings.tags_per_row, 3);
+        assert!(!data.settings.autostart);
+    }
+
+    #[test]
+    fn new_settings_round_trip_and_clamp() {
+        let mut s = Settings {
+            tags_per_row: 999,
+            close_to_taskbar: false,
+            ..Settings::default()
+        };
+        s.clamp();
+        assert_eq!(s.tags_per_row, 8, "折太多就等于没折，上限 8");
+        assert!(!s.close_to_taskbar, "布尔不该被 clamp 抹平");
+
+        let mut d = AppData::default();
+        d.settings.tags_per_row = 0;
+        d.settings.clamp();
+        assert_eq!(d.settings.tags_per_row, 1, "至少显示一个，否则整行空掉");
+
+        let json = serde_json::to_string(&d).unwrap();
+        let back: AppData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.settings, d.settings);
+        assert_eq!(back.version, DATA_VERSION);
     }
 
     #[test]

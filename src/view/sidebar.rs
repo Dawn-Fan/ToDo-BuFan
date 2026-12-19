@@ -645,7 +645,12 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             let name = o.name.clone();
             let active = app.gantt_filter.owner.as_deref() == Some(name.as_str());
             let click_name = name.clone();
-            owner_section = owner_section.child(nav_row(
+            // 花名册里的人可能手上没活了（改派出去、任务删完）。以前他会整条消失，
+            // 现在留着，但要给个移除入口，否则打错的名字永远挂在候选里。
+            // 忙的人不给这个按钮——`forget_owner` 自己也会挡，这里是双保险里的
+            // 「不让用户点到一个注定失败的操作」。
+            let idle = o.open == 0;
+            let row = nav_row(
                 ("owner", i + 1),
                 IconName::User,
                 pal.text_secondary,
@@ -658,6 +663,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     muted: false,
                     tip: if o.awaiting_me > 0 {
                         None
+                    } else if idle {
+                        Some("手上没有未完成的任务")
                     } else {
                         Some("只看这个人手上的事")
                     },
@@ -667,7 +674,41 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 move |this, _, cx| {
                     this.toggle_owner_filter(Some(click_name.clone()), cx);
                 },
-            ));
+            );
+            if !idle {
+                owner_section = owner_section.child(row.into_any_element());
+                continue;
+            }
+            let del_name = name.clone();
+            owner_section = owner_section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().min_w(px(0.0)).child(row))
+                    .child(
+                        div()
+                            .id(("owner_forget", i))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .rounded(px(4.0))
+                            .text_size(px(13.0))
+                            .text_color(pal.text_tertiary)
+                            .hover(|s| s.bg(pal.hover).text_color(pal.danger))
+                            .tooltip(move |window, cx| {
+                                use gpui_kit::component::tooltip::Tooltip;
+                                Tooltip::new("从名单移除（仅空闲的人可移除）").build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.forget_owner(&del_name, cx);
+                            }))
+                            .child("×"),
+                    ),
+            );
         }
         col = col.child(owner_section);
     }

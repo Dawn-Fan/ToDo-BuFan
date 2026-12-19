@@ -11,7 +11,8 @@ use gpui_kit::*;
 
 use super::palette::Palette;
 use super::widgets::{
-    circle_checkbox, empty_state, icon_button, meta_item, priority_bar, tag_chip,
+    circle_checkbox, empty_state, icon_button, meta_item, more_tag_chip, priority_bar, split_tags,
+    tag_chip,
 };
 use crate::model::{self, Priority};
 use crate::{AttachTarget, Group, Nav, TodoApp, due_label, group_of, truncate};
@@ -251,9 +252,16 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
 
                 // 行尾元信息
                 let mut meta = div().flex().items_center().gap(px(10.0)).flex_none();
-                for tag in tags.iter() {
+                // 标签超过上限就折成「+N」。这一行是 `flex_none()` 且不换行的，
+                // 标签一多就会把后面的截止日期、备注图标整个顶出可视区——
+                // 截止日期是这行最重要的信息，不能被标签挤掉。见 BUG-04 / CAP-06。
+                let (shown, hidden) = split_tags(tags.len(), app.data.settings.tags_per_row);
+                for tag in tags.iter().take(shown) {
                     let color = app.tag_color(tag);
                     meta = meta.child(tag_chip(tag, color, pal));
+                }
+                if hidden > 0 {
+                    meta = meta.child(more_tag_chip(hidden, pal));
                 }
                 if has_notes {
                     meta = meta.child(

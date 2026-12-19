@@ -1142,7 +1142,12 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     );
 
     // ── 标签 ──
-    let mut tag_row = div().flex().gap(px(6.0));
+    // 和负责人行同一个病：原来是 `div().flex()`，没有 flex_wrap。
+    // 标签数量没有上限，攒到四五个以后，行尾那个固定 120px 的新建输入框
+    // 就被顶出 340px 宽的详情面板——用户看到的就是「标签加不进去了」。
+    // 见 BUG-03。（上一轮我修负责人时还写过「判断标准是条目数有没有上限」的注释，
+    // 结果漏了这一行，说明当时只盯着报出来的那两个入口，没有把同类控件扫一遍。）
+    let mut tag_row = div().flex().flex_wrap().items_center().gap(px(6.0));
     for (ti, t) in app.data.tags.iter().enumerate() {
         let name = t.name.clone();
         let has = tags.iter().any(|x| *x == name);
@@ -1172,7 +1177,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     tag_row = tag_row.child(
         div()
             .h(px(26.0))
-            .w(px(120.0))
+            .flex_1()
+            .min_w(px(120.0))
             .px(px(8.0))
             .rounded(px(6.0))
             .border_1()

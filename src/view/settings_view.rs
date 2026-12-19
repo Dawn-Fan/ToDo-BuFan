@@ -273,6 +273,31 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         pal,
         toggle_btn(3, SettingKey::DefaultZoom, pal, cx),
     ));
+    body = body.child(setting_row(
+        12,
+        "开机自启动",
+        "写当前用户的注册表 Run 键。状态以注册表实际内容为准——\
+         被组策略或杀软拦下时这里会显示未开启，不会假装成功",
+        if s.autostart { "已开启" } else { "未开启" }.to_string(),
+        pal,
+        mini_btn(("set_autostart", 12usize), "切换", pal, cx, |this, cx| {
+            this.toggle_autostart(cx);
+        }),
+    ));
+    body = body.child(setting_row(
+        13,
+        "点关闭按钮时",
+        if s.close_to_taskbar {
+            "最小化到任务栏，程序继续运行；再点任务栏图标即回"
+        } else {
+            "直接退出程序"
+        },
+        if s.close_to_taskbar { "常驻任务栏" } else { "直接退出" }.to_string(),
+        pal,
+        mini_btn(("set_taskbar", 13usize), "切换", pal, cx, |this, cx| {
+            this.toggle_close_to_taskbar(cx);
+        }),
+    ));
 
     body = body.child(section("提醒", pal));
     body = body.child(setting_row(
@@ -308,6 +333,15 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         s.calendar_cell_max.to_string(),
         pal,
         stepper(7, SettingKey::CalendarCellMax, -1, pal, cx),
+    ));
+    body = body.child(setting_row(
+        11,
+        "行内标签上限",
+        "任务行直接显示几个标签，其余折成「+N」。标签本身没有上限，但那一行不换行，\
+         不折就会把截止日期顶出可视区",
+        format!("{} 个", s.tags_per_row),
+        pal,
+        stepper(11, SettingKey::TagsPerRow, -1, pal, cx),
     ));
 
     body = body.child(section("数据与回收站", pal));

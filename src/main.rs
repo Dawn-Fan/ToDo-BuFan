@@ -11,6 +11,7 @@
 //! 支持中文自然语言时间（如「今天10点」）、子任务进度、开始时间与本地 JSON 持久化。
 //! 清单与任务都可以挂附件：按钮选择、Ctrl+V 粘贴、文件拖入三种方式。
 
+mod autostart;
 mod cli;
 mod deps;
 mod files;
@@ -23,6 +24,7 @@ mod view;
 mod views;
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration as StdDuration;
 
 use chrono::{Datelike, Duration, Local, NaiveDate, Timelike};
@@ -198,6 +200,9 @@ pub struct TodoApp {
     /// 已验货、等待二次确认的备份文件夹。
     pub pending_import: Option<PathBuf>,
     pub scrollbar_mode: u8,
+    /// `close_to_taskbar` 的镜像。关闭钩子的闭包在实体建好之前就要注册，
+    /// 里面读不到 `self.data.settings`，所以用共享 Cell 传值。
+    pub close_to_taskbar_flag: Rc<std::cell::Cell<bool>>,
     /// 当前时间戳缓存，避免一次渲染内多次系统调用导致分组不一致。
     pub now: i64,
 }
@@ -223,6 +228,9 @@ pub enum SettingKey {
     TrashKeepDays,
     TrashKeepCount,
     BackupKeep,
+    TagsPerRow,
+    Autostart,
+    CloseToTaskbar,
 }
 
 /// 把设置里存的视图编号还原成 `MainView`。越界值返回 `None`，
@@ -234,6 +242,12 @@ fn view_from_setting(v: u8) -> Option<ViewMode> {
 impl TodoApp {
     fn new(window: &mut Window, cx: &mut Context<Self>, args: &LaunchArgs) -> Self {
         let mut data = load_data();
+        // 自启动的真实状态在注册表里，不在我们存的那个布尔里。
+        // 用户可能手动删了 Run 键、换了 exe 位置、或上次写入被拦。
+        // 不回读的话界面会长期显示「已开启」而实际不会自启。
+        if let Ok(exe) = std::env::current_exe() {
+            data.settings.autostart = autostart::is_enabled(&exe);
+        }
         // 启动时回收超期 / 超量的条目。放在加载而不是每次删除时做：
         // 回收站的清理是「慢慢堆积」的问题，没必要为每条删除都扫一遍全表。
         // 保留策略本身来自设置
@@ -265,6 +279,23 @@ impl TodoApp {
             2 => 2,
             _ => 1,
         };
+        // 拦截关闭按钮：开关打开时最小化到任务栏，不退出。
+        // 注意这是「任务栏常驻」而不是「系统托盘」——GPUI 0.3.9 没有任何 tray API
+        // （gpui-pre / gpui-base / gpui-kit 里 grep 'tray' 命中 0 个文件），
+        // 真托盘要手写 Shell_NotifyIcon 加独立消息循环。所以窗口必须留在任务栏，
+        // 否则一旦隐藏就再也找不回来了。
+        let close_flag = Rc::new(std::cell::Cell::new(data.settings.close_to_taskbar));
+        {
+            let flag = Rc::clone(&close_flag);
+            window.on_window_should_close(cx, move |window, _cx| {
+                if flag.get() {
+                    window.minimize_window();
+                    false // 返回 false = 不关闭
+                } else {
+                    true
+                }
+            });
+        }
 
         let title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("添加任务，例如：今天10点开会")
@@ -393,6 +424,7 @@ impl TodoApp {
             hint,
             is_dark: args.dark || init_dark,
             scrollbar_mode: init_scrollbar,
+            close_to_taskbar_flag: close_flag,
             pending_purge: None,
             pending_empty_trash: false,
             show_settings: args.settings,
@@ -685,25 +717,48 @@ impl TodoApp {
     pub fn set_todo_owner(&mut self, id: u64, owner: &str, cx: &mut Context<Self>) {
         let now = Local::now().timestamp();
         let owner = owner.trim().to_string();
-        let Some(t) = self.data.todo_by_id_mut(id) else {
-            return;
-        };
-        let changed = t.owner != owner;
-        t.owner = owner.clone();
-        if changed {
-            let kind = if owner.is_empty() {
-                // 收回自己手上不算「派出去」，但也不能什么都不留，
-                // 否则日志里看不到这件事什么时候回到我这
-                hand::HandKind::Rejected
-            } else {
-                hand::HandKind::Handed
+        let changed = {
+            let Some(t) = self.data.todo_by_id_mut(id) else {
+                return;
             };
-            hand::push_event(
-                &mut t.hand_log,
-                hand::HandEvent { at: now, kind, note: owner.clone() },
-            );
+            let changed = t.owner != owner;
+            t.owner = owner.clone();
+            if changed {
+                let kind = if owner.is_empty() {
+                    // 收回自己手上不算「派出去」，但也不能什么都不留，
+                    // 否则日志里看不到这件事什么时候回到我这
+                    hand::HandKind::Rejected
+                } else {
+                    hand::HandKind::Handed
+                };
+                hand::push_event(
+                    &mut t.hand_log,
+                    hand::HandEvent { at: now, kind, note: owner.clone() },
+                );
+            }
+            changed
+        };
+        // 花名册的写入放在借用之外：`t` 是 self.data 的可变借用，
+        // 在它还在的时候调 self.data.note_owner 就是双重借用。
+        // 这是花名册唯一的写入时机——派给谁就记住谁，
+        // 之后他手上没活了也仍然留在候选里（BUG-05）。
+        if changed {
+            self.data.note_owner(&owner);
         }
         self.touch_now();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 从花名册里删掉一个空闲的人。忙的人删不掉——`forget_owner` 自己会挡，
+    /// 这里只负责把结果说清楚，不用在视图里再判一次（§4.20 同一判断只留一处）。
+    pub fn forget_owner(&mut self, name: &str, cx: &mut Context<Self>) {
+        let removed = self.data.forget_owner(name);
+        self.hint = Some(SharedString::from(if removed {
+            format!("已从负责人名单移除「{name}」")
+        } else {
+            format!("「{name}」手上还有未完成的任务，不能移除")
+        }));
         self.persist();
         cx.notify();
     }
@@ -1378,6 +1433,10 @@ impl TodoApp {
         apply_apple_theme(self.is_dark, MacAccentColor::Blue, cx);
         self.scrollbar_mode = s.scrollbar_mode;
         self.apply_scrollbar_mode(cx);
+        // 关闭钩子的闭包里拿不到实体句柄（注册时实体还没建好），
+        // 所以用一个共享 Cell 镜像这个开关。集中在这里同步，
+        // 不在每个调用点各写一遍——两处能改同一个状态就一定会漂（§4.20）。
+        self.close_to_taskbar_flag.set(s.close_to_taskbar);
         self.persist();
         cx.notify();
     }
@@ -1406,7 +1465,47 @@ impl TodoApp {
             SettingKey::BackupKeep => {
                 s.backup_keep = (s.backup_keep as i32 + delta).max(0) as usize
             }
+            SettingKey::TagsPerRow => {
+                s.tags_per_row = (s.tags_per_row as i32 + delta).max(0) as usize
+            }
+            // 开关型的不走步进
+            SettingKey::Autostart | SettingKey::CloseToTaskbar => {}
             _ => {}
+        });
+    }
+
+    /// 切换「关闭窗口后最小化到任务栏」。纯本地状态，没有副作用。
+    pub fn toggle_close_to_taskbar(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| s.close_to_taskbar = !s.close_to_taskbar);
+        let on = self.data.settings.close_to_taskbar;
+        self.hint = Some(SharedString::from(if on {
+            "关闭按钮现在会最小化到任务栏，不会退出"
+        } else {
+            "关闭按钮现在会直接退出程序"
+        }));
+    }
+
+    /// 切换开机自启动。
+    ///
+    /// 注册表才是事实来源，设置里的布尔只是意图。写完之后**回读一次**，
+    /// 用回读结果覆盖设置——否则权限被拒、杀软拦下 Run 键时，
+    /// 界面会一直显示「已开启」而实际没生效，那是骗人。
+    pub fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let want = !self.data.settings.autostart;
+        let exe = std::env::current_exe().ok();
+        let result = match (&exe, want) {
+            (Some(path), true) => autostart::enable(path),
+            (_, true) => Err("拿不到自己的可执行文件路径".to_string()),
+            (Some(path), false) => autostart::disable(path),
+            (None, false) => Ok(()),
+        };
+        // 以实际状态为准，而不是以「我以为我写了」为准
+        let actual = exe.as_deref().map(autostart::is_enabled).unwrap_or(false);
+        self.update_settings(cx, |s| s.autostart = actual);
+        self.hint = Some(match result {
+            Ok(_) if actual => SharedString::from("已开启开机自启动"),
+            Ok(_) => SharedString::from("已关闭开机自启动"),
+            Err(e) => SharedString::from(format!("自启动设置未生效：{e}")),
         });
     }
 
