@@ -21,7 +21,16 @@ use std::sync::OnceLock;
 use crate::files::Attachment;
 
 /// 当前数据格式版本号。
-pub const DATA_VERSION: u32 = 5;
+pub const DATA_VERSION: u32 = 7;
+
+/// 回收站条目保留天数，超期自动永久删除。
+pub const TRASH_KEEP_DAYS: i64 = 30;
+
+/// 回收站条目数上限，超出后从最旧的开始永久删除。
+///
+/// 两个上限都要有：只按天数，批量删几百条会把数据文件撑爆；
+/// 只按条数，一条误删放半年就再也找不回来。
+pub const TRASH_KEEP_COUNT: usize = 500;
 
 /// 收集箱清单的固定 ID：迁移旧数据时所有任务都归入这里。
 pub const INBOX_LIST_ID: u64 = 1;
@@ -239,6 +248,14 @@ pub struct Todo {
     /// 状态不单独存字段，一律由 [`crate::hand::hand_state`] 推导。
     #[serde(default)]
     pub hand_log: Vec<crate::hand::HandEvent>,
+    /// 删除时刻。`Some` = 在回收站里，`None` = 正常存在。
+    ///
+    /// 用「同一份 todos + 标记位」而不是独立的 `trash` 数组：恢复时不用处理
+    /// ID 冲突、不用搬对象，任务上的子任务 / 附件 / 交接日志原样保留。
+    /// 代价是**所有读取路径都得过滤**，所以判定收口在 [`Todo::is_deleted`]，
+    /// 并由 `trash_is_invisible_everywhere` 那条测试兜着。
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
 }
 
 fn default_list_id() -> u64 {
@@ -270,7 +287,13 @@ impl Todo {
             completed_at: None,
             owner: String::new(),
             hand_log: Vec::new(),
+            deleted_at: None,
         }
+    }
+
+    /// 是否在回收站里。**所有读取路径都走这个判定**，不要各自写 `deleted_at.is_some()`。
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_at.is_some()
     }
 
     /// 是否已到期：未完成且截止时间早于当前时刻。
@@ -324,6 +347,114 @@ pub fn format_datetime(ts: i64) -> String {
         .unwrap_or_default()
 }
 
+/// 用户可调的设置。
+///
+/// 两条设计约束：
+/// 1. **每个字段都要真的被用到**。这些值原先散落在各处是 `const`，
+///    改成可配置后若「界面读设置、逻辑仍读常量」，就会出现改了没反应
+///    或两处不一致——正是本仓库反复翻过的车（NOTES §4.20 / §4.21）。
+///    所以取数函数一律显式收设置值。
+/// 2. **读进来先钳一遍**。手改 JSON 塞进 0 或 9999 都不能让界面崩掉
+///    或把列宽撑成几万像素。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// 深色主题
+    #[serde(default)]
+    pub dark: bool,
+    /// 滚动条：0 = 滚动时、1 = 悬停、2 = 常驻
+    #[serde(default = "default_scrollbar_mode")]
+    pub scrollbar_mode: u8,
+    /// 下次启动进入哪个视图：0 任务 / 1 日历 / 2 甘特 / 3 统计
+    #[serde(default)]
+    pub default_view: u8,
+    /// 甘特图默认缩放：0 日 / 1 周 / 2 月
+    #[serde(default = "default_zoom")]
+    pub default_zoom: u8,
+    /// 提醒中心每档最多几条
+    #[serde(default = "default_per_group")]
+    pub reminder_per_group: usize,
+    /// 派出去多少天没回音就算「该催了」
+    #[serde(default = "default_chase_grace")]
+    pub chase_grace_days: i64,
+    /// 甘特图条形标题最多显示几个字
+    #[serde(default = "default_title_chars")]
+    pub bar_title_chars: usize,
+    /// 日历每格最多显示几条任务
+    #[serde(default = "default_cell_max")]
+    pub calendar_cell_max: usize,
+    /// 回收站保留天数
+    #[serde(default = "default_trash_days")]
+    pub trash_keep_days: i64,
+    /// 回收站保留条数
+    #[serde(default = "default_trash_count")]
+    pub trash_keep_count: usize,
+    /// 每日备份保留份数
+    #[serde(default = "default_backup_keep")]
+    pub backup_keep: usize,
+}
+
+fn default_scrollbar_mode() -> u8 {
+    2
+}
+fn default_zoom() -> u8 {
+    1
+}
+fn default_per_group() -> usize {
+    4
+}
+fn default_chase_grace() -> i64 {
+    crate::logic::CHASE_GRACE_DAYS
+}
+fn default_title_chars() -> usize {
+    18
+}
+fn default_cell_max() -> usize {
+    3
+}
+fn default_trash_days() -> i64 {
+    TRASH_KEEP_DAYS
+}
+fn default_trash_count() -> usize {
+    TRASH_KEEP_COUNT
+}
+fn default_backup_keep() -> usize {
+    BACKUP_KEEP
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            dark: false,
+            scrollbar_mode: default_scrollbar_mode(),
+            default_view: 0,
+            default_zoom: default_zoom(),
+            reminder_per_group: default_per_group(),
+            chase_grace_days: default_chase_grace(),
+            bar_title_chars: default_title_chars(),
+            calendar_cell_max: default_cell_max(),
+            trash_keep_days: default_trash_days(),
+            trash_keep_count: default_trash_count(),
+            backup_keep: default_backup_keep(),
+        }
+    }
+}
+
+impl Settings {
+    /// 把越界值钳回可用区间。读文件后与每次写入前都走一遍。
+    pub fn clamp(&mut self) {
+        self.scrollbar_mode = self.scrollbar_mode.min(2);
+        self.default_view = self.default_view.min(3);
+        self.default_zoom = self.default_zoom.min(2);
+        self.reminder_per_group = self.reminder_per_group.clamp(2, 10);
+        self.chase_grace_days = self.chase_grace_days.clamp(1, 14);
+        self.bar_title_chars = self.bar_title_chars.clamp(8, 30);
+        self.calendar_cell_max = self.calendar_cell_max.clamp(1, 6);
+        self.trash_keep_days = self.trash_keep_days.clamp(7, 90);
+        self.trash_keep_count = self.trash_keep_count.clamp(50, 2000);
+        self.backup_keep = self.backup_keep.clamp(3, 60);
+    }
+}
+
 /// 应用全部持久化状态。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppData {
@@ -344,6 +475,9 @@ pub struct AppData {
     /// 附件 ID 计数器
     #[serde(default)]
     pub next_attachment_id: u64,
+    /// 用户设置。老文件里没有就是全默认值，不需要迁移代码。
+    #[serde(default)]
+    pub settings: Settings,
 }
 
 fn current_version() -> u32 {
@@ -361,6 +495,7 @@ impl Default for AppData {
             next_list_id: INBOX_LIST_ID + 1,
             next_subtask_id: 1,
             next_attachment_id: 1,
+            settings: Settings::default(),
         }
     }
 }
@@ -368,6 +503,8 @@ impl Default for AppData {
 impl AppData {
     /// 补齐缺失字段并修正 ID 计数器，保证结构自洽。幂等。
     pub fn normalize(&mut self) {
+        // 设置先兜住：手改过的 JSON 不能把界面带崩
+        self.settings.clamp();
         if !self.lists.iter().any(|l| l.is_inbox()) {
             self.lists.insert(0, TaskList::inbox());
         }
@@ -497,6 +634,10 @@ impl AppData {
         use std::collections::HashMap;
         let mut map: HashMap<String, OwnerStat> = HashMap::new();
         for t in &self.todos {
+            // 回收站里的任务不算任何人的负荷——它已经不在待办里了
+            if t.is_deleted() {
+                continue;
+            }
             let name = t.owner.trim();
             if name.is_empty() {
                 continue;
@@ -528,10 +669,46 @@ impl AppData {
     }
 
     /// 我自己手上（owner 为空）的未完成任务数。
+    /// 回收站里的任务，按删除时间倒序（最新删的在最上面）。
+    pub fn trash_todos(&self) -> Vec<&Todo> {
+        let mut v: Vec<&Todo> = self.todos.iter().filter(|t| t.is_deleted()).collect();
+        v.sort_by(|a, b| {
+            b.deleted_at
+                .unwrap_or(0)
+                .cmp(&a.deleted_at.unwrap_or(0))
+                .then(b.id.cmp(&a.id))
+        });
+        v
+    }
+
+    pub fn trash_count(&self) -> usize {
+        self.todos.iter().filter(|t| t.is_deleted()).count()
+    }
+
+    /// 清掉超期与超量的回收站条目，返回被**永久**删除的条数。
+    ///
+    /// 两个上限都要有：只按天数，用户批量删几百条就会把数据文件撑爆；
+    /// 只按条数，一条误删放半年就再也找不回来。
+    pub fn prune_trash(&mut self, now: i64, keep_days: i64, keep_count: usize) -> usize {
+        let cutoff = now - keep_days.max(0) * 86_400;
+        let mut doomed: Vec<u64> = self
+            .trash_todos()
+            .into_iter()
+            .enumerate()
+            .filter(|(i, t)| *i >= keep_count || t.deleted_at.unwrap_or(0) < cutoff)
+            .map(|(_, t)| t.id)
+            .collect();
+        doomed.sort_unstable();
+        let n = doomed.len();
+        self.todos.retain(|t| !doomed.contains(&t.id));
+        n
+    }
+
+    /// 我自己手上（owner 为空）的未完成任务数。回收站里的不算。
     pub fn my_open_count(&self) -> usize {
         self.todos
             .iter()
-            .filter(|t| t.owner.trim().is_empty() && !t.completed)
+            .filter(|t| t.owner.trim().is_empty() && !t.completed && !t.is_deleted())
             .count()
     }
 
@@ -840,6 +1017,7 @@ pub fn parse_data_opt(text: &str) -> Option<AppData> {
             next_list_id: INBOX_LIST_ID + 1,
             next_subtask_id: 1,
             next_attachment_id: 1,
+            settings: Settings::default(),
         };
         data.normalize();
         data.sync_tags();
@@ -871,7 +1049,7 @@ pub fn load_data_from(path: &Path) -> AppData {
     }
     let data = match parse_data_opt(&text) {
         Some(data) => {
-            let _ = daily_backup(path);
+            let _ = daily_backup(path, BACKUP_KEEP);
             data
         }
         // 读坏了：把原件改名保留，绝不覆盖。返回空数据让应用照常启动，
@@ -895,7 +1073,7 @@ fn quarantine(path: &Path) -> Option<PathBuf> {
 /// 每天最多留一份备份，滚动保留最近 14 份。
 const BACKUP_KEEP: usize = 14;
 
-fn daily_backup(path: &Path) -> std::io::Result<()> {
+fn daily_backup(path: &Path, keep: usize) -> std::io::Result<()> {
     let dir = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "数据文件没有父目录")
     })?;
@@ -908,12 +1086,12 @@ fn daily_backup(path: &Path) -> std::io::Result<()> {
     }
     fs::create_dir_all(&bk_dir)?;
     fs::copy(path, &latest)?;
-    prune_backups(&bk_dir)?;
+    prune_backups(&bk_dir, keep)?;
     Ok(())
 }
 
 /// 只留最近 `BACKUP_KEEP` 份日备份，多余的删掉。
-fn prune_backups(dir: &Path) -> std::io::Result<()> {
+fn prune_backups(dir: &Path, keep: usize) -> std::io::Result<()> {
     let mut days: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
@@ -924,8 +1102,9 @@ fn prune_backups(dir: &Path) -> std::io::Result<()> {
         .collect();
     // 文件名就是日期，字典序等于时间序
     days.sort();
-    if days.len() > BACKUP_KEEP {
-        for old in &days[..days.len() - BACKUP_KEEP] {
+    let keep = keep.max(1);
+    if days.len() > keep {
+        for old in &days[..days.len() - keep] {
             let _ = fs::remove_file(old);
         }
     }
@@ -1271,6 +1450,189 @@ mod tests {
 
         assert_eq!(data.open_count_in_list(2), 1, "已完成任务不计入未完成数");
         assert_eq!(data.open_count_in_list(INBOX_LIST_ID), 0);
+    }
+
+    #[test]
+    fn settings_round_trip_and_defaults() {
+        // 老文件没有 settings 字段 → 读进来必须全是默认值，不能是 0
+        let json = r#"{"version":6,"lists":[],"tags":[],"todos":[],"next_id":1,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1}"#;
+        let data = parse_data(json);
+        assert_eq!(data.settings, Settings::default());
+        assert_eq!(data.settings.chase_grace_days, 3);
+        assert_eq!(data.settings.bar_title_chars, 18);
+        assert_eq!(data.settings.scrollbar_mode, 2, "默认应为常驻可见");
+
+        // 写出去再读回来要一致
+        let mut d2 = AppData::default();
+        d2.settings.reminder_per_group = 7;
+        d2.settings.trash_keep_days = 90;
+        let text = serde_json::to_string(&d2).unwrap();
+        let back = parse_data(&text);
+        assert_eq!(back.settings, d2.settings);
+    }
+
+    #[test]
+    fn settings_clamp_absurd_values_instead_of_crashing() {
+        // 手改 JSON 塞 0 / 9999 都不能把界面带崩或把列宽撑爆
+        let json = r#"{"version":7,"lists":[],"tags":[],"todos":[],"next_id":1,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1,
+            "settings":{"scrollbar_mode":200,"default_view":99,"default_zoom":77,"reminder_per_group":0,
+                        "chase_grace_days":-50,"bar_title_chars":99999,"calendar_cell_max":0,
+                        "trash_keep_days":-1,"trash_keep_count":0,"backup_keep":0}}"#;
+        let s = parse_data(json).settings;
+        assert_eq!(s.scrollbar_mode, 2);
+        assert_eq!(s.default_view, 3);
+        assert_eq!(s.default_zoom, 2);
+        assert_eq!(s.reminder_per_group, 2);
+        assert_eq!(s.chase_grace_days, 1);
+        assert_eq!(s.bar_title_chars, 30);
+        assert_eq!(s.calendar_cell_max, 1);
+        assert_eq!(s.trash_keep_days, 7);
+        assert_eq!(s.trash_keep_count, 50);
+        assert_eq!(s.backup_keep, 3);
+    }
+
+    #[test]
+    fn settings_actually_change_logic_not_just_stored() {
+        // 这条是设置功能的底线：如果逻辑仍然读常量，改设置就没有任何效果，
+        // 而界面会显示新值——那是最难查的一类 bug（NOTES §4.20）
+        let now = 1_700_000_000;
+        let day = 86_400;
+        let mut t = Todo::new(1, "派出去".into(), INBOX_LIST_ID, None, Priority::None);
+        t.owner = "张三".into();
+        t.hand_log.push(crate::hand::HandEvent {
+            at: now - 5 * day,
+            kind: crate::hand::HandKind::Handed,
+            note: String::new(),
+        });
+        let todos = vec![t];
+
+        // 宽限 3 天：5 天没回音 → 该催了；宽限 10 天：还不算
+        let tight = crate::logic::build_reminders(&todos, now, 10, 3);
+        let loose = crate::logic::build_reminders(&todos, now, 10, 10);
+        assert_eq!(tight.len(), 1, "超过宽限应进提醒");
+        assert!(loose.is_empty(), "没到宽限不该进提醒");
+
+        // 每档条数
+        assert_eq!(crate::logic::build_reminders(&todos, now, 0, 3).len(), 0);
+
+        // 日历每格条数
+        assert_eq!(crate::gantt::day_overflow(5, 3), 2);
+        assert_eq!(crate::gantt::day_overflow(5, 9), 0);
+
+        // 条形标题字数直接决定月档列宽
+        let long = "一二三四五六七八九十一二三四五六七八九十";
+        let narrow = crate::gantt::month_day_width(&[long], 8);
+        let wide = crate::gantt::month_day_width(&[long], 30);
+        assert!(
+            wide > narrow,
+            "截断字数应变大导致列变宽：{narrow} vs {wide}"
+        );
+    }
+
+    #[test]
+    fn deleted_task_is_invisible_in_every_read_path() {
+        // 软删除最大的风险就是「漏一处过滤，已删任务从某个角落冒出来」。
+        // 这条测试把每个取数入口都点一遍，漏一个就红。
+        let now = 1_700_000_000;
+        let mut data = AppData::default();
+        data.lists
+            .push(TaskList::new(2, "工作".into(), 0xFF9A2E, "briefcase".into(), 1));
+        let mut alive = Todo::new(1, "活着".into(), 2, Some(now - 100), Priority::High);
+        alive.tags.push("汇报".into());
+        let mut gone = Todo::new(2, "已删".into(), 2, Some(now - 100), Priority::High);
+        gone.tags.push("汇报".into());
+        gone.deleted_at = Some(now - 60);
+        data.todos.push(alive);
+        data.todos.push(gone);
+        data.sync_tags();
+
+        // 甘特图两条取数路径
+        let refs: Vec<&Todo> = data.todos.iter().collect();
+        let f = crate::gantt::GanttFilter::default();
+        assert_eq!(
+            crate::gantt::filter_todos(&refs, &f, now)
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "甘特图筛选不该看到已删任务"
+        );
+        assert_eq!(
+            crate::gantt::scoped_todos(&data.todos, &f)
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "日历 / 统计的取数不该看到已删任务"
+        );
+        // 提醒中心两档
+        assert_eq!(crate::logic::reminder_count(&data.todos, now, crate::logic::CHASE_GRACE_DAYS), 1);
+        assert_eq!(
+            crate::logic::build_reminders(&data.todos, now, 9, crate::logic::CHASE_GRACE_DAYS)
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "铃铛里不该出现已删任务"
+        );
+        // 负责人负荷与「我自己」计数
+        let mut zhang = Todo::new(3, "派出去".into(), 2, None, Priority::None);
+        zhang.owner = "张三".into();
+        zhang.deleted_at = Some(now - 10);
+        data.todos.push(zhang);
+        assert_eq!(
+            data.distinct_owners()
+                .into_iter()
+                .map(|o| o.name)
+                .collect::<Vec<_>>(),
+            Vec::<String>::new(),
+            "已删的派活不该算进任何人的负荷"
+        );
+        // 回收站自己那一份
+        assert_eq!(data.trash_count(), 2);
+        assert_eq!(
+            data.trash_todos()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![3, 2],
+            "按删除时间倒序：刚删的 3 在 2 前面"
+        );
+    }
+
+    #[test]
+    fn trash_prune_respects_both_limits() {
+        let now: i64 = 1_700_000_000;
+        let day: i64 = 86_400;
+        let mut data = AppData::default();
+        for i in 0..5u64 {
+            let mut t = Todo::new(i, format!("删{i}"), INBOX_LIST_ID, None, Priority::None);
+            // 0 号最旧（40 天前），4 号最新
+            t.deleted_at = Some(now - (40 - i as i64 * 5) * day);
+            data.todos.push(t);
+        }
+        // 只超期，不超量
+        let n = data.prune_trash(now, 30, 500);
+        assert_eq!(n, 2, "40 天前和 35 天前那两条超期；正好 30 天的那条要留下");
+        assert_eq!(data.trash_count(), 3);
+
+        // 只超量，不超期：留 2 条，从最旧的开始丢
+        let n = data.prune_trash(now, 365, 2);
+        assert_eq!(n, 1, "超出上限的最旧一条应被清掉");
+        assert_eq!(data.trash_count(), 2);
+        let left: Vec<u64> = data.trash_todos().iter().map(|t| t.id).collect();
+        assert_eq!(left, vec![4, 3], "留下的应是最新两条，且按删除时间倒序");
+    }
+
+    #[test]
+    fn v5_data_loads_with_nothing_in_trash() {
+        // 旧文件没有 deleted_at 字段，读进来必须全是「没被删」
+        // （completed / created_at 没有 serde 默认值，所以样例里要给全）
+        let json = r#"{"version":5,"lists":[],"tags":[],"todos":[{"id":1,"title":"老任务","list_id":1,"completed":false,"created_at":1600000000}],"next_id":2,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1}"#;
+        let data = parse_data(json);
+        assert_eq!(data.todos.len(), 1);
+        assert!(!data.todos[0].is_deleted(), "缺字段应视为未删除");
+        assert_eq!(data.trash_count(), 0);
     }
 
     #[test]

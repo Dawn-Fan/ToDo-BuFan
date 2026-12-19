@@ -16,6 +16,7 @@ pub fn icon_for_name(name: &str) -> IconName {
         "calendar-days" => IconName::CalendarDays,
         "calendar-range" => IconName::CalendarRange,
         "circle-check" => IconName::CircleCheck,
+        "trash" => IconName::Trash,
         "briefcase" => IconName::Briefcase,
         "folder" => IconName::Folder,
         "folder-open" => IconName::FolderOpen,

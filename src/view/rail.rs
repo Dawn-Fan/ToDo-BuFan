@@ -160,8 +160,9 @@ pub fn reminder_row(
         .hover(|s| s.bg(pal.hover))
         .on_click(move |_, window, cx| {
             app.update(cx, |this, cx| {
-                this.set_view_mode(crate::ViewMode::Tasks, cx);
-                this.select_todo(Some(id), window, cx);
+                // 统一走 focus_todo：它会顺带切视图、解掉挡住该任务的导航与范围，
+                // 并把「替你改了什么」写进提示条
+                this.focus_todo(id, window, cx);
             });
         })
         .child(
@@ -211,7 +212,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let mode = app.view_mode;
     // 铃铛是「提醒中心」，不是「已过期」的别名（需求 2）：
     // 角标数的是需要现在处理的全部条目，点开能看到已过期 / 今天 / 未来 7 天三档。
-    let badge = logic::reminder_count(&app.data.todos, app.now);
+    let badge = logic::reminder_count(&app.data.todos, app.now, app.data.settings.chase_grace_days);
 
     let rail = div()
         .w(px(RAIL_WIDTH))
@@ -292,6 +293,16 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             cx,
             |this, _, cx| this.switch_theme(cx),
         ))
+        // 设置面板入口：占用右侧详情栏，所以在任何视图都能打开
+        .child(rail_icon_button(
+            "rail_settings",
+            IconName::Settings,
+            "设置：主题、滚动条、提醒档位、界面密度与回收站策略",
+            app.show_settings,
+            pal,
+            cx,
+            |this, _, cx| this.toggle_settings(cx),
+        ))
         // 提醒中心：角标数的是「需要现在处理」的全部条目，点开是一个面板，
         // 而不是直接把铃铛等同于「已过期」清单（需求 2）
         .child(
@@ -345,8 +356,9 @@ pub fn reminder_panel(
     pal: &Palette,
     app_entity: Entity<TodoApp>,
 ) -> impl IntoElement {
-    let reminders = logic::build_reminders(&app.data.todos, app.now, 4);
-    let total = logic::reminder_count(&app.data.todos, app.now);
+    let s = app.data.settings.clone();
+    let reminders = logic::build_reminders(&app.data.todos, app.now, s.reminder_per_group, s.chase_grace_days);
+    let total = logic::reminder_count(&app.data.todos, app.now, s.chase_grace_days);
     let mut panel = div()
         .w(px(248.0))
         .flex()

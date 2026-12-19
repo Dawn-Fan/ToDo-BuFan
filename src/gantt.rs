@@ -144,10 +144,10 @@ pub fn estimate_text_width(text: &str, font_size: f32) -> f32 {
 ///
 /// 下限存在是因为没有标题、或全是短标题时，格子不该窄到又挤回去；
 /// 上限存在是因为一条 60 字的长标题不该把整月拉成 5000px。
-pub fn month_day_width(titles: &[&str]) -> f32 {
+pub fn month_day_width(titles: &[&str], title_chars: usize) -> f32 {
     let longest = titles
         .iter()
-        .map(|t| estimate_text_width(&truncate_chars(t, BAR_TITLE_CHARS), BAR_TITLE_FONT))
+        .map(|t| estimate_text_width(&truncate_chars(t, title_chars), BAR_TITLE_FONT))
         .fold(0.0_f32, f32::max);
     (longest + 26.0).clamp(Zoom::MONTH_MIN_DAY_W, Zoom::MONTH_MAX_DAY_W)
 }
@@ -155,11 +155,11 @@ pub fn month_day_width(titles: &[&str]) -> f32 {
 /// 某档位的每格像素宽。
 ///
 /// 日档 / 周档按容器铺满（太窄时保底，交给横向滚动）；月档看内容。
-pub fn day_width_for(zoom: Zoom, avail_w: f32, titles: &[&str]) -> f32 {
+pub fn day_width_for(zoom: Zoom, avail_w: f32, titles: &[&str], title_chars: usize) -> f32 {
     match zoom {
         Zoom::Day => avail_w.max(Zoom::DAY_MIN_WIDTH),
         Zoom::Week => (avail_w / Zoom::Week.span_days() as f32).max(Zoom::WEEK_MIN_DAY_W),
-        Zoom::Month => month_day_width(titles),
+        Zoom::Month => month_day_width(titles, title_chars),
     }
 }
 
@@ -315,8 +315,9 @@ impl Timeline {
         zoom: Zoom,
         avail_w: f32,
         titles: &[&str],
+        title_chars: usize,
     ) -> Timeline {
-        Timeline::with_titles(anchor, zoom, avail_w, Local::now().timestamp(), titles)
+        Timeline::with_titles(anchor, zoom, avail_w, Local::now().timestamp(), titles, title_chars)
     }
 
     /// 以 `anchor` 所在日期构建窗口（自动对齐刻度边界）。
@@ -334,7 +335,7 @@ impl Timeline {
     /// 同 [`Timeline::new`]，但把「现在」也交进来，便于单测断言红线位置。
     #[allow(dead_code)]
     pub fn at(anchor: NaiveDate, zoom: Zoom, avail_w: f32, now: i64) -> Timeline {
-        Timeline::with_titles(anchor, zoom, avail_w, now, &[])
+        Timeline::with_titles(anchor, zoom, avail_w, now, &[], BAR_TITLE_CHARS)
     }
 
     /// 完整版：月档用 `titles` 里最长的标题决定列宽。
@@ -347,11 +348,12 @@ impl Timeline {
         avail_w: f32,
         now: i64,
         titles: &[&str],
+        title_chars: usize,
     ) -> Timeline {
         let start = align_start(anchor, zoom);
         let end = window_end(start, zoom);
         let days = (end - start).num_days() + 1;
-        let px_per_day = day_width_for(zoom, avail_w, titles);
+        let px_per_day = day_width_for(zoom, avail_w, titles, title_chars);
         let bottom = build_ticks(start, end, zoom, px_per_day);
         let top = build_head_groups(&bottom, zoom, days as f32 * px_per_day);
         let now_dt = DateTime::from_timestamp(now, 0)
@@ -895,6 +897,7 @@ pub fn filter_todos<'a>(todos: &[&'a Todo], f: &GanttFilter, now: i64) -> Vec<&'
     todos
         .iter()
         .copied()
+        .filter(|t| !t.is_deleted())
         .filter(|t| !(f.hide_completed && t.completed))
         .filter(|t| !f.only_overdue || is_overdue_at(t, now))
         .filter(|t| f.accepts_priority(t.priority))
@@ -912,6 +915,7 @@ pub fn filter_todos<'a>(todos: &[&'a Todo], f: &GanttFilter, now: i64) -> Vec<&'
 pub fn scoped_todos<'a>(todos: &'a [Todo], f: &GanttFilter) -> Vec<&'a Todo> {
     todos
         .iter()
+        .filter(|t| !t.is_deleted())
         .filter(|t| f.accepts_list(t.list_id))
         .filter(|t| f.accepts_owner(&t.owner))
         .collect()
@@ -1002,8 +1006,8 @@ pub fn day_tasks<'a>(
 pub const CELL_MAX_TASKS: usize = 3;
 
 /// 格子里放不下的条数。
-pub fn day_overflow(count: usize) -> usize {
-    count.saturating_sub(CELL_MAX_TASKS)
+pub fn day_overflow(count: usize, max: usize) -> usize {
+    count.saturating_sub(max)
 }
 
 /// 甘特图空态的原因。三种情况下一步动作不同，不能混成一句「没有任务」。
@@ -1303,19 +1307,19 @@ mod tests {
     #[test]
     fn month_day_width_follows_the_longest_title() {
         // 需求：月档「按每月最长的标题长度自适应」
-        let short = month_day_width(&["开会", "买菜"]);
-        let long = month_day_width(&["开会", "和下级对齐新版首页视觉规范细节"]);
+        let short = month_day_width(&["开会", "买菜"], BAR_TITLE_CHARS);
+        let long = month_day_width(&["开会", "和下级对齐新版首页视觉规范细节"], BAR_TITLE_CHARS);
         assert!(
             long > short,
             "长标题应把列撑宽：short={short} long={long}"
         );
         // 空标题 / 无任务时落到下限，而不是窄到没法看
         assert!(
-            (month_day_width(&[]) - Zoom::MONTH_MIN_DAY_W).abs() < 1e-3,
+            (month_day_width(&[], BAR_TITLE_CHARS) - Zoom::MONTH_MIN_DAY_W).abs() < 1e-3,
             "没有标题时用下限"
         );
         // 上限：一条超长标题不能把整月拉成几千米宽
-        let huge = month_day_width(&["一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"]);
+        let huge = month_day_width(&["一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"], BAR_TITLE_CHARS);
         assert!(
             (huge - Zoom::MONTH_MAX_DAY_W).abs() < 1e-3,
             "超长标题应被夹到上限，实际 {huge}"
@@ -1329,8 +1333,8 @@ mod tests {
         let full = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十";
         let capped = "一二三四五六七八九十一二三四五六七八九十"; // 正好 BAR_TITLE_CHARS 个字
         assert_eq!(
-            month_day_width(&[full]),
-            month_day_width(&[capped]),
+            month_day_width(&[full], BAR_TITLE_CHARS),
+            month_day_width(&[capped], BAR_TITLE_CHARS),
             "超过 BAR_TITLE_CHARS 的部分不该再影响列宽"
         );
     }
@@ -2170,9 +2174,9 @@ mod tests {
 
     #[test]
     fn cell_overflow_counts_what_does_not_fit() {
-        assert_eq!(day_overflow(CELL_MAX_TASKS), 0);
-        assert_eq!(day_overflow(CELL_MAX_TASKS + 2), 2);
-        assert_eq!(day_overflow(1), 0, "少于上限不该出现负数");
+        assert_eq!(day_overflow(CELL_MAX_TASKS, CELL_MAX_TASKS), 0);
+        assert_eq!(day_overflow(CELL_MAX_TASKS + 2, CELL_MAX_TASKS), 2);
+        assert_eq!(day_overflow(1, CELL_MAX_TASKS), 0, "少于上限不该出现负数");
     }
 
     #[test]

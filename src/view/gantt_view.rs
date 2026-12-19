@@ -32,6 +32,8 @@ const HEAD_H: f32 = HEAD_TOP + HEAD_BOT;
 
 pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
     let zoom = Zoom::from_u8(app.gantt_zoom);
+    // 条形标题截断长度来自设置，和月档列宽估算用同一个值
+    let title_chars = app.data.settings.bar_title_chars;
     // 甘特图不跟随左侧导航，改用自带筛选器（需求 GANTT-16 起）
     let filtered = app.gantt_todos();
     // 月档列宽按内容自适应。取 **filtered** 而不是全量：
@@ -42,7 +44,13 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         Vec::new()
     };
     let timeline =
-        Timeline::new_with_titles(app.gantt_anchor_date(), zoom, app.gantt_avail_w, &titles);
+        Timeline::new_with_titles(
+            app.gantt_anchor_date(),
+            zoom,
+            app.gantt_avail_w,
+            &titles,
+            app.data.settings.bar_title_chars,
+        );
     let bars = build_bars(&filtered, &timeline);
     let total_dated = filtered.iter().filter(|t| t.due_at.is_some()).count();
     let any_dated_at_all = app.data.todos.iter().filter(|t| t.due_at.is_some()).count();
@@ -254,7 +262,9 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .hover(|s| s.bg(if selected { pal.selected } else { pal.hover }))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_todo(Some(id), window, cx);
+                    // 走 focus_todo 而不是裸 select_todo：详情面板只在任务列表渲染，
+                    // 在甘特图里只选中会让界面毫无变化（看起来像点坏了）
+                    this.focus_todo(id, window, cx);
                 }))
                 .child(circle_checkbox(
                     ("gantt_chk", id),
@@ -404,7 +414,15 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .gantt_drag
                 .filter(|d| d.todo_id == b.todo_id)
                 .map(|d| (d.mode, d.delta_secs));
-            row = row.child(bar_element(&b, pal, preview, zoom, timeline.px_per_day, cx));
+            row = row.child(bar_element(
+                &b,
+                pal,
+                preview,
+                zoom,
+                timeline.px_per_day,
+                title_chars,
+                cx,
+            ));
         }
         body = body.child(row);
     }
@@ -676,6 +694,7 @@ fn bar_element(
     drag: Option<(crate::gantt::DragMode, i64)>,
     zoom: Zoom,
     px_per_day: f32,
+    title_chars: usize,
     cx: &mut Context<TodoApp>,
 ) -> impl IntoElement {
     let base: Hsla = if b.completed {
@@ -724,7 +743,7 @@ fn bar_element(
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.9))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_todo(Some(id), window, cx);
+                    this.focus_todo(id, window, cx);
                 }))
                 .child(
                     div()
@@ -758,7 +777,7 @@ fn bar_element(
                         .text_ellipsis()
                         // 截断长度和月档列宽估算必须同一个值，否则「按最长标题定宽」
                         // 算的是整条、画的是截断后，两边对不上
-                        .child(truncate(&b.title, crate::gantt::BAR_TITLE_CHARS)),
+                        .child(truncate(&b.title, title_chars)),
                 ),
         )
 }

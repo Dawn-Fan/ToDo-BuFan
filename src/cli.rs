@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! --view=tasks|calendar|gantt|stats   启动后直接进入指定视图
-//! --nav=all|today|overdue|awaiting|next7|inbox|done|list:<id>|tag:<名称>
+//! --nav=all|today|overdue|awaiting|next7|inbox|done|trash|list:<id>|tag:<名称>
 //! --data=<路径>                改用指定的数据文件（不写则用默认位置）
 //! --dark                       以深色主题启动
 //! --help, -h                   显示用法
@@ -69,6 +69,9 @@ pub struct LaunchArgs {
     /// 甘特图优先级白名单，逗号分隔：high / medium / low / none（也接受高中低无）
     pub priorities: Option<Vec<String>>,
     pub dark: bool,
+    /// 启动即打开设置面板。除了方便，更重要的是它让
+    /// 「面板渲染是否正确」这件事可以不依赖鼠标点击来验证。
+    pub settings: bool,
     pub help: bool,
 }
 
@@ -117,7 +120,9 @@ pub const USAGE: &str = "\
 用法：todo-bufan [参数]
 
   --view=tasks|calendar|gantt|stats  启动后直接进入指定视图
-  --nav=<导航>                all | today | overdue | awaiting | next7 | inbox | done | list:<ID> | tag:<名称>
+  --settings                  启动即打开设置面板
+  --nav=<导航>                all | today | overdue | awaiting | next7 | inbox
+                              | done | trash | list:<ID> | tag:<名称>
   --zoom=day|week|month       甘特图缩放档位（配合 --view=gantt 使用）
   --date=<日期>               甘特图窗口锚点，支持 2027-01-05 或「下周一」这类写法
   --show-completed            甘特图显示已完成任务（默认隐藏）
@@ -146,6 +151,10 @@ where
         }
         if raw == "--dark" {
             out.dark = true;
+            continue;
+        }
+        if raw == "--settings" {
+            out.settings = true;
             continue;
         }
         if raw == "--show-completed" {

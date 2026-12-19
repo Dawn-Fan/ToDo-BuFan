@@ -13,8 +13,35 @@ use super::palette::Palette;
 use super::widgets::{
     circle_checkbox, empty_state, icon_button, meta_item, priority_bar, tag_chip,
 };
-use crate::model::Priority;
+use crate::model::{self, Priority};
 use crate::{AttachTarget, Group, Nav, TodoApp, due_label, group_of, truncate};
+
+/// 行内的小动作按钮（回收站的恢复 / 彻底删除）。
+/// 二次确认的文案由调用方决定，这里只管样式与点击。
+fn action_btn(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    fg: Hsla,
+    bg: Hsla,
+    cx: &mut Context<TodoApp>,
+    on_click: impl Fn(&mut TodoApp, &mut Context<TodoApp>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(24.0))
+        .px(px(9.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .bg(bg)
+        .text_size(px(11.5))
+        .text_color(fg)
+        .hover(|s| s.bg(bg))
+        .on_click(cx.listener(move |this, _, _window, cx| on_click(this, cx)))
+        .child(label)
+}
 
 /// 顶部分组标题行：折叠箭头 + 标题 + 计数。
 fn group_header(g: Group, count: usize, pal: &Palette) -> impl IntoElement {
@@ -56,6 +83,9 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let visible = app.visible_todos();
     let now = app.now;
     let new_priority = app.new_priority;
+    let trash = app.is_trash_nav();
+    // 待二次确认的那一条；点第一次「彻底删除」记下 id，再点一次才真删
+    let pending_purge = app.pending_purge;
 
     // ── 顶部标题栏 ──
     let header = div()
@@ -271,6 +301,30 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     ));
                 }
 
+                // 回收站里的行不给复选框（勾它没有意义），换成「恢复 / 彻底删除」。
+                // 彻底删除是不可逆的，所以先落到「待确认」状态再点一次才真删——
+                // 用弹框确认在这个面板宽度里反而更容易误点。
+                let lead = if trash {
+                    action_btn(
+                        ("tl_restore", id),
+                        "恢复",
+                        pal.brand,
+                        pal.brand_soft,
+                        cx,
+                        move |this, cx| this.restore_todo(id, cx),
+                    )
+                    .into_any_element()
+                } else {
+                    circle_checkbox(
+                        ("chk", id),
+                        completed,
+                        pal.brand,
+                        pal,
+                        cx,
+                        move |this, _, cx| this.toggle_todo(id, cx),
+                    )
+                    .into_any_element()
+                };
                 let row = div()
                     .id(("row", id))
                     .w_full()
@@ -290,15 +344,12 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_todo(Some(id), window, cx);
                     }))
-                    .child(priority_bar(priority, completed))
-                    .child(circle_checkbox(
-                        ("chk", id),
-                        completed,
-                        pal.brand,
-                        pal,
-                        cx,
-                        move |this, _, cx| this.toggle_todo(id, cx),
-                    ))
+                    .child(if trash {
+                        div().w(px(3.0)).flex_none().into_any_element()
+                    } else {
+                        priority_bar(priority, completed).into_any_element()
+                    })
+                    .child(lead)
                     .child(
                         div()
                             .flex_1()
@@ -317,6 +368,28 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     )
                     .child(meta);
 
+                let row = row.when(trash, |d| {
+                    let confirming = pending_purge == Some(id);
+                    d.child(action_btn(
+                        ("tl_purge", id),
+                        if confirming { "确认删除" } else { "彻底删除" },
+                        if confirming { pal.text } else { pal.danger },
+                        if confirming { pal.danger } else { pal.danger_soft },
+                        cx,
+                        move |this, cx| {
+                            if confirming {
+                                this.purge_todo(id, cx);
+                                this.pending_purge = None;
+                            } else {
+                                // 第一次只记下待确认，不直接删——不可逆操作不给误点机会
+                                this.pending_purge = Some(id);
+                                this.hint = Some("再点一次「确认删除」才会永久删除".into());
+                                cx.notify();
+                            }
+                        },
+                    ))
+                });
+
                 list = list.child(row);
             }
         }
@@ -331,6 +404,61 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .text_size(px(12.0))
             .text_color(pal.text_tertiary)
             .child(h)
+    });
+
+    // ── 回收站说明条 ──
+    // 说清「这里的东西会被自动清理」以及保留多久，否则用户会把它当永久备份，
+    // 到第 31 天发现东西没了反而以为程序吃数据。
+    let trash_bar = (trash && app.data.trash_count() > 0).then(|| {
+        let n = app.data.trash_count();
+        div()
+            .w_full()
+            .mt(px(10.0))
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(pal.chip_bg)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.text_secondary)
+                    .child(format!(
+                        "共 {n} 项 · 超过 {} 天或 {} 条会自动永久删除",
+                        model::TRASH_KEEP_DAYS,
+                        model::TRASH_KEEP_COUNT
+                    )),
+            )
+            .child(action_btn(
+                "tl_empty",
+                if app.pending_empty_trash {
+                    "确认清空"
+                } else {
+                    "清空回收站"
+                },
+                if app.pending_empty_trash {
+                    pal.text
+                } else {
+                    pal.danger
+                },
+                if app.pending_empty_trash {
+                    pal.danger
+                } else {
+                    pal.danger_soft
+                },
+                cx,
+                move |this, cx| {
+                    if this.pending_empty_trash {
+                        this.empty_trash(cx);
+                        this.pending_empty_trash = false;
+                    } else {
+                        this.pending_empty_trash = true;
+                        this.hint = Some("清空后无法恢复，再点一次确认".into());
+                        cx.notify();
+                    }
+                },
+            ))
     });
 
     // ── 负责人范围标记 ──
@@ -434,6 +562,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .when_some(hint, |d, h| d.child(h))
                 .when_some(owner_scope, |d, s| d.child(s))
                 .child(list)
+                .when_some(trash_bar, |d, b| d.child(b))
                 .when_some(list_files, |d, f| d.child(f)),
         )
 }

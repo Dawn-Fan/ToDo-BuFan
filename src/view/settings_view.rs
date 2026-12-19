@@ -1,0 +1,356 @@
+//! 设置面板：占用右侧详情栏，改完立即生效并落盘。
+//!
+//! 刻意不做「保存 / 取消」按钮——每一项点下去就写盘并生效，界面上立刻能看到
+//! 效果（主题、滚动条、列宽都是这样）。带保存按钮的设置反而会出现
+//! 「改了但忘了保存」这种状态不一致。
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::*;
+
+use super::palette::Palette;
+use crate::model::Settings;
+use crate::{SettingKey, TodoApp};
+
+/// 一行设置：左侧名称 + 当前值说明，右侧操作控件。
+fn setting_row(
+    n: usize,
+    label: &'static str,
+    desc: &'static str,
+    value: String,
+    pal: &Palette,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .id(("set_row", n))
+        .w_full()
+        .py(px(9.0))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .border_1()
+        .border_color(pal.border)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.text_tertiary)
+                        .child(desc),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.brand)
+                        .child(value),
+                )
+                .child(control),
+        )
+}
+
+/// 小方按钮（− / + / 切换）。
+fn mini_btn(
+    id: (&'static str, usize),
+    glyph: &'static str,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+    on_click: impl Fn(&mut TodoApp, &mut Context<TodoApp>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .size(px(24.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .border_1()
+        .border_color(pal.border)
+        .hover(|s| s.bg(pal.hover))
+        .on_click(cx.listener(move |this, _, _window, cx| on_click(this, cx)))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(pal.text_secondary)
+                .child(glyph),
+        )
+}
+
+fn stepper(
+    n: usize,
+    key: SettingKey,
+    delta: i32,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(mini_btn(
+            ("set_dn", n),
+            "−",
+            pal,
+            cx,
+            move |this, cx| this.set_setting(cx, key, delta),
+        ))
+        .child(mini_btn(
+            ("set_up", n),
+            "＋",
+            pal,
+            cx,
+            move |this, cx| this.set_setting(cx, key, -delta),
+        ))
+}
+
+fn section(title: &'static str, pal: &Palette) -> impl IntoElement {
+    div()
+        .w_full()
+        .pt(px(10.0))
+        .pb(px(4.0))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(pal.text_quaternary)
+        .child(title)
+}
+
+const SCROLLBAR_NAMES: [&str; 3] = ["滚动时浮现", "悬停时浮现", "常驻可见"];
+const VIEW_NAMES: [&str; 4] = ["任务列表", "日历", "甘特图", "统计"];
+const ZOOM_NAMES: [&str; 3] = ["日", "周", "月"];
+
+fn toggle_btn(
+    n: usize,
+    key: SettingKey,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+) -> impl IntoElement {
+    mini_btn(("set_cyc", n), "切换", pal, cx, move |this, cx| {
+        this.cycle_setting(cx, key);
+    })
+}
+
+/// 回收站策略的「立即应用」按钮：改完天数 / 条数后点一下，
+/// 马上按新策略清一次，用户能立刻看到条数变化而不是等下次启动。
+fn apply_btn(pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
+    div()
+        .id("set_apply_trash")
+        .h(px(24.0))
+        .px(px(9.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .bg(pal.brand_soft)
+        .text_size(px(11.5))
+        .text_color(pal.brand)
+        .hover(|s| s.bg(pal.brand_soft))
+        .on_click(cx.listener(|this, _, _window, cx| this.apply_trash_policy(cx)))
+        .child("立即清理")
+}
+
+pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
+    let s: &Settings = &app.data.settings;
+
+    let mut body = div()
+        .flex_1()
+        .min_h(px(0.0))
+        .px(px(14.0))
+        .pb(px(18.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .overflow_y_scrollbar();
+
+    body = body.child(section("外观", pal));
+    body = body.child(setting_row(
+        0,
+        "主题",
+        "深色在夜间更省眼，图表对比度已单独调过",
+        if s.dark { "深色" } else { "浅色" }.to_string(),
+        pal,
+        toggle_btn(0, SettingKey::Dark, pal, cx),
+    ));
+    body = body.child(setting_row(
+        1,
+        "滚动条",
+        "常驻可见最容易发现还有横向内容——月视图曾因看不见滚动条而被当成拖不动",
+        SCROLLBAR_NAMES[s.scrollbar_mode.min(2) as usize].to_string(),
+        pal,
+        toggle_btn(1, SettingKey::ScrollbarMode, pal, cx),
+    ));
+
+    body = body.child(section("启动", pal));
+    body = body.child(setting_row(
+        2,
+        "默认视图",
+        "下次打开时进入哪个视图；命令行 --view 优先",
+        VIEW_NAMES[s.default_view.min(3) as usize].to_string(),
+        pal,
+        toggle_btn(2, SettingKey::DefaultView, pal, cx),
+    ));
+    body = body.child(setting_row(
+        3,
+        "甘特图默认缩放",
+        "命令行 --zoom 优先",
+        ZOOM_NAMES[s.default_zoom.min(2) as usize].to_string(),
+        pal,
+        toggle_btn(3, SettingKey::DefaultZoom, pal, cx),
+    ));
+
+    body = body.child(section("提醒", pal));
+    body = body.child(setting_row(
+        4,
+        "提醒每档条数",
+        "铃铛面板里「等我验收 / 该催了 / 已过期 / 今天 / 未来 7 天」每档最多几条",
+        s.reminder_per_group.to_string(),
+        pal,
+        stepper(4, SettingKey::ReminderPerGroup, -1, pal, cx),
+    ));
+    body = body.child(setting_row(
+        5,
+        "催办宽限天数",
+        "派出去超过这么多天没回音，就进「该催了」；已过期则不受此限制",
+        format!("{} 天", s.chase_grace_days),
+        pal,
+        stepper(5, SettingKey::ChaseGraceDays, -1, pal, cx),
+    ));
+
+    body = body.child(section("界面密度", pal));
+    body = body.child(setting_row(
+        6,
+        "条形标题字数",
+        "甘特图条形右侧显示几个字，同时决定月档列宽的估算依据",
+        format!("{} 字", s.bar_title_chars),
+        pal,
+        stepper(6, SettingKey::BarTitleChars, -1, pal, cx),
+    ));
+    body = body.child(setting_row(
+        7,
+        "日历每格条数",
+        "月历格子里最多列几条，超出显示「+N」",
+        s.calendar_cell_max.to_string(),
+        pal,
+        stepper(7, SettingKey::CalendarCellMax, -1, pal, cx),
+    ));
+
+    body = body.child(section("数据与回收站", pal));
+    body = body.child(setting_row(
+        8,
+        "回收站保留天数",
+        "超出的条目会被永久删除，附件实体一并清掉",
+        format!("{} 天", s.trash_keep_days),
+        pal,
+        stepper(8, SettingKey::TrashKeepDays, -1, pal, cx),
+    ));
+    body = body.child(setting_row(
+        9,
+        "回收站保留条数",
+        "两个上限同时生效：只按天数会被批量删除撑爆，只按条数会让误删悄悄过期",
+        s.trash_keep_count.to_string(),
+        pal,
+        stepper(9, SettingKey::TrashKeepCount, -1, pal, cx),
+    ));
+    body = body.child(setting_row(
+        10,
+        "备份保留份数",
+        "每天第一次启动留一份 todos-YYYYMMDD.json",
+        format!("{} 份", s.backup_keep),
+        pal,
+        stepper(10, SettingKey::BackupKeep, -1, pal, cx),
+    ));
+
+    body = body
+        .child(
+            div()
+                .w_full()
+                .pt(px(10.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.text_quaternary)
+                        .child(format!("回收站现有 {} 项", app.data.trash_count())),
+                )
+                .child(apply_btn(pal, cx)),
+        )
+        .child(
+            div()
+                .w_full()
+                .pt(px(6.0))
+                .text_size(px(11.0))
+                .text_color(pal.text_quaternary)
+                .child("所有改动即时生效并写入数据文件，无需保存。"),
+        );
+
+    div()
+        // 必须显式定宽：右侧栏在 flex 行里，`size_full()` 的宽度会塌成 0
+        // ——面板「点了没反应」其实是被渲染成了 0 宽（和详情面板同一个坑）
+        .w(px(340.0))
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .bg(pal.detail_bg)
+        .border_l_1()
+        .border_color(pal.separator)
+        .child(
+            div()
+                .h(px(52.0))
+                .flex_none()
+                .px(px(14.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(pal.separator)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            svg()
+                                .path(IconName::Settings.path())
+                                .size(px(15.0))
+                                .flex_none()
+                                .text_color(pal.text_secondary),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .child("设置"),
+                        ),
+                )
+                .child(mini_btn(("set_close", 0usize), "✕", pal, cx, |this, cx| {
+                    this.toggle_settings(cx);
+                })),
+        )
+        .child(body)
+}
