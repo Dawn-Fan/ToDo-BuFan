@@ -224,10 +224,11 @@ fn day_cell(
     is_today: bool,
     tasks: &[&crate::model::Todo],
     now: i64,
+    max_visible: usize,
     pal: &Palette,
     app: Entity<TodoApp>,
 ) -> impl IntoElement {
-    let hidden = gantt::day_overflow(tasks.len());
+    let hidden = gantt::day_overflow(tasks.len(), max_visible);
     let open_day = day;
     let entity = app.clone();
     div()
@@ -373,6 +374,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 day == today,
                 &tasks,
                 app.now,
+                app.data.settings.calendar_cell_max,
                 pal,
                 entity.clone(),
             ));

@@ -189,6 +189,8 @@ pub struct TodoApp {
     pub pending_purge: Option<u64>,
     /// 回收站「清空」的二次确认待命状态。
     pub pending_empty_trash: bool,
+    /// 设置面板是否展开（占用右侧详情栏，与选中任务互斥）。
+    pub show_settings: bool,
     pub scrollbar_mode: u8,
     /// 当前时间戳缓存，避免一次渲染内多次系统调用导致分组不一致。
     pub now: i64,
@@ -200,15 +202,39 @@ impl Focusable for TodoApp {
     }
 }
 
+/// 设置面板里可操作的项。用一个枚举而不是字符串，
+/// 免得界面和状态之间靠拼写对得上、拼错了静默无效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingKey {
+    Dark,
+    ScrollbarMode,
+    DefaultView,
+    DefaultZoom,
+    ReminderPerGroup,
+    ChaseGraceDays,
+    BarTitleChars,
+    CalendarCellMax,
+    TrashKeepDays,
+    TrashKeepCount,
+    BackupKeep,
+}
+
+/// 把设置里存的视图编号还原成 `MainView`。越界值返回 `None`，
+/// 让调用方回落到默认，而不是 panic 或乱映射到一个没见过的视图。
+fn view_from_setting(v: u8) -> Option<ViewMode> {
+    ViewMode::ALL.get(v as usize).copied()
+}
+
 impl TodoApp {
     fn new(window: &mut Window, cx: &mut Context<Self>, args: &LaunchArgs) -> Self {
         let mut data = load_data();
         // 启动时回收超期 / 超量的条目。放在加载而不是每次删除时做：
         // 回收站的清理是「慢慢堆积」的问题，没必要为每条删除都扫一遍全表。
+        // 保留策略本身来自设置
         let purged = data.prune_trash(
             Local::now().timestamp(),
-            model::TRASH_KEEP_DAYS,
-            model::TRASH_KEEP_COUNT,
+            data.settings.trash_keep_days,
+            data.settings.trash_keep_count,
         );
         let mut purged_note: Option<String> = None;
         if purged > 0 {
@@ -224,6 +250,16 @@ impl TodoApp {
                 }
             }
         }
+        // `data` 会被 move 进下面的结构体，所以要先把它影响的几个初始值取出来
+        let init_dark = data.settings.dark;
+        let init_scrollbar = data.settings.scrollbar_mode;
+        let init_default_view = view_from_setting(data.settings.default_view);
+        let init_default_zoom = match data.settings.default_zoom {
+            0 => 0,
+            2 => 2,
+            _ => 1,
+        };
+
         let title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("添加任务，例如：今天10点开会")
         });
@@ -266,7 +302,9 @@ impl TodoApp {
         };
 
         // 甘特图的档位与锚点同样可由启动参数指定，便于直接复核某一档的渲染
-        let gantt_zoom = args.zoom.unwrap_or(1);
+        // 启动参数优先，其次用户设置，最后才是硬编码默认——
+        // 否则「设置里改了默认视图但下次打开还是任务列表」就成了改了没反应
+        let gantt_zoom = args.zoom.unwrap_or_else(|| init_default_zoom);
         let gantt_anchor = args.date.as_deref().and_then(|text| {
             parse_natural(text)
                 .or_else(|| model::parse_due(text))
@@ -314,7 +352,7 @@ impl TodoApp {
 
         let app = Self {
             data,
-            view_mode: args.view.unwrap_or(ViewMode::Tasks),
+            view_mode: args.view.or_else(|| init_default_view).unwrap_or(ViewMode::Tasks),
             nav,
             title_input,
             notes_input,
@@ -346,10 +384,11 @@ impl TodoApp {
             expanded_attachments: Vec::new(),
             focus_handle: cx.focus_handle(),
             hint,
-            is_dark: args.dark,
-            scrollbar_mode: 2,
+            is_dark: args.dark || init_dark,
+            scrollbar_mode: init_scrollbar,
             pending_purge: None,
             pending_empty_trash: false,
+            show_settings: args.settings,
             now: Local::now().timestamp(),
         };
         app
@@ -1302,6 +1341,92 @@ impl TodoApp {
         cx.notify();
     }
 
+    // ── 设置 ──────────────────────────────────────────────
+
+    /// 设置面板是否展开。展开时占用右侧详情栏，与选中任务互斥。
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = !self.show_settings;
+        if self.show_settings {
+            self.selected = None;
+            self.reminder_open = false;
+        }
+        cx.notify();
+    }
+
+    /// 改一项设置：钳边界 → 落盘 → 应用有即时副作用的项 → 通知。
+    ///
+    /// 所有设置改动都走这里，避免某条改了忘了存盘、或者忘了 `clamp`。
+    pub fn update_settings(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut model::Settings),
+    ) {
+        f(&mut self.data.settings);
+        self.data.settings.clamp();
+        let s = self.data.settings.clone();
+        // 主题与滚动条是全局状态，改完必须立刻盖上去，否则要等重启才生效
+        self.is_dark = s.dark;
+        apply_apple_theme(self.is_dark, MacAccentColor::Blue, cx);
+        self.scrollbar_mode = s.scrollbar_mode;
+        self.apply_scrollbar_mode(cx);
+        self.persist();
+        cx.notify();
+    }
+
+    /// 设置面板里给用户的落盘反馈。
+    pub fn settings_saved_hint(&mut self) {
+        self.hint = Some(SharedString::from("设置已保存，立即生效"));
+    }
+
+    pub fn set_setting(&mut self, cx: &mut Context<Self>, key: SettingKey, delta: i32) {
+        self.update_settings(cx, |s| match key {
+            SettingKey::ReminderPerGroup => {
+                s.reminder_per_group = (s.reminder_per_group as i32 + delta).max(0) as usize
+            }
+            SettingKey::ChaseGraceDays => s.chase_grace_days += delta as i64,
+            SettingKey::BarTitleChars => {
+                s.bar_title_chars = (s.bar_title_chars as i32 + delta).max(0) as usize
+            }
+            SettingKey::CalendarCellMax => {
+                s.calendar_cell_max = (s.calendar_cell_max as i32 + delta).max(0) as usize
+            }
+            SettingKey::TrashKeepDays => s.trash_keep_days += delta as i64,
+            SettingKey::TrashKeepCount => {
+                s.trash_keep_count = (s.trash_keep_count as i32 + delta * 50).max(0) as usize
+            }
+            SettingKey::BackupKeep => {
+                s.backup_keep = (s.backup_keep as i32 + delta).max(0) as usize
+            }
+            _ => {}
+        });
+    }
+
+    /// 切换枚举型设置（主题 / 滚动条 / 默认视图 / 默认缩放）。
+    pub fn cycle_setting(&mut self, cx: &mut Context<Self>, key: SettingKey) {
+        self.update_settings(cx, |s| match key {
+            SettingKey::Dark => s.dark = !s.dark,
+            SettingKey::ScrollbarMode => s.scrollbar_mode = (s.scrollbar_mode + 1) % 3,
+            SettingKey::DefaultView => s.default_view = (s.default_view + 1) % 4,
+            SettingKey::DefaultZoom => s.default_zoom = (s.default_zoom + 1) % 3,
+            _ => {}
+        });
+    }
+
+    /// 应用设置里的回收站保留策略（改完立刻清一次，用户能马上看到条数变化）。
+    pub fn apply_trash_policy(&mut self, cx: &mut Context<Self>) {
+        let (days, cap) = (self.data.settings.trash_keep_days, self.data.settings.trash_keep_count);
+        let n = self.data.prune_trash(Local::now().timestamp(), days, cap);
+        if n > 0 {
+            self.persist();
+            self.hint = Some(SharedString::from(format!(
+                "按新的保留策略清理了 {n} 项"
+            )));
+        } else {
+            self.hint = Some(SharedString::from("当前没有超出保留策略的条目"));
+        }
+        cx.notify();
+    }
+
     /// 把当前选择的滚动条模式写进主题。
     ///
     /// 默认 **常驻**：甘特图月档的横向滚动条在 `Scrolling` 模式下不滚就看不见，
@@ -2030,7 +2155,12 @@ impl Render for TodoApp {
                         d.child(view::sidebar::render(self, &pal, cx))
                     })
                     .child(view::main_area::render(self, &pal, cx))
-                    .when(self.view_mode == ViewMode::Tasks, |d| {
+                    // 右侧栏同一时刻只放一个面板：设置优先，否则任务视图放详情。
+                    // 设置在任何视图都能打开，这样在甘特图里也能顺手调列宽。
+                    .when(self.show_settings, |d| {
+                        d.child(view::settings_view::render(self, &pal, cx))
+                    })
+                    .when(!self.show_settings && self.view_mode == ViewMode::Tasks, |d| {
                         d.child(view::detail::render(self, &pal, cx))
                     }),
             )

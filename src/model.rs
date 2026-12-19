@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use crate::files::Attachment;
 
 /// 当前数据格式版本号。
-pub const DATA_VERSION: u32 = 6;
+pub const DATA_VERSION: u32 = 7;
 
 /// 回收站条目保留天数，超期自动永久删除。
 pub const TRASH_KEEP_DAYS: i64 = 30;
@@ -347,6 +347,114 @@ pub fn format_datetime(ts: i64) -> String {
         .unwrap_or_default()
 }
 
+/// 用户可调的设置。
+///
+/// 两条设计约束：
+/// 1. **每个字段都要真的被用到**。这些值原先散落在各处是 `const`，
+///    改成可配置后若「界面读设置、逻辑仍读常量」，就会出现改了没反应
+///    或两处不一致——正是本仓库反复翻过的车（NOTES §4.20 / §4.21）。
+///    所以取数函数一律显式收设置值。
+/// 2. **读进来先钳一遍**。手改 JSON 塞进 0 或 9999 都不能让界面崩掉
+///    或把列宽撑成几万像素。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// 深色主题
+    #[serde(default)]
+    pub dark: bool,
+    /// 滚动条：0 = 滚动时、1 = 悬停、2 = 常驻
+    #[serde(default = "default_scrollbar_mode")]
+    pub scrollbar_mode: u8,
+    /// 下次启动进入哪个视图：0 任务 / 1 日历 / 2 甘特 / 3 统计
+    #[serde(default)]
+    pub default_view: u8,
+    /// 甘特图默认缩放：0 日 / 1 周 / 2 月
+    #[serde(default = "default_zoom")]
+    pub default_zoom: u8,
+    /// 提醒中心每档最多几条
+    #[serde(default = "default_per_group")]
+    pub reminder_per_group: usize,
+    /// 派出去多少天没回音就算「该催了」
+    #[serde(default = "default_chase_grace")]
+    pub chase_grace_days: i64,
+    /// 甘特图条形标题最多显示几个字
+    #[serde(default = "default_title_chars")]
+    pub bar_title_chars: usize,
+    /// 日历每格最多显示几条任务
+    #[serde(default = "default_cell_max")]
+    pub calendar_cell_max: usize,
+    /// 回收站保留天数
+    #[serde(default = "default_trash_days")]
+    pub trash_keep_days: i64,
+    /// 回收站保留条数
+    #[serde(default = "default_trash_count")]
+    pub trash_keep_count: usize,
+    /// 每日备份保留份数
+    #[serde(default = "default_backup_keep")]
+    pub backup_keep: usize,
+}
+
+fn default_scrollbar_mode() -> u8 {
+    2
+}
+fn default_zoom() -> u8 {
+    1
+}
+fn default_per_group() -> usize {
+    4
+}
+fn default_chase_grace() -> i64 {
+    crate::logic::CHASE_GRACE_DAYS
+}
+fn default_title_chars() -> usize {
+    18
+}
+fn default_cell_max() -> usize {
+    3
+}
+fn default_trash_days() -> i64 {
+    TRASH_KEEP_DAYS
+}
+fn default_trash_count() -> usize {
+    TRASH_KEEP_COUNT
+}
+fn default_backup_keep() -> usize {
+    BACKUP_KEEP
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            dark: false,
+            scrollbar_mode: default_scrollbar_mode(),
+            default_view: 0,
+            default_zoom: default_zoom(),
+            reminder_per_group: default_per_group(),
+            chase_grace_days: default_chase_grace(),
+            bar_title_chars: default_title_chars(),
+            calendar_cell_max: default_cell_max(),
+            trash_keep_days: default_trash_days(),
+            trash_keep_count: default_trash_count(),
+            backup_keep: default_backup_keep(),
+        }
+    }
+}
+
+impl Settings {
+    /// 把越界值钳回可用区间。读文件后与每次写入前都走一遍。
+    pub fn clamp(&mut self) {
+        self.scrollbar_mode = self.scrollbar_mode.min(2);
+        self.default_view = self.default_view.min(3);
+        self.default_zoom = self.default_zoom.min(2);
+        self.reminder_per_group = self.reminder_per_group.clamp(2, 10);
+        self.chase_grace_days = self.chase_grace_days.clamp(1, 14);
+        self.bar_title_chars = self.bar_title_chars.clamp(8, 30);
+        self.calendar_cell_max = self.calendar_cell_max.clamp(1, 6);
+        self.trash_keep_days = self.trash_keep_days.clamp(7, 90);
+        self.trash_keep_count = self.trash_keep_count.clamp(50, 2000);
+        self.backup_keep = self.backup_keep.clamp(3, 60);
+    }
+}
+
 /// 应用全部持久化状态。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppData {
@@ -367,6 +475,9 @@ pub struct AppData {
     /// 附件 ID 计数器
     #[serde(default)]
     pub next_attachment_id: u64,
+    /// 用户设置。老文件里没有就是全默认值，不需要迁移代码。
+    #[serde(default)]
+    pub settings: Settings,
 }
 
 fn current_version() -> u32 {
@@ -384,6 +495,7 @@ impl Default for AppData {
             next_list_id: INBOX_LIST_ID + 1,
             next_subtask_id: 1,
             next_attachment_id: 1,
+            settings: Settings::default(),
         }
     }
 }
@@ -391,6 +503,8 @@ impl Default for AppData {
 impl AppData {
     /// 补齐缺失字段并修正 ID 计数器，保证结构自洽。幂等。
     pub fn normalize(&mut self) {
+        // 设置先兜住：手改过的 JSON 不能把界面带崩
+        self.settings.clamp();
         if !self.lists.iter().any(|l| l.is_inbox()) {
             self.lists.insert(0, TaskList::inbox());
         }
@@ -903,6 +1017,7 @@ pub fn parse_data_opt(text: &str) -> Option<AppData> {
             next_list_id: INBOX_LIST_ID + 1,
             next_subtask_id: 1,
             next_attachment_id: 1,
+            settings: Settings::default(),
         };
         data.normalize();
         data.sync_tags();
@@ -934,7 +1049,7 @@ pub fn load_data_from(path: &Path) -> AppData {
     }
     let data = match parse_data_opt(&text) {
         Some(data) => {
-            let _ = daily_backup(path);
+            let _ = daily_backup(path, BACKUP_KEEP);
             data
         }
         // 读坏了：把原件改名保留，绝不覆盖。返回空数据让应用照常启动，
@@ -958,7 +1073,7 @@ fn quarantine(path: &Path) -> Option<PathBuf> {
 /// 每天最多留一份备份，滚动保留最近 14 份。
 const BACKUP_KEEP: usize = 14;
 
-fn daily_backup(path: &Path) -> std::io::Result<()> {
+fn daily_backup(path: &Path, keep: usize) -> std::io::Result<()> {
     let dir = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "数据文件没有父目录")
     })?;
@@ -971,12 +1086,12 @@ fn daily_backup(path: &Path) -> std::io::Result<()> {
     }
     fs::create_dir_all(&bk_dir)?;
     fs::copy(path, &latest)?;
-    prune_backups(&bk_dir)?;
+    prune_backups(&bk_dir, keep)?;
     Ok(())
 }
 
 /// 只留最近 `BACKUP_KEEP` 份日备份，多余的删掉。
-fn prune_backups(dir: &Path) -> std::io::Result<()> {
+fn prune_backups(dir: &Path, keep: usize) -> std::io::Result<()> {
     let mut days: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
@@ -987,8 +1102,9 @@ fn prune_backups(dir: &Path) -> std::io::Result<()> {
         .collect();
     // 文件名就是日期，字典序等于时间序
     days.sort();
-    if days.len() > BACKUP_KEEP {
-        for old in &days[..days.len() - BACKUP_KEEP] {
+    let keep = keep.max(1);
+    if days.len() > keep {
+        for old in &days[..days.len() - keep] {
             let _ = fs::remove_file(old);
         }
     }
@@ -1337,6 +1453,83 @@ mod tests {
     }
 
     #[test]
+    fn settings_round_trip_and_defaults() {
+        // 老文件没有 settings 字段 → 读进来必须全是默认值，不能是 0
+        let json = r#"{"version":6,"lists":[],"tags":[],"todos":[],"next_id":1,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1}"#;
+        let data = parse_data(json);
+        assert_eq!(data.settings, Settings::default());
+        assert_eq!(data.settings.chase_grace_days, 3);
+        assert_eq!(data.settings.bar_title_chars, 18);
+        assert_eq!(data.settings.scrollbar_mode, 2, "默认应为常驻可见");
+
+        // 写出去再读回来要一致
+        let mut d2 = AppData::default();
+        d2.settings.reminder_per_group = 7;
+        d2.settings.trash_keep_days = 90;
+        let text = serde_json::to_string(&d2).unwrap();
+        let back = parse_data(&text);
+        assert_eq!(back.settings, d2.settings);
+    }
+
+    #[test]
+    fn settings_clamp_absurd_values_instead_of_crashing() {
+        // 手改 JSON 塞 0 / 9999 都不能把界面带崩或把列宽撑爆
+        let json = r#"{"version":7,"lists":[],"tags":[],"todos":[],"next_id":1,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1,
+            "settings":{"scrollbar_mode":200,"default_view":99,"default_zoom":77,"reminder_per_group":0,
+                        "chase_grace_days":-50,"bar_title_chars":99999,"calendar_cell_max":0,
+                        "trash_keep_days":-1,"trash_keep_count":0,"backup_keep":0}}"#;
+        let s = parse_data(json).settings;
+        assert_eq!(s.scrollbar_mode, 2);
+        assert_eq!(s.default_view, 3);
+        assert_eq!(s.default_zoom, 2);
+        assert_eq!(s.reminder_per_group, 2);
+        assert_eq!(s.chase_grace_days, 1);
+        assert_eq!(s.bar_title_chars, 30);
+        assert_eq!(s.calendar_cell_max, 1);
+        assert_eq!(s.trash_keep_days, 7);
+        assert_eq!(s.trash_keep_count, 50);
+        assert_eq!(s.backup_keep, 3);
+    }
+
+    #[test]
+    fn settings_actually_change_logic_not_just_stored() {
+        // 这条是设置功能的底线：如果逻辑仍然读常量，改设置就没有任何效果，
+        // 而界面会显示新值——那是最难查的一类 bug（NOTES §4.20）
+        let now = 1_700_000_000;
+        let day = 86_400;
+        let mut t = Todo::new(1, "派出去".into(), INBOX_LIST_ID, None, Priority::None);
+        t.owner = "张三".into();
+        t.hand_log.push(crate::hand::HandEvent {
+            at: now - 5 * day,
+            kind: crate::hand::HandKind::Handed,
+            note: String::new(),
+        });
+        let todos = vec![t];
+
+        // 宽限 3 天：5 天没回音 → 该催了；宽限 10 天：还不算
+        let tight = crate::logic::build_reminders(&todos, now, 10, 3);
+        let loose = crate::logic::build_reminders(&todos, now, 10, 10);
+        assert_eq!(tight.len(), 1, "超过宽限应进提醒");
+        assert!(loose.is_empty(), "没到宽限不该进提醒");
+
+        // 每档条数
+        assert_eq!(crate::logic::build_reminders(&todos, now, 0, 3).len(), 0);
+
+        // 日历每格条数
+        assert_eq!(crate::gantt::day_overflow(5, 3), 2);
+        assert_eq!(crate::gantt::day_overflow(5, 9), 0);
+
+        // 条形标题字数直接决定月档列宽
+        let long = "一二三四五六七八九十一二三四五六七八九十";
+        let narrow = crate::gantt::month_day_width(&[long], 8);
+        let wide = crate::gantt::month_day_width(&[long], 30);
+        assert!(
+            wide > narrow,
+            "截断字数应变大导致列变宽：{narrow} vs {wide}"
+        );
+    }
+
+    #[test]
     fn deleted_task_is_invisible_in_every_read_path() {
         // 软删除最大的风险就是「漏一处过滤，已删任务从某个角落冒出来」。
         // 这条测试把每个取数入口都点一遍，漏一个就红。
@@ -1373,9 +1566,9 @@ mod tests {
             "日历 / 统计的取数不该看到已删任务"
         );
         // 提醒中心两档
-        assert_eq!(crate::logic::reminder_count(&data.todos, now), 1);
+        assert_eq!(crate::logic::reminder_count(&data.todos, now, crate::logic::CHASE_GRACE_DAYS), 1);
         assert_eq!(
-            crate::logic::build_reminders(&data.todos, now, 9)
+            crate::logic::build_reminders(&data.todos, now, 9, crate::logic::CHASE_GRACE_DAYS)
                 .iter()
                 .map(|r| r.id)
                 .collect::<Vec<_>>(),

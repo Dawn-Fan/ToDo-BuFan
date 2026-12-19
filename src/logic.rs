@@ -320,6 +320,7 @@ fn reminder_kind(
     day_start: i64,
     day_end: i64,
     week_end: i64,
+    grace_days: i64,
 ) -> Option<ReminderKind> {
     if hand::hand_state(&t.owner, t.completed, &t.hand_log) == hand::HandState::AwaitingMe {
         return Some(ReminderKind::AwaitingMe);
@@ -330,7 +331,7 @@ fn reminder_kind(
         &t.hand_log,
         t.due_at,
         now,
-        CHASE_GRACE_DAYS,
+        grace_days,
     ) {
         return Some(ReminderKind::Chase);
     }
@@ -352,7 +353,12 @@ fn reminder_kind(
 /// 铃铛不等同于「已过期」（需求 2）：它该回答的是「我现在该管哪些事」。
 /// 已完成的不进提醒。**没有截止时间但等我验收的**会进——那种事最容易漏，
 /// 因为界面上没有任何日期在提醒我。
-pub fn build_reminders(todos: &[Todo], now: i64, per_group: usize) -> Vec<Reminder> {
+pub fn build_reminders(
+    todos: &[Todo],
+    now: i64,
+    per_group: usize,
+    grace_days: i64,
+) -> Vec<Reminder> {
     let day_start = start_of_day(now);
     let day_end = day_start + 86_400;
     let week_end = day_start + 7 * 86_400;
@@ -369,7 +375,8 @@ pub fn build_reminders(todos: &[Todo], now: i64, per_group: usize) -> Vec<Remind
             .iter()
             .filter(|t| !t.completed && !t.is_deleted())
             .filter_map(|t| {
-                reminder_kind(t, now, day_start, day_end, week_end).filter(|k| *k == kind)?;
+                reminder_kind(t, now, day_start, day_end, week_end, grace_days)
+                    .filter(|k| *k == kind)?;
                 Some(Reminder {
                     id: t.id,
                     title: t.title.clone(),
@@ -388,14 +395,14 @@ pub fn build_reminders(todos: &[Todo], now: i64, per_group: usize) -> Vec<Remind
 }
 
 /// 提醒总数（不受 `per_group` 截断影响），用于铃铛角标。
-pub fn reminder_count(todos: &[Todo], now: i64) -> usize {
+pub fn reminder_count(todos: &[Todo], now: i64, grace_days: i64) -> usize {
     let day_start = start_of_day(now);
     let day_end = day_start + 86_400;
     let week_end = day_start + 7 * 86_400;
     todos
         .iter()
         .filter(|t| !t.completed && !t.is_deleted())
-        .filter(|t| reminder_kind(t, now, day_start, day_end, week_end).is_some())
+        .filter(|t| reminder_kind(t, now, day_start, day_end, week_end, grace_days).is_some())
         .count()
 }
 
@@ -1043,7 +1050,7 @@ mod tests {
             mk(5, "2026-12-17 09:00", true),  // 已完成，不该出现
             mk(6, "2027-06-01 09:00", false), // 7 天以外，不该出现
         ];
-        let got = build_reminders(&todos, now, 10);
+        let got = build_reminders(&todos, now, 10, CHASE_GRACE_DAYS);
         let ids: Vec<_> = got.iter().map(|r| r.id).collect();
         assert_eq!(ids, vec![2, 4, 3, 1], "先逾期（久的在前）、再今天、再未来");
         assert_eq!(got[0].kind, ReminderKind::Overdue);
@@ -1057,7 +1064,7 @@ mod tests {
         let todos: Vec<Todo> = (0..6)
             .map(|i| todo(i, Some(ts(&format!("2026-12-1{} 09:00", i + 1))), false))
             .collect();
-        let got = build_reminders(&todos, now, 2);
+        let got = build_reminders(&todos, now, 2, CHASE_GRACE_DAYS);
         let overdue = got
             .iter()
             .filter(|r| r.kind == ReminderKind::Overdue)
@@ -1072,13 +1079,13 @@ mod tests {
         let todos: Vec<Todo> = (0..6)
             .map(|i| todo(i, Some(ts(&format!("2026-12-1{} 09:00", i + 1))), false))
             .collect();
-        assert_eq!(reminder_count(&todos, now), 6, "角标要数全部，不能被截断");
+        assert_eq!(reminder_count(&todos, now, CHASE_GRACE_DAYS), 6, "角标要数全部，不能被截断");
         assert_eq!(
-            build_reminders(&todos, now, 2).len(),
+            build_reminders(&todos, now, 2, CHASE_GRACE_DAYS).len(),
             2,
             "面板里每档只留两条"
         );
-        assert_eq!(reminder_count(&[], now), 0);
+        assert_eq!(reminder_count(&[], now, CHASE_GRACE_DAYS), 0);
     }
 
     #[test]
@@ -1127,7 +1134,7 @@ mod tests {
         let plain = todo(3, Some(ts("2026-12-16 09:00")), false);
         let todos = vec![mine, reported, plain];
 
-        let got = build_reminders(&todos, now, 10);
+        let got = build_reminders(&todos, now, 10, CHASE_GRACE_DAYS);
         let kinds: Vec<(u64, ReminderKind)> =
             got.iter().map(|r| (r.id, r.kind)).collect();
         assert_eq!(
@@ -1156,17 +1163,17 @@ mod tests {
             note: String::new(),
         });
         // 没填截止的「等我验收」必须还在提醒里——否则它就彻底隐身了
-        let got = build_reminders(&[t], now, 10);
+        let got = build_reminders(&[t], now, 10, CHASE_GRACE_DAYS);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kind, ReminderKind::AwaitingMe);
-        assert_eq!(reminder_count(&[todo(1, None, false)], now), 0, "普通无截止任务不该进提醒");
+        assert_eq!(reminder_count(&[todo(1, None, false)], now, CHASE_GRACE_DAYS), 0, "普通无截止任务不该进提醒");
     }
 
     #[test]
     fn chase_needs_an_owner_and_silence() {
         let now = ts("2026-12-17 10:00");
         let is_chase = |t: Todo| {
-            build_reminders(&[t], now, 10)
+            build_reminders(&[t], now, 10, CHASE_GRACE_DAYS)
                 .first()
                 .is_some_and(|r| r.kind == ReminderKind::Chase)
         };

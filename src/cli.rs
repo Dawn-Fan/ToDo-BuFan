@@ -69,6 +69,9 @@ pub struct LaunchArgs {
     /// 甘特图优先级白名单，逗号分隔：high / medium / low / none（也接受高中低无）
     pub priorities: Option<Vec<String>>,
     pub dark: bool,
+    /// 启动即打开设置面板。除了方便，更重要的是它让
+    /// 「面板渲染是否正确」这件事可以不依赖鼠标点击来验证。
+    pub settings: bool,
     pub help: bool,
 }
 
@@ -117,6 +120,7 @@ pub const USAGE: &str = "\
 用法：todo-bufan [参数]
 
   --view=tasks|calendar|gantt|stats  启动后直接进入指定视图
+  --settings                  启动即打开设置面板
   --nav=<导航>                all | today | overdue | awaiting | next7 | inbox
                               | done | trash | list:<ID> | tag:<名称>
   --zoom=day|week|month       甘特图缩放档位（配合 --view=gantt 使用）
@@ -147,6 +151,10 @@ where
         }
         if raw == "--dark" {
             out.dark = true;
+            continue;
+        }
+        if raw == "--settings" {
+            out.settings = true;
             continue;
         }
         if raw == "--show-completed" {
