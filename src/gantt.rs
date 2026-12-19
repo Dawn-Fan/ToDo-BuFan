@@ -222,6 +222,17 @@ pub fn window_end(start: NaiveDate, zoom: Zoom) -> NaiveDate {
     }
 }
 
+/// 拖拽提交后紧随而来的那次 click 是否该被吃掉。
+///
+/// GPUI 在鼠标抬起时会先派发 MouseUp（我们在那里提交改期），紧接着再派发
+/// 元素自己的 `on_click`。于是「拖一下」在事件层面等于「拖一下 + 白送一次点击」，
+/// 不区分就会让改时间顺带触发选中 / 跳转（GANTT-33 的由来）。
+///
+/// 只认「同一个任务」，避免拖完 A 之后去点 B 时把 B 的正常点击也吞掉。
+pub fn swallow_bar_click(moved: Option<u64>, clicked: u64) -> bool {
+    moved == Some(clicked)
+}
+
 /// 某年某月有多少天（含闰年 2 月）。
 pub fn days_in_month(year: i32, month: u32) -> i64 {
     match month {
@@ -1402,6 +1413,19 @@ mod tests {
         // 巨大的 delta 不溢出（幅度被忽略，只取方向）
         assert_eq!(wheel_step(1, 24, f32::MAX), 2);
         assert_eq!(wheel_step(1, 24, f32::MIN), 0);
+    }
+
+    #[test]
+    fn drag_followup_click_is_swallowed_only_for_the_same_bar() {
+        // 拖完 A 抬手会补发一次 A 的 click → 必须吃掉，否则改时间顺带跳转
+        assert!(swallow_bar_click(Some(7), 7));
+        // 没拖过就是普通点击，不能吞
+        assert!(!swallow_bar_click(None, 7));
+        // 拖完 A 之后去点 B，B 的点击必须正常生效
+        assert!(
+            !swallow_bar_click(Some(7), 8),
+            "只认同一个任务，别把后续别的点击一起吞掉"
+        );
     }
 
     #[test]

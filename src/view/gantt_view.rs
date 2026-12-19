@@ -416,6 +416,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .map(|d| (d.mode, d.delta_secs));
             row = row.child(bar_element(
                 &b,
+                app.selected == Some(b.todo_id),
                 pal,
                 preview,
                 zoom,
@@ -690,6 +691,7 @@ fn body_overlay(
 /// `drag` 为进行中的预览位移（天），只影响渲染不落盘。
 fn bar_element(
     b: &Bar,
+    selected_bar: bool,
     pal: &Palette,
     drag: Option<(crate::gantt::DragMode, i64)>,
     zoom: Zoom,
@@ -741,9 +743,20 @@ fn bar_element(
                 .bg(track)
                 .overflow_hidden()
                 .cursor_pointer()
+                .border_1()
+                // 选中态用描边而不是换底色：底色已经被「进度实心 + 轨道浅色」占了，
+                // 再叠一层会让条形看起来像换了状态（GANTT-05 那个坑）
+                .border_color(if selected_bar {
+                    base
+                } else {
+                    rgba(0x00000000).into()
+                })
                 .hover(|s| s.opacity(0.9))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.focus_todo(id, window, cx);
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    // 时间轴只负责改时间 / 就地选中，**不跳视图**。
+                    // 跳转是左侧任务树的职责，两件事混在一起会变成
+                    // 「我只是挪了两天，怎么就被丢到任务列表去了」
+                    this.pick_gantt_bar(id, cx);
                 }))
                 .child(
                     div()

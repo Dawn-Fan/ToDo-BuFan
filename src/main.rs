@@ -172,6 +172,8 @@ pub struct TodoApp {
     pub gantt_avail_w: f32,
     /// 甘特图进行中的拖拽；None 表示没在拖
     pub gantt_drag: Option<GanttDrag>,
+    /// 刚提交过拖拽的条形 id，用于吃掉拖拽收尾时补发的那次 click。
+    pub gantt_drag_moved: Option<u64>,
     /// 甘特图「跳到指定日期」输入框
     pub gantt_jump_input: Entity<InputState>,
     /// 侧边栏是否收起
@@ -379,6 +381,7 @@ impl TodoApp {
             // 首帧的占位值，真正的宽度在 render 里按窗口实测刷新
             gantt_avail_w: gantt::Zoom::DAY_MIN_WIDTH,
             gantt_drag: None,
+            gantt_drag_moved: None,
             gantt_jump_input,
             sidebar_collapsed: false,
             expanded_attachments: Vec::new(),
@@ -1517,6 +1520,29 @@ impl TodoApp {
     /// 松手提交拖拽：算出新时间、写盘、给反馈。
     ///
     /// 拖动过程中只改内存里的预览位移，不碰 `self.data`，避免每帧都落盘。
+    /// 时间轴条形的点击 / 拖拽分工（需求 GANTT-33）。
+    ///
+    /// 拖完抬手时 GPUI 会先派发 MouseUp（提交改期）、紧接着再派发 div 的
+    /// `on_click`。如果不加这道闸，用户「只想把条形挪两天」就会被顺带
+    /// 跳到任务列表，还会把「已改期」的提示覆盖成选中提示。
+    /// 这里记下刚拖过的任务 id，让紧随其后的那次 click 认账并跳过。
+    pub fn pick_gantt_bar(&mut self, id: u64, cx: &mut Context<Self>) {
+        if gantt::swallow_bar_click(self.gantt_drag_moved, id) {
+            self.gantt_drag_moved = None;
+            return;
+        }
+        // 只就地选中，不切视图——「跳去任务列表编辑」是左侧任务树的职责
+        self.selected = Some(id);
+        if let Some(t) = self.data.todo_by_id(id) {
+            let title = truncate(&t.title.clone(), 14);
+            self.hint = Some(
+                format!("已选中「{title}」· 拖条形改时间，点左侧任务名去编辑详情")
+                    .into(),
+            );
+        }
+        cx.notify();
+    }
+
     pub fn commit_gantt_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.gantt_drag.take() else {
             return;
@@ -1535,6 +1561,8 @@ impl TodoApp {
         };
         let title = todo.title.clone();
         self.set_todo_time(drag.todo_id, start, Some(due), cx);
+        // 让紧随其后的 click 知道自己其实是拖拽的收尾，别再叠加选中逻辑
+        self.gantt_drag_moved = Some(drag.todo_id);
         let verb = match drag.mode {
             gantt::DragMode::Move => "改期",
             gantt::DragMode::ResizeStart => "调整开始",
