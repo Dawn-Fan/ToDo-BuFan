@@ -2142,6 +2142,66 @@ mod tests {
     }
 
     #[test]
+    fn lists_are_not_capped_at_a_handful() {
+        // 用户报「超过四个就不能新增」。数据层本来就没有上限，
+        // 但正因为没有测试钉住「能加到第 8 个」，界面上按钮被顶出可视区时
+        // 没人能立刻区分「逻辑禁了」还是「点不到」。这条把数据层的事实固定下来。
+        let mut data = AppData::default();
+        for i in 1..=8u64 {
+            data.lists.push(TaskList::new(
+                100 + i,
+                format!("清单{i}"),
+                0xFF9A2E,
+                "folder".into(),
+                i as i64,
+            ));
+        }
+        data.normalize();
+        // 收集箱 + 8 个
+        assert_eq!(data.lists.len(), 9, "清单数量不该被截断");
+        let ids: Vec<u64> = data.lists.iter().map(|l| l.id).collect();
+        let mut uniq = ids.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(ids.len(), uniq.len(), "ID 不该重复");
+        // normalize 会重排 order，但一条都不该丢
+        for i in 1..=8u64 {
+            assert!(
+                data.lists.iter().any(|l| l.id == 100 + i),
+                "第 {i} 个清单不该被吃掉"
+            );
+        }
+    }
+
+    #[test]
+    fn owners_are_not_capped_at_a_handful() {
+        // 同上：负责人数量由用户决定，数据层不得有上限，
+        // 且 distinct_owners 要能完整返回全部（界面靠它渲染芯片）
+        let mut data = AppData::default();
+        for i in 1..=8u64 {
+            let mut t = Todo::new(i, format!("任务{i}"), INBOX_LIST_ID, None, Priority::None);
+            t.owner = format!("人{i}");
+            data.todos.push(t);
+        }
+        let owners = data.distinct_owners();
+        assert_eq!(owners.len(), 8, "8 个负责人应全部出现，不能被截成 3 个");
+        let names: Vec<&str> = owners.iter().map(|o| o.name.as_str()).collect();
+        assert!(names.contains(&"人1") && names.contains(&"人8"));
+    }
+
+    #[test]
+    fn tags_are_not_capped_either() {
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "多标签".into(), INBOX_LIST_ID, None, Priority::None);
+        for i in 1..=10 {
+            t.tags.push(format!("标签{i}"));
+        }
+        data.todos.push(t);
+        data.sync_tags();
+        assert_eq!(data.tags.len(), 10, "标签数量不该有隐性上限");
+    }
+
+    #[test]
     fn deleted_task_is_invisible_in_every_read_path() {
         // 软删除最大的风险就是「漏一处过滤，已删任务从某个角落冒出来」。
         // 这条测试把每个取数入口都点一遍，漏一个就红。

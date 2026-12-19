@@ -504,6 +504,8 @@ fn owner_chip(
     div()
         .id(("detail_owner", idx))
         .flex_1()
+        // 保底宽度：宁可换行也不把名字压成两三个字
+        .min_w(px(76.0))
         .h(px(26.0))
         .px(px(9.0))
         .rounded(px(13.0))
@@ -568,6 +570,7 @@ fn action_btn(
     div()
         .id(("hand_act", idx))
         .flex_1()
+        .min_w(px(92.0))
         .h(px(26.0))
         .px(px(9.0))
         .rounded(px(6.0))
@@ -853,7 +856,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     }
 
     // ── 所属清单 ──
-    let mut list_row = div().flex().gap(px(6.0));
+    // 清单数量无上限，换行显示；不换行的话第 4 个清单就挤到点不准
+    let mut list_row = div().flex().flex_wrap().gap(px(6.0));
     for l in app.data.lists.iter().filter(|l| !l.archived) {
         let lid = l.id;
         let active = lid == list_id;
@@ -863,6 +867,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         list_row = list_row.child(
             div()
                 .id(("detail_list", lid))
+                .min_w(px(84.0))
                 .h(px(28.0))
                 .px(px(10.0))
                 .rounded(px(7.0))
@@ -897,7 +902,11 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let mut owner_col = div().flex().flex_col().gap(px(6.0));
 
     // 候选：我自己 + 已出现过的负责人（复用标签那套自动收集，不用先建花名册）
-    let mut owner_chips = div().flex().gap(px(5.0));
+    // 负责人数量没有上限（清单、标签同理），所以必须换行而不是均分。
+    // 上一轮我把这里从 flex_wrap 改成 flex + flex_1，理由只是「和优先级行统一」——
+    // 但优先级固定四档、负责人不固定，均分导致第 4 颗起名字就被截断，
+    // 看起来像「超过三个就不能新增」。见 BUG-02。
+    let mut owner_chips = div().flex().flex_wrap().gap(px(5.0));
     let cur_owner = owner.clone();
     owner_chips = owner_chips.child(owner_chip(
         0,
@@ -950,7 +959,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
 
     // 状态 + 操作
     let state = crate::hand::hand_state(&owner, completed, &todo.hand_log);
-    let mut act_row = div().flex().items_center().gap(px(5.0));
+    let mut act_row = div().flex().flex_wrap().items_center().gap(px(5.0));
     act_row = act_row.child(state_badge(state, pal));
     match state {
         crate::hand::HandState::Waiting => {
@@ -1202,10 +1211,11 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     };
 
     // ── 快捷时间按钮 ──
-    // 用 flex + 子项 flex_1 而不是 flex_wrap，和上面的优先级行保持一致：
-    // 340px 面板里这五个按钮一行放得下，不需要换行。
-    // （这里一度被我误判成「flex_wrap 让按钮点不动」，实际是我按旧坐标点了别的行
-    //   ——列表会因为改优先级而重排。教训见 IMPLEMENTATION-NOTES §4.30。）
+    // 这里保持 flex（不换行）是成立的：条目固定为「修改时间 / 今天 / 明天 / 下周 / 清除」
+    // 五个，数量不会增长，340px 面板里一行放得下。
+    // 对比负责人 / 所属清单 / 标签那几行——它们的条目数由用户数据决定、没有上限，
+    // 所以一律 flex_wrap + 最小宽度（见 BUG-02）。
+    // 判断标准是「条目数是否有上限」，不是「和旁边那行长得不一样」。
     let quick_row = div()
         .flex()
         .gap(px(6.0))

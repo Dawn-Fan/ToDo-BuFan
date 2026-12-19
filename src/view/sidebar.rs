@@ -5,6 +5,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -209,15 +210,16 @@ fn mini_button(
 }
 
 pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
+    // 内容区。之前这里没有滚动容器：清单 / 标签 / 负责人 / 已归档逐段累加，
+    // 一旦超出窗口高度，底部的「+ 新建清单」和负责人输入框就被顶到屏幕外，
+    // 看起来像「超过四个就不能新增了」——其实是按钮够不着（见 BUG-01）。
     let mut col = div()
-        .w(px(crate::gantt::SIDEBAR_W))
-        .h_full()
-        .flex_none()
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_y_scrollbar()
         .flex()
         .flex_col()
-        .bg(pal.sidebar_bg)
-        .border_r_1()
-        .border_color(pal.separator);
+        .gap(px(1.0));
 
     // ── 智能清单 ──
     col = col.child(
@@ -693,21 +695,30 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         col = col.child(arc);
     }
 
-    // 底部：任务总数
-    col = col.child(div().flex_1()).child(
-        div()
-            .px(px(14.0))
-            .py(px(10.0))
-            .border_t_1()
-            .border_color(pal.separator)
-            .text_size(px(11.5))
-            .text_color(pal.text_tertiary)
-            .child(format!(
-                "共 {} 个任务 · {} 个未完成",
-                app.data.todos.len(),
-                app.data.todos.iter().filter(|t| !t.completed).count()
-            )),
-    );
+    // 底部统计钉在窗口下缘，不参与滚动——它一直在才有「还能往下翻」的参照
+    let footer = div()
+        .flex_none()
+        .px(px(14.0))
+        .py(px(10.0))
+        .border_t_1()
+        .border_color(pal.separator)
+        .text_size(px(11.5))
+        .text_color(pal.text_tertiary)
+        .child(format!(
+            "共 {} 个任务 · {} 个未完成",
+            app.data.todos.len(),
+            app.data.todos.iter().filter(|t| !t.completed).count()
+        ));
 
-    col
+    div()
+        .w(px(crate::gantt::SIDEBAR_W))
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .bg(pal.sidebar_bg)
+        .border_r_1()
+        .border_color(pal.separator)
+        .child(col)
+        .child(footer)
 }
