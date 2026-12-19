@@ -257,31 +257,47 @@ cargo +stable-x86_64-pc-windows-gnu build --target x86_64-pc-windows-gnu -j 2
 
 `-j 2` 是必须的：默认并行度下 rustc 会在编译大依赖时内存访问违规崩溃。
 
-#### 没有 Windows SDK 时怎么做 release
+#### release 构建与 Windows SDK
 
 `gpui-pre-windows` 的 build script **只在 release 下**用 `fxc.exe` 预编译 HLSL 着色器，
-而 `fxc.exe` 只随 Windows SDK 分发。机器上没装 SDK 时 release 构建会直接失败：
+而 `fxc.exe` 只随 Windows SDK 分发。没装 SDK 时 release 会直接
 
 ```
 panic: Failed to find fxc.exe
 ```
 
-debug 构建不受影响——它走的是运行时 `D3DCompile` 那条路径。
-不想装 SDK 的话，把 release 的 `debug_assertions` 打开即可复用运行时编译：
+debug 构建不受影响——它走运行时 `D3DCompile` 那条路径。
+
+**本机（2026-12-19 起）已装 Windows SDK 10.0.26100.7705**，
+`fxc.exe` 在 `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\`，
+build script 通过注册表自动就能找到，**不需要设任何环境变量**。标准 release 直接：
 
 ```bash
-CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
 CARGO_PROFILE_RELEASE_STRIP=true \
 cargo +stable-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu -j 2
 ```
 
-`opt-level` 仍是 3，产物约 45MB（debug 是 146MB）；代价是首次启动要多编译一次着色器。
-要真正的 release，就装 Windows SDK，或用 `GPUI_FXC_PATH` 指到一个可用的 `fxc.exe`。
+产物约 **39.7MB**，首次构建约 8 分钟（着色器编译 + 依赖重编）。
 
-**装 SDK 的完整人工步骤（含 UAC 授权指引、验证命令、排查表）见
-[docs/WINDOWS-SDK-RELEASE-BUILD.md](docs/WINDOWS-SDK-RELEASE-BUILD.md)。**
-其中记了本机的实测现状（没有 VS Installer、SDK 注册表键不存在、winget 可用），
-以及为什么 UAC 那一下必须由人自己按。
+判断这次是不是真的走了预编译：`target/.../release/build/gpui-pre-windows/*/out/`
+下应有 `shaders_bytes.rs`（约 360KB、18 个 `*_VERTEX/FRAGMENT_BYTES` 常量）。
+
+**换到没装 SDK 的机器上**时的变通方案——把 release 的 `debug_assertions` 打开即可
+复用运行时编译，`opt-level` 仍是 3，产物约 47.4MB，代价是首次启动多 100–300ms：
+
+```bash
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
+CARGO_PROFILE_RELEASE_STRIP=true \
+CARGO_PROFILE_RELEASE_LTO=false \
+cargo +stable-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu -j 2
+```
+
+⚠️ 从变通方案切回标准构建时，必须**显式清空** `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS`
+（`unset` 或赋空值），否则它会从上一个 shell 继承成 `true`，你以为在编标准 release，
+其实还是变通版。
+
+装 SDK 的完整人工步骤、UAC 授权指引与排查表见
+[docs/WINDOWS-SDK-RELEASE-BUILD.md](docs/WINDOWS-SDK-RELEASE-BUILD.md)。
 
 ### 核心逻辑测试
 
