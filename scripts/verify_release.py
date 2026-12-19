@@ -128,7 +128,7 @@ def main() -> int:
     if "--expect-sha256" in sys.argv:
         want_sha = sys.argv[sys.argv.index("--expect-sha256") + 1]
     zip_path = args[0] if args else os.path.join(
-        REPO, "dist", f"todo-bufan-{cargo_version()}-windows-x64.zip"
+        REPO, "dist", f"todo-bufan-v{cargo_version()}-windows-x64.zip"
     )
 
     if not os.path.isfile(zip_path):

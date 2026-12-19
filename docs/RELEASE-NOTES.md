@@ -1,6 +1,6 @@
 ### 下载
 
-`todo-bufan-{version}-windows-x64.zip` （约 {size_mb} MB）——解压后双击 `todo-bufan.exe` 即可，
+`todo-bufan-v{version}-windows-x64.zip` （约 {size_mb} MB）——解压后双击 `todo-bufan.exe` 即可，
 **不需要安装、不需要管理员权限**。
 
 内含：`todo-bufan.exe` / `README.md` / `START-HERE.txt`（运行说明与命令行参数）

@@ -108,6 +108,14 @@ $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '4'
 $env:PATH = ($fxc | Split-Path -Parent) + ';' + $env:PATH
 
+# Pin the output directory. An inherited CARGO_TARGET_DIR silently sends the
+# whole build elsewhere: it happened here, a leftover export from an earlier
+# command redirected the release build into .verify\testkit-target, the repo's
+# target\...\release\todo-bufan.exe stayed stale, and the freshness gate below
+# was the only thing that noticed. Never trust an ambient value for this.
+$env:CARGO_TARGET_DIR = Join-Path $Repo 'target'
+Say "TARGET_DIR=$env:CARGO_TARGET_DIR"
+
 # A running todo-bufan.exe locks its own file; the GNU link step then dies with
 # "Access denied (os error 5)" after a long compile. But the user may be running
 # the app right now -- possibly the copy extracted from the published zip, which
@@ -159,13 +167,17 @@ function Invoke-Cargo($name, [string[]]$cargoArgs) {
     Say "STEP=$name RESULT=OK"
 }
 
+# Returns via script-scope variables rather than an array: PowerShell unrolls a
+# returned @($code, $text) into the output stream, so $r[1] silently becomes the
+# second *element* instead of the whole captured text once the text has newlines.
+$script:NativeCode = 0
+$script:NativeOut = ''
 function Run-Native($exe, [string[]]$nativeArgs) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    $o = & $exe @nativeArgs 2>&1 | Out-String
-    $c = $LASTEXITCODE
+    $script:NativeOut = & $exe @nativeArgs 2>&1 | Out-String
+    $script:NativeCode = $LASTEXITCODE
     $ErrorActionPreference = $prev
-    return @($c, $o)
 }
 
 # --------------------------------------------------------------------- test
@@ -180,9 +192,11 @@ if ($SkipBuild) {
     Invoke-Cargo 'build' @('+stable-x86_64-pc-windows-gnu', 'build', '--release', '--target', 'x86_64-pc-windows-gnu', "-j$Jobs")
     if (-not (Test-Path $Exe)) { Fail 'build' "cargo said OK but no exe at $Exe" }
     $item = Get-Item $Exe
-    if ($item.LastWriteTime -lt $Started) {
-        Fail 'build' "exe mtime $($item.LastWriteTime) predates this run $Started - cargo did not relink"
-    }
+    # Deliberately NOT "exe must be newer than this run started": an incremental
+    # build legitimately leaves the artifact untouched when nothing changed, so
+    # that test fails on a healthy repo. "newer than the newest source" is the
+    # question that matters, and verify_release.py owns it -- two copies of one
+    # predicate would drift (IMPLEMENTATION-NOTES 4.20).
     Say "EXE_BYTES=$($item.Length)"
     Say "EXE_MTIME=$($item.LastWriteTime)"
 }
@@ -216,39 +230,51 @@ if ($PythonPath -and (Test-Path $PythonPath)) {
 if (-not $python) { Fail 'pack' 'no python interpreter found (pass -PythonPath C:\...\python.exe)' }
 Say "PYTHON=$python"
 
+function Emit($raw) {
+    # Print only the machine-readable lines to stdout; the raw capture is already
+    # in the log. Printing the whole blob through Say would log it a second time.
+    ($raw -split "`r?`n" | Where-Object { $_ -match '^(STEP=|FAIL|zip_|exe_|sha256|version=|members=|remote_|local_|release_url|asset_url|uploaded_|delete_old)' }) -join "`n" | ForEach-Object { Write-Output $_ }
+}
+
 if (-not $OutDir) { $OutDir = Join-Path $Repo 'dist' }
 Say 'STEP=pack BEGIN'
-$r = Run-Native $python @((Join-Path $PSScriptRoot 'pack_release.py'), $OutDir)
-$packOut = $r[1]
-Log "--- pack ---`r$packOut"
-if ($r[0] -ne 0) { Fail 'pack' (($packOut -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 3) -join ' || ') }
-$Zip = ($packOut -split "`r?`n" | Where-Object { $_ -like 'zip_path=*' } | Select-Object -First 1) -replace '^zip_path=', ''
-$PackSha = ($packOut -split "`r?`n" | Where-Object { $_ -like 'sha256=*' } | Select-Object -First 1) -replace '^sha256=', ''
+Run-Native $python @((Join-Path $PSScriptRoot 'pack_release.py'), $OutDir)
+Log "--- pack ---`r$script:NativeOut"
+if ($script:NativeCode -ne 0) { Fail 'pack' (($script:NativeOut -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 3) -join ' || ') }
+Emit $script:NativeOut
+$Zip = ($script:NativeOut -split "`r?`n" | Where-Object { $_ -like 'zip_path=*' } | Select-Object -First 1) -replace '^zip_path=', ''
+$PackSha = ($script:NativeOut -split "`r?`n" | Where-Object { $_ -like 'sha256=*' } | Select-Object -First 1) -replace '^sha256=', ''
 if (-not $Zip -or -not $PackSha) { Fail 'pack' 'pack did not report zip_path/sha256' }
-Say "STEP=pack RESULT=OK"
+Say 'STEP=pack RESULT=OK'
 Say "ZIP=$Zip"
 Say "PACK_SHA256=$PackSha"
 
 # ------------------------------------------------------------------- verify
 Say 'STEP=verify BEGIN'
-$verifyArgs = @((Join-Path $PSScriptRoot 'verify_release.py'), $Zip, '--expect-sha256', $PackSha)
-if ($Upload) { $verifyArgs += '--github' }
-$r = Run-Native $python $verifyArgs
-$vOut = $r[1]
-Log "--- verify ---`r$vOut"
-Say ($vOut -replace "`r`n", "`n").Trim()
-if ($r[0] -ne 0) { Fail 'verify' "see LOG=$Log" }
+Run-Native $python @((Join-Path $PSScriptRoot 'verify_release.py'), $Zip, '--expect-sha256', $PackSha)
+Log "--- verify ---`r$script:NativeOut"
+Emit $script:NativeOut
+if ($script:NativeCode -ne 0) { Fail 'verify' "see LOG=$Log" }
 Say 'STEP=verify RESULT=OK'
 
 # ------------------------------------------------------------------- upload
 if ($Upload) {
     Say 'STEP=upload BEGIN'
-    $r = Run-Native $python @((Join-Path $PSScriptRoot 'upload_release.py'), $Zip)
-    $uOut = $r[1]
-    Log "--- upload ---`r$uOut"
-    Say ($uOut -replace "`r`n", "`n").Trim()
-    if ($r[0] -ne 0) { Fail 'upload' "see LOG=$Log" }
+    Run-Native $python @((Join-Path $PSScriptRoot 'upload_release.py'), $Zip)
+    Log "--- upload ---`r$script:NativeOut"
+    Emit $script:NativeOut
+    if ($script:NativeCode -ne 0) { Fail 'upload' "see LOG=$Log" }
     Say 'STEP=upload RESULT=OK'
+
+    # Read GitHub's recorded digest back only AFTER the upload. Comparing before
+    # is guaranteed to fail whenever the asset actually needs replacing, which
+    # teaches everyone to ignore the check.
+    Say 'STEP=postcheck BEGIN'
+    Run-Native $python @((Join-Path $PSScriptRoot 'verify_release.py'), $Zip, '--expect-sha256', $PackSha, '--github')
+    Log "--- postcheck ---`r$script:NativeOut"
+    Emit $script:NativeOut
+    if ($script:NativeCode -ne 0) { Fail 'postcheck' 'GitHub asset does not match the local build' }
+    Say 'STEP=postcheck RESULT=OK'
 }
 
 # ------------------------------------------------------------------- launch

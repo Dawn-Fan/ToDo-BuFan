@@ -58,7 +58,9 @@ def main() -> int:
             return 2
 
     version = version_from_cargo()
-    out_zip = os.path.join(out_dir, f"todo-bufan-{version}-windows-x64.zip")
+    # "v" prefix: the published asset and the git tag are both v0.1.0. Dropping it
+    # here uploads a second, differently named asset next to the real one.
+    out_zip = os.path.join(out_dir, f"todo-bufan-v{version}-windows-x64.zip")
     note_path = os.path.join(out_dir, "START-HERE.txt")
     template = open(TEMPLATE_FILE, encoding="utf-8").read()
     if "{version}" not in template:
