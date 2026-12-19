@@ -65,10 +65,8 @@ pub const R_HAIRLINE: f32 = 2.0;
 /// 任务行高度。40 → 44 是方案 C「留白」的主要来源；
 /// 只有任务列表用它，甘特图与日历有自己的行高计算，不跟着变。
 pub const ROW_H: f32 = 44.0;
-/// 面板内边距
-pub const PAD_PANEL: f32 = 16.0;
-/// 行内左右内边距
-pub const PAD_ROW: f32 = 12.0;
+// 刻意没有 PAD_PANEL / PAD_ROW：目前没人用，留着只会变成警告或无人维护的摆设。
+// 等真做间距统一那一轮，按实际用到的名字再加。
 
 #[cfg(test)]
 mod tests {

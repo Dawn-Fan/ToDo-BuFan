@@ -11,9 +11,12 @@
 
 use gpui_kit::{Hsla, rgb, rgba};
 
+// 只转发**当前有使用方**的常量。`PAD_PANEL` / `PAD_ROW` 定义在 theme 里但还没人用，
+// 先不转发——转发了会触发 unused import 警告，而零警告是本仓库的硬要求（NFR-03）。
+// 做间距统一那一轮时再一起加回来。
 pub use crate::theme::{
-    BRAND, BRAND_HOVER, DANGER, FLAG_HIGH, FLAG_LOW, FLAG_MEDIUM, FLAG_NONE, LIST_COLORS,
-    PAD_PANEL, PAD_ROW, R_CARD, R_CHIP, R_CTRL, R_HAIRLINE, R_ROW, ROW_H, SUCCESS, TAG_COLORS,
+    BRAND, BRAND_HOVER, DANGER, FLAG_HIGH, FLAG_LOW, FLAG_MEDIUM, FLAG_NONE, LIST_COLORS, R_CARD,
+    R_CHIP, R_CTRL, R_HAIRLINE, R_ROW, ROW_H, SUCCESS, TAG_COLORS,
 };
 
 /// 界面字体：Windows 上使用微软雅黑。

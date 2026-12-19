@@ -288,11 +288,11 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         13,
         "点关闭按钮时",
         if s.close_to_taskbar {
-            "最小化到任务栏，程序继续运行；再点任务栏图标即回"
+            "退到右下角托盘，程序继续运行；双击托盘图标即回，右键有菜单"
         } else {
             "直接退出程序"
         },
-        if s.close_to_taskbar { "常驻任务栏" } else { "直接退出" }.to_string(),
+        if s.close_to_taskbar { "退到托盘" } else { "直接退出" }.to_string(),
         pal,
         mini_btn(("set_taskbar", 13usize), "切换", pal, cx, |this, cx| {
             this.toggle_close_to_taskbar(cx);

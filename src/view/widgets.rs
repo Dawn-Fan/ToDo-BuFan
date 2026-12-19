@@ -3,7 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
-use super::palette::{Palette, R_CHIP, R_CTRL};
+use super::palette::{Palette, R_CHIP, R_CTRL, R_HAIRLINE};
 use crate::model::Priority;
 use crate::{TodoApp, priority_color, truncate};
 
@@ -88,7 +88,7 @@ pub fn priority_bar(priority: Priority, completed: bool) -> impl IntoElement {
     div()
         .w(px(3.0))
         .h(px(18.0))
-        .rounded(px(1.5))
+        .rounded(px(R_HAIRLINE))
         .flex_none()
         .bg(color)
 }
@@ -289,7 +289,7 @@ pub fn progress_bar(progress: u8, color: Hsla, track: Hsla, width: f32) -> impl 
     div()
         .w(px(width))
         .h(px(4.0))
-        .rounded(px(2.0))
+        .rounded(px(R_HAIRLINE))
         .bg(track)
         .flex_none()
         .overflow_hidden()
@@ -297,7 +297,7 @@ pub fn progress_bar(progress: u8, color: Hsla, track: Hsla, width: f32) -> impl 
             div()
                 .h_full()
                 .w(px((width * ratio).max(0.0)))
-                .rounded(px(2.0))
+                .rounded(px(R_HAIRLINE))
                 .bg(color),
         )
 }

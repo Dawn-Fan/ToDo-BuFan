@@ -403,11 +403,13 @@ pub struct Settings {
     /// 启动时会用实际注册表状态覆盖它——否则用户手动删了 Run 键，界面还在说已开启。
     #[serde(default)]
     pub autostart: bool,
-    /// 点关闭按钮时最小化到任务栏而不是退出。
-    /// 注意这是「任务栏常驻」而不是「系统托盘」：GPUI 0.3.9 没有任何 tray API
-    /// （gpui-pre / gpui-base / gpui-kit 三个 crate 里 grep 命中 0），
-    /// 做真托盘要手写 Shell_NotifyIcon 加独立消息循环。
-    #[serde(default = "default_true")]
+    /// 点关闭按钮时退到**系统托盘**而不是退出。
+    ///
+    /// 字段名保留 `close_to_taskbar` 是历史包袱：它是 v8 当天才加的，直接改名会让
+    /// 已经写过的文件丢掉这一项。语义已经是托盘——`tray.rs` 自己调 Shell_NotifyIcon
+    /// （GPUI 0.3.9 无任何 tray API）。注册失败时上层降级成最小化，
+    /// 绝不降级成「隐藏但没有任何入口」，那是找不回来的死局。
+    #[serde(default = "default_true", alias = "close_to_taskbar")]
     pub close_to_taskbar: bool,
 }
 

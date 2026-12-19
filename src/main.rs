@@ -21,6 +21,7 @@ mod logic;
 mod model;
 mod nl_time;
 mod theme;
+mod tray;
 mod view;
 mod views;
 
@@ -201,9 +202,11 @@ pub struct TodoApp {
     /// 已验货、等待二次确认的备份文件夹。
     pub pending_import: Option<PathBuf>,
     pub scrollbar_mode: u8,
-    /// `close_to_taskbar` 的镜像。关闭钩子的闭包在实体建好之前就要注册，
+    /// 关闭行为的镜像。关闭钩子的闭包在实体建好之前就要注册，
     /// 里面读不到 `self.data.settings`，所以用共享 Cell 传值。
-    pub close_to_taskbar_flag: Rc<std::cell::Cell<bool>>,
+    pub close_mode: Rc<std::cell::Cell<CloseMode>>,
+    /// 托盘图标是否真的挂上了。为 false 时关闭只能降级成最小化。
+    pub tray_ready: bool,
     /// 当前时间戳缓存，避免一次渲染内多次系统调用导致分组不一致。
     pub now: i64,
 }
@@ -212,6 +215,22 @@ impl Focusable for TodoApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+/// 点关闭按钮时怎么办。
+///
+/// 刻意做成**一个**状态而不是「设置值 + 托盘是否可用」两个布尔：
+/// 后者要在关闭回调里现算组合，两处能改同一个决定就一定会漂（§4.20）。
+/// 启动时算一次，设置变化时重算一次。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseMode {
+    /// 直接退出
+    Quit,
+    /// 退到右下角托盘，程序继续活着
+    Tray,
+    /// 托盘没起来时的降级：最小化到任务栏。
+    /// 绝不能降级成「隐藏但没有托盘」——那是找不回来的死局。
+    Minimize,
 }
 
 /// 设置面板里可操作的项。用一个枚举而不是字符串，
@@ -280,20 +299,46 @@ impl TodoApp {
             2 => 2,
             _ => 1,
         };
-        // 拦截关闭按钮：开关打开时最小化到任务栏，不退出。
-        // 注意这是「任务栏常驻」而不是「系统托盘」——GPUI 0.3.9 没有任何 tray API
-        // （gpui-pre / gpui-base / gpui-kit 里 grep 'tray' 命中 0 个文件），
-        // 真托盘要手写 Shell_NotifyIcon 加独立消息循环。所以窗口必须留在任务栏，
-        // 否则一旦隐藏就再也找不回来了。
-        let close_flag = Rc::new(std::cell::Cell::new(data.settings.close_to_taskbar));
+        // 托盘：GPUI 0.3.9 没有任何 tray API（gpui-pre / gpui-base / gpui-kit 里
+        // grep 'tray' 命中 0 个文件），所以 `tray.rs` 自己开线程调 Shell_NotifyIcon。
+        // 返回值必须当回事——图标没挂上却把窗口藏了，用户就找不回来了。
+        let tray_ready = tray::spawn();
+        // 失败阶段直接打到提示条上。没有这一行，外部只能看到「托盘没起来」，
+        // 猜不出是注册窗口类、建消息窗口、造图标还是 Shell_NotifyIcon 被拒——
+        // 而这四种的原因和修法完全不同。
+        let tray_hint: Option<SharedString> = if tray_ready {
+            None
+        } else {
+            Some(SharedString::from(format!(
+                "托盘不可用：{}（Win32 错误 {}）",
+                tray::failure_hint(tray::last_failure()),
+                tray::last_win32_error()
+            )))
+        };
+        let init_close_mode = if !data.settings.close_to_taskbar {
+            CloseMode::Quit
+        } else if tray_ready {
+            CloseMode::Tray
+        } else {
+            CloseMode::Minimize
+        };
+        // 拦截关闭按钮。用共享 Cell 传值，因为关闭钩子的闭包在实体建好之前就要注册。
+        let close_cell = Rc::new(std::cell::Cell::new(init_close_mode));
         {
-            let flag = Rc::clone(&close_flag);
-            window.on_window_should_close(cx, move |window, _cx| {
-                if flag.get() {
+            let cell = Rc::clone(&close_cell);
+            window.on_window_should_close(cx, move |window, _cx| match cell.get() {
+                CloseMode::Quit => true,
+                CloseMode::Minimize => {
                     window.minimize_window();
-                    false // 返回 false = 不关闭
-                } else {
-                    true
+                    false
+                }
+                CloseMode::Tray => {
+                    // 隐藏失败时宁可退出，也不要留下一个看不见又没托盘入口的窗口
+                    if tray::hide_main() {
+                        false
+                    } else {
+                        true
+                    }
                 }
             });
         }
@@ -422,10 +467,12 @@ impl TodoApp {
             sidebar_collapsed: false,
             expanded_attachments: Vec::new(),
             focus_handle: cx.focus_handle(),
-            hint,
+            // 托盘失败优先显示：它意味着一个功能整个不可用，比导航降级更该被看到
+            hint: tray_hint.or(hint),
             is_dark: args.dark || init_dark,
             scrollbar_mode: init_scrollbar,
-            close_to_taskbar_flag: close_flag,
+            close_mode: close_cell,
+            tray_ready,
             pending_purge: None,
             pending_empty_trash: false,
             show_settings: args.settings,
@@ -433,6 +480,27 @@ impl TodoApp {
             pending_import: None,
             now: Local::now().timestamp(),
         };
+        // 托盘线程只能通过原子标志说话，主线程这边用短周期定时器轮询。
+        // 200ms：点完菜单感觉不到延迟，空闲时的开销也可以忽略。
+        // 不用现成的 30 秒 ticker —— 那意味着点「退出」后最长要等半分钟。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(StdDuration::from_millis(200))
+                    .await;
+                if tray::take_restore() {
+                    tray::restore_main();
+                }
+                if tray::take_quit() {
+                    // 先撤图标再退：留着会在通知区域变成僵尸图标，
+                    // 要等用户悬停触发一次清理才消失。
+                    tray::remove();
+                    let _ = this.update(cx, |_this, cx| cx.quit());
+                    return;
+                }
+            }
+        })
+        .detach();
         app
     }
 
@@ -1434,10 +1502,8 @@ impl TodoApp {
         apply_apple_theme(self.is_dark, MacAccentColor::Blue, cx);
         self.scrollbar_mode = s.scrollbar_mode;
         self.apply_scrollbar_mode(cx);
-        // 关闭钩子的闭包里拿不到实体句柄（注册时实体还没建好），
-        // 所以用一个共享 Cell 镜像这个开关。集中在这里同步，
-        // 不在每个调用点各写一遍——两处能改同一个状态就一定会漂（§4.20）。
-        self.close_to_taskbar_flag.set(s.close_to_taskbar);
+        // 关闭行为的镜像。集中在这里重算，不在每个调用点各写一遍（§4.20）。
+        self.close_mode.set(self.compute_close_mode());
         self.persist();
         cx.notify();
     }
@@ -1475,14 +1541,31 @@ impl TodoApp {
         });
     }
 
-    /// 切换「关闭窗口后最小化到任务栏」。纯本地状态，没有副作用。
+    /// 由设置值与托盘可用性算出关闭行为。唯一计算点。
+    fn compute_close_mode(&self) -> CloseMode {
+        if !self.data.settings.close_to_taskbar {
+            return CloseMode::Quit;
+        }
+        if self.tray_ready {
+            CloseMode::Tray
+        } else {
+            CloseMode::Minimize
+        }
+    }
+
+    /// 切换「点关闭时退到托盘」。
+    ///
+    /// 设置项的名字还叫 `close_to_taskbar`（v8 字段，改 serde 名会让已有文件丢设置），
+    /// 但语义已经是托盘。加 alias 而不是改名，见 model.rs。
     pub fn toggle_close_to_taskbar(&mut self, cx: &mut Context<Self>) {
         self.update_settings(cx, |s| s.close_to_taskbar = !s.close_to_taskbar);
-        let on = self.data.settings.close_to_taskbar;
-        self.hint = Some(SharedString::from(if on {
-            "关闭按钮现在会最小化到任务栏，不会退出"
-        } else {
-            "关闭按钮现在会直接退出程序"
+        let mode = self.compute_close_mode();
+        self.hint = Some(SharedString::from(match mode {
+            CloseMode::Quit => "关闭按钮现在会直接退出程序",
+            CloseMode::Tray => "关闭按钮现在会退到右下角托盘，双击托盘图标即回",
+            CloseMode::Minimize => {
+                "托盘未能启动，关闭时改为最小化到任务栏（不然窗口会找不回来）"
+            }
         }));
     }
 
@@ -2572,8 +2655,13 @@ fn main() {
                 view.update(cx, |this, cx| this.apply_scrollbar_mode(cx));
                 if let Some(hint) = startup_hint {
                     view.update(cx, |this, cx| {
-                        this.hint = Some(hint);
-                        cx.notify();
+                        // 不覆盖已有的提示。`TodoApp::new` 可能已经写了托盘失败原因，
+                        // 那比「按启动参数进入了哪个视图」重要得多——上一版这里无条件
+                        // 赋值，直接把诊断信息冲掉了，害我误判成托盘起来了。
+                        if this.hint.is_none() {
+                            this.hint = Some(hint);
+                            cx.notify();
+                        }
                     });
                 }
                 let ticker = view.clone();

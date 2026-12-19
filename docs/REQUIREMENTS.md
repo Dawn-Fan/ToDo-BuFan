@@ -335,10 +335,15 @@
   （`HKCU\...\CurrentVersion\Run`，值名 ASCII）。
   **注册表是事实来源**：启动时回读一次覆盖设置值，写入后也回读确认——
   被组策略或杀软拦下时界面必须显示「未开启」，不能假装成功。
-- **SET-13（MUST）** `close_to_taskbar`：点关闭按钮时最小化到任务栏而不是退出。
-  明确是**任务栏**不是系统托盘：GPUI 0.3.9 没有任何 tray API，
-  做真托盘要手写 `Shell_NotifyIcon` 加独立消息循环。
-  窗口必须留在任务栏可见，否则一旦隐藏就是死局。
+- **SET-13（MUST）** `close_to_taskbar`（字段名保留，语义已是**托盘**）：点关闭按钮时退到
+  系统托盘而不是退出。GPUI 0.3.9 无任何 tray API，由 `src/tray.rs` 裸调 Win32 实现：
+  独立线程 + message-only 窗口 + `Shell_NotifyIconW`，双击恢复、右键菜单「显示主界面 / 退出」。
+  - **注册失败必须降级，且只能降级成「最小化」**，绝不能是「隐藏但没有托盘入口」——
+    那是用户找不回来的死局。`spawn()` 返回 `false` 时走 `CloseMode::Minimize`。
+  - 关闭行为是**一个**状态（`CloseMode`），不是「设置值 + 可用性」两个布尔现算组合。
+  - 退出前必须 `NIM_DELETE`，否则通知区域留一个僵尸图标。
+  - 图标用内嵌 `assets/tray.ico` 经 `CreateIconFromResourceEx` 生成，
+    不用 `IDI_APPLICATION`：通用齿轮会让它看起来像系统组件。
 
 ### 5.4 委派与负责人（MUST）
 
