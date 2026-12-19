@@ -9,7 +9,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::palette::Palette;
+use super::palette::{Palette, R_CARD, R_CHIP, R_CTRL, R_ROW, ROW_H};
 use super::widgets::{
     circle_checkbox, empty_state, icon_button, meta_item, more_tag_chip, priority_bar, split_tags,
     tag_chip,
@@ -34,7 +34,7 @@ fn action_btn(
         .flex_none()
         .flex()
         .items_center()
-        .rounded(px(6.0))
+        .rounded(px(R_CHIP))
         .cursor_pointer()
         .bg(bg)
         .text_size(px(11.5))
@@ -149,8 +149,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .items_center()
         .gap(px(10.0))
         .px(px(12.0))
-        .h(px(40.0))
-        .rounded(px(9.0))
+        .h(px(ROW_H))
+        .rounded(px(R_CTRL))
         .bg(pal.input_bg)
         .child(
             svg()
@@ -182,7 +182,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .gap(px(4.0))
                 .px(px(7.0))
                 .h(px(22.0))
-                .rounded(px(5.0))
+                .rounded(px(R_CHIP))
                 .bg(pal.panel_bg)
                 .cursor_pointer()
                 .hover(|s| s.bg(pal.hover))
@@ -340,8 +340,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     .items_center()
                     .gap(px(10.0))
                     .px(px(4.0))
-                    .h(px(40.0))
-                    .rounded(px(7.0))
+                    .h(px(ROW_H))
+                    .rounded(px(R_ROW))
                     .cursor_pointer()
                     .bg(if selected {
                         pal.selected
@@ -423,7 +423,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .w_full()
             .mt(px(10.0))
             .p(px(10.0))
-            .rounded(px(8.0))
+            .rounded(px(R_CARD))
             .bg(pal.chip_bg)
             .flex()
             .items_center()
@@ -492,7 +492,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     .gap(px(6.0))
                     .px(px(9.0))
                     .py(px(4.0))
-                    .rounded(px(7.0))
+                    .rounded(px(R_CHIP))
                     .bg(pal.brand_soft)
                     .child(
                         svg()
@@ -515,7 +515,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     .cursor_pointer()
                     .px(px(9.0))
                     .py(px(4.0))
-                    .rounded(px(7.0))
+                    .rounded(px(R_CHIP))
                     .border_1()
                     .border_color(pal.border)
                     .text_size(px(12.0))
@@ -537,7 +537,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .w_full()
                 .mt(px(10.0))
                 .p(px(12.0))
-                .rounded(px(9.0))
+                .rounded(px(R_CARD))
                 .border_1()
                 .border_color(pal.separator)
                 .child(super::attachments::section(

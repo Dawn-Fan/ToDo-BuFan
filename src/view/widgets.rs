@@ -3,7 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
-use super::palette::Palette;
+use super::palette::{Palette, R_CHIP, R_CTRL};
 use crate::model::Priority;
 use crate::{TodoApp, priority_color, truncate};
 
@@ -102,7 +102,7 @@ pub fn tag_chip(name: &str, color: u32, pal: &Palette) -> impl IntoElement {
         .gap(px(4.0))
         .px(px(7.0))
         .py(px(1.0))
-        .rounded(px(4.0))
+        .rounded(px(R_CHIP))
         .bg(pal.chip_bg)
         .child(div().size(px(6.0)).rounded_full().bg(c).flex_none())
         .child(
@@ -136,7 +136,7 @@ pub fn more_tag_chip(count: usize, pal: &Palette) -> impl IntoElement {
         .items_center()
         .px(px(6.0))
         .py(px(1.0))
-        .rounded(px(4.0))
+        .rounded(px(R_CHIP))
         .bg(pal.chip_bg)
         .flex_none()
         .child(
@@ -231,7 +231,7 @@ pub fn icon_button(
     div()
         .id(id)
         .size(px(28.0))
-        .rounded(px(6.0))
+        .rounded(px(R_CTRL))
         .flex_none()
         .flex()
         .items_center()

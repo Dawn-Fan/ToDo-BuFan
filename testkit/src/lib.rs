@@ -14,6 +14,11 @@
 #[path = "../../src/model.rs"]
 pub mod model;
 
+/// 颜色与尺度常量。不依赖 gpui，所以数据层能引用同一个常量而不是抄副本；
+/// 这里必须一起引入，否则 model.rs 里的 `crate::theme::...` 在本 crate 解析不到。
+#[path = "../../src/theme.rs"]
+pub mod theme;
+
 #[path = "../../src/nl_time.rs"]
 pub mod nl_time;
 

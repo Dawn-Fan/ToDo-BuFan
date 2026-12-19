@@ -9,7 +9,9 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::palette::{LIST_COLORS, Palette, TAG_COLORS};
+use super::palette::{
+    LIST_COLORS, Palette, R_CARD, R_CHIP, R_CTRL, R_ROW, TAG_COLORS,
+};
 use super::widgets::{color_picker, icon_for_name, section_label};
 use crate::model::INBOX_LIST_ID;
 use crate::{Nav, SmartList, TodoApp, ViewMode, logic, truncate};
@@ -49,7 +51,7 @@ fn nav_row(
         .w_full()
         .h(px(32.0))
         .px(px(10.0))
-        .rounded(px(7.0))
+        .rounded(px(R_ROW))
         .flex()
         .items_center()
         .gap(px(9.0))
@@ -168,7 +170,7 @@ fn mini_button(
         .id(id)
         .flex_1()
         .h(px(26.0))
-        .rounded(px(6.0))
+        .rounded(px(R_CTRL))
         .flex()
         .items_center()
         .justify_center()
@@ -267,7 +269,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 div()
                     .w_full()
                     .p(px(8.0))
-                    .rounded(px(8.0))
+                    .rounded(px(R_CARD))
                     .bg(pal.panel_bg)
                     .border_1()
                     .border_color(pal.border)
@@ -278,7 +280,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                         div()
                             .h(px(26.0))
                             .px(px(6.0))
-                            .rounded(px(6.0))
+                            .rounded(px(R_CTRL))
                             .bg(pal.input_bg)
                             .flex()
                             .items_center()
@@ -384,7 +386,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                             .id(("list_edit", id))
                             .size(px(24.0))
                             .flex_none()
-                            .rounded(px(5.0))
+                            .rounded(px(R_CHIP))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -415,7 +417,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             div()
                 .w_full()
                 .p(px(8.0))
-                .rounded(px(8.0))
+                .rounded(px(R_CARD))
                 .bg(pal.panel_bg)
                 .border_1()
                 .border_color(pal.border)
@@ -426,7 +428,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     div()
                         .h(px(26.0))
                         .px(px(6.0))
-                        .rounded(px(6.0))
+                        .rounded(px(R_CTRL))
                         .bg(pal.input_bg)
                         .flex()
                         .items_center()
@@ -493,7 +495,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 div()
                     .id("add_list_btn")
                     .size(px(20.0))
-                    .rounded(px(5.0))
+                    .rounded(px(R_CHIP))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -569,7 +571,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                                 div()
                                     .id(("tag_color", i))
                                     .size(px(22.0))
-                                    .rounded(px(5.0))
+                                    .rounded(px(R_CHIP))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -600,7 +602,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                                 div()
                                     .id(("tag_del", i))
                                     .size(px(22.0))
-                                    .rounded(px(5.0))
+                                    .rounded(px(R_CHIP))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -695,7 +697,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .rounded(px(4.0))
+                            .rounded(px(R_CHIP))
                             .text_size(px(13.0))
                             .text_color(pal.text_tertiary)
                             .hover(|s| s.bg(pal.hover).text_color(pal.danger))

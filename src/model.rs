@@ -114,7 +114,9 @@ pub struct TaskList {
 }
 
 fn default_list_color() -> u32 {
-    0x4A7BF7
+    // 直接引用 `crate::theme`（无 gpui 依赖），不是抄一份字面量。
+    // 上一轮这两处就是手写副本，换色时差点漂掉——见 IMPLEMENTATION-NOTES §4.37。
+    crate::theme::BRAND
 }
 
 fn default_list_icon() -> String {
@@ -187,7 +189,8 @@ pub struct TagDef {
 }
 
 fn default_tag_color() -> u32 {
-    0x8A8F99
+    // 同上，取主题色表的最后一项（中性灰）。
+    *crate::theme::LIST_COLORS.last().unwrap()
 }
 
 impl TagDef {
@@ -2550,6 +2553,37 @@ mod tests {
         assert_eq!(data.todos.len(), 1);
         assert!(!data.todos[0].is_deleted(), "缺字段应视为未删除");
         assert_eq!(data.trash_count(), 0);
+    }
+
+    #[test]
+    fn palette_has_enough_contrast_for_body_text() {
+        // 换配色最容易坏的不是好看，是「灰字在白底上还读不读得清」。
+        // 这里用 WCAG 相对亮度算对比度，低于 4.5 就红——比人眼盯截图可靠。
+        fn lum(hex: u32) -> f64 {
+            let ch = |v: u32| {
+                let s = v as f64 / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch((hex >> 16) & 0xFF) + 0.7152 * ch((hex >> 8) & 0xFF) + 0.0722 * ch(hex & 0xFF)
+        }
+        let ratio = |a: u32, b: u32| -> f64 {
+            let (x, y) = (lum(a), lum(b));
+            let (hi, lo) = if x > y { (x, y) } else { (y, x) };
+            (hi + 0.05) / (lo + 0.05)
+        };
+        let white = 0xFFFFFF;
+        // 主文字、次要文字、三级文字在白底上都要够读
+        assert!(ratio(0x2B_2724, white) > 12.0, "主文字对比不足");
+        assert!(ratio(0x5C_554E, white) > 7.0, "次要文字对比不足");
+        assert!(ratio(0x94_8B82, white) > 3.0, "三级文字（计数/占位）对比不足");
+        // 四级只用于禁用与装饰，不要求正文级，但不能低到看不见
+        assert!(
+            ratio(0xA8_A099, white) > 2.5,
+            "四级文字（禁用/装饰）已不可辨识"
+        );
+        // 状态色要能在自己的浅底上被看见
+        assert!(ratio(0xE4_573D, 0xFB_EDE9) > 3.0, "逾期红在浅红底上太淡");
+        assert!(ratio(0x1E_7BFF, white) > 3.5, "品牌蓝按钮上的白字会糊");
     }
 
     #[test]

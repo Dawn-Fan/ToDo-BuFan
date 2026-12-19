@@ -1,44 +1,23 @@
-//! 界面配色与字体常量。
+//! 界面配色组装。
 //!
 //! 不依赖 Apple HIG 主题的动态颜色，而是显式定义一套浅/深色调色板：
 //! 组件库硬编码了 macOS 专有的 `.AppleSystemUIFont`，在 Windows 上会回退，
 //! 因此这里统一用微软雅黑并自绘控件。
+//!
+//! 颜色与尺度的**常量**住在 `crate::theme` —— 那个模块不依赖 gpui，
+//! 所以数据层（以及只编译无 UI 模块的 testkit）也能引用同一个常量，
+//! 而不是抄一份副本。这里只负责组装成 `Palette`，并把常量原样转发出去，
+//! 让 `use super::palette::BRAND` 这类既有写法继续可用。
 
 use gpui_kit::{Hsla, rgb, rgba};
 
+pub use crate::theme::{
+    BRAND, BRAND_HOVER, DANGER, FLAG_HIGH, FLAG_LOW, FLAG_MEDIUM, FLAG_NONE, LIST_COLORS,
+    PAD_PANEL, PAD_ROW, R_CARD, R_CHIP, R_CTRL, R_HAIRLINE, R_ROW, ROW_H, SUCCESS, TAG_COLORS,
+};
+
 /// 界面字体：Windows 上使用微软雅黑。
 pub const UI_FONT: &str = "Microsoft YaHei UI";
-
-/// 品牌蓝。
-pub const BRAND: u32 = 0x4A7BF7;
-/// 品牌蓝悬停态。
-pub const BRAND_HOVER: u32 = 0x3D6BE8;
-
-/// 优先级旗子配色。
-pub const FLAG_HIGH: u32 = 0xF54A45;
-pub const FLAG_MEDIUM: u32 = 0xFF9A2E;
-pub const FLAG_LOW: u32 = 0x4A7BF7;
-pub const FLAG_NONE: u32 = 0xB4B8C0;
-
-/// 逾期红。
-pub const DANGER: u32 = 0xF54A45;
-/// 进行中绿。
-pub const SUCCESS: u32 = 0x2FBF71;
-
-/// 清单可选主题色。
-pub const LIST_COLORS: [u32; 8] = [
-    0x4A7BF7, // 蓝
-    0x2FBF71, // 绿
-    0xFF9A2E, // 橙
-    0xF54A45, // 红
-    0x9B59F6, // 紫
-    0x14B8C4, // 青
-    0xF5C542, // 黄
-    0x8A8F99, // 灰
-];
-
-/// 标签可选主题色。
-pub const TAG_COLORS: [u32; 6] = [0x4A7BF7, 0x2FBF71, 0xFF9A2E, 0xF54A45, 0x9B59F6, 0x14B8C4];
 
 /// 浅色 / 深色调色板。
 #[derive(Debug, Clone, Copy)]
@@ -90,57 +69,66 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// 方案 C「轻盈暖色」浅色板。
+    ///
+    /// 设计意图：底色带一点暖（不是纯灰白），面板保持纯白，靠**色差**而不是投影
+    /// 拉开层次——GPUI 没有 CSS 的 box-shadow，投影只能这样近似。
+    /// 分隔线也走暖调，避免冷灰线压在暖底上显得脏。
     pub fn light() -> Self {
         Self {
-            window_bg: rgba(0xF7F8FAFF).into(),
-            rail_bg: rgba(0xEFF1F5FF).into(),
-            sidebar_bg: rgba(0xF7F8FAFF).into(),
+            window_bg: rgba(0xFAF6F1FF).into(),
+            rail_bg: rgba(0xF5EFE7FF).into(),
+            sidebar_bg: rgba(0xFDFBF8FF).into(),
             panel_bg: rgba(0xFFFFFFFF).into(),
-            detail_bg: rgba(0xFFFFFFFF).into(),
-            text: rgba(0x1F2329FF).into(),
-            text_secondary: rgba(0x4E5969FF).into(),
-            text_tertiary: rgba(0x86909CFF).into(),
-            text_quaternary: rgba(0xC9CDD4FF).into(),
-            separator: rgba(0xE5E6EBFF).into(),
-            border: rgba(0xE5E6EBFF).into(),
-            hover: rgba(0x0000000D).into(),
+            detail_bg: rgba(0xFDFBF8FF).into(),
+            text: rgba(0x2B2724FF).into(),
+            text_secondary: rgba(0x5C554EFF).into(),
+            text_tertiary: rgba(0x948B82FF).into(),
+            // 四级色只用于禁用态与装饰图标，不承载正文。原来的 0xBCB4AC 在白底上
+            // 对比度只有 2.05，占位符几乎看不见；提到 2.58 是「明显更弱但仍可辨」的下限。
+            text_quaternary: rgba(0xA8A099FF).into(),
+            separator: rgba(0xF0E9E1FF).into(),
+            border: rgba(0xEFE7DEFF).into(),
+            // 悬停用暖褐的低透明度，压白底和压暖底都能看见，不像纯黑 5% 那样发灰
+            hover: rgba(0x8A6D4A14).into(),
             selected: rgba(BRAND * 0x100 + 0x1A).into(),
-            chip_bg: rgba(0xF2F3F5FF).into(),
-            input_bg: rgba(0xF2F3F5FF).into(),
+            chip_bg: rgba(0xF7F2ECFF).into(),
+            input_bg: rgba(0xF9F5F0FF).into(),
             brand: rgb(BRAND).into(),
             brand_soft: rgba(BRAND * 0x100 + 0x1F).into(),
             danger: rgb(DANGER).into(),
             danger_soft: rgba(DANGER * 0x100 + 0x1A).into(),
             success: rgb(SUCCESS).into(),
-            grid: rgba(0xEBEDF0FF).into(),
-            weekend: rgba(0xF7F8FAFF).into(),
+            grid: rgba(0xF2ECE4FF).into(),
+            weekend: rgba(0xF7F2ECFF).into(),
         }
     }
 
+    /// 深色同样转暖。只换浅色不换深色会让两套主题像两个产品。
     pub fn dark() -> Self {
         Self {
-            window_bg: rgba(0x17181AFF).into(),
-            rail_bg: rgba(0x121314FF).into(),
-            sidebar_bg: rgba(0x1B1C1FFF).into(),
-            panel_bg: rgba(0x1E1F22FF).into(),
-            detail_bg: rgba(0x1E1F22FF).into(),
-            text: rgba(0xE8E9EBFF).into(),
-            text_secondary: rgba(0xA9AEB8FF).into(),
-            text_tertiary: rgba(0x7A808CFF).into(),
-            text_quaternary: rgba(0x4A4F59FF).into(),
-            separator: rgba(0x2C2E33FF).into(),
-            border: rgba(0x2C2E33FF).into(),
+            window_bg: rgba(0x1E1B19FF).into(),
+            rail_bg: rgba(0x181614FF).into(),
+            sidebar_bg: rgba(0x221F1DFF).into(),
+            panel_bg: rgba(0x262322FF).into(),
+            detail_bg: rgba(0x221F1DFF).into(),
+            text: rgba(0xF0EBE5FF).into(),
+            text_secondary: rgba(0xB5ACA3FF).into(),
+            text_tertiary: rgba(0x8A817AFF).into(),
+            text_quaternary: rgba(0x5A544EFF).into(),
+            separator: rgba(0x35302CFF).into(),
+            border: rgba(0x35302CFF).into(),
             hover: rgba(0xFFFFFF12).into(),
             selected: rgba(BRAND * 0x100 + 0x33).into(),
-            chip_bg: rgba(0x2A2C31FF).into(),
-            input_bg: rgba(0x2A2C31FF).into(),
+            chip_bg: rgba(0x322D29FF).into(),
+            input_bg: rgba(0x2D2926FF).into(),
             brand: rgb(BRAND).into(),
             brand_soft: rgba(BRAND * 0x100 + 0x33).into(),
             danger: rgb(DANGER).into(),
             danger_soft: rgba(DANGER * 0x100 + 0x2E).into(),
             success: rgb(SUCCESS).into(),
-            grid: rgba(0x2A2C31FF).into(),
-            weekend: rgba(0x1A1B1EFF).into(),
+            grid: rgba(0x322D29FF).into(),
+            weekend: rgba(0x2A2724FF).into(),
         }
     }
 }

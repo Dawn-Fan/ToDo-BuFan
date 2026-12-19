@@ -20,6 +20,7 @@ mod hand;
 mod logic;
 mod model;
 mod nl_time;
+mod theme;
 mod view;
 mod views;
 
