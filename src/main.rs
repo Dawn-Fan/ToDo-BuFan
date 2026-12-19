@@ -182,6 +182,9 @@ pub struct TodoApp {
     /// 输入解析反馈（成功/失败提示）。
     pub hint: Option<SharedString>,
     pub is_dark: bool,
+    /// 滚动条显示模式：0 = 滚动时、1 = 悬停、2 = 常驻（默认）。
+    /// 用 u8 而不是直接存库枚举，是为了持久化时不依赖第三方类型的 serde 实现。
+    pub scrollbar_mode: u8,
     /// 当前时间戳缓存，避免一次渲染内多次系统调用导致分组不一致。
     pub now: i64,
 }
@@ -312,6 +315,7 @@ impl TodoApp {
             focus_handle: cx.focus_handle(),
             hint,
             is_dark: args.dark,
+            scrollbar_mode: 2,
             now: Local::now().timestamp(),
         };
         app
@@ -1200,7 +1204,24 @@ impl TodoApp {
     pub fn switch_theme(&mut self, cx: &mut Context<Self>) {
         self.is_dark = !self.is_dark;
         apply_apple_theme(self.is_dark, MacAccentColor::Blue, cx);
+        // apply_apple_theme 会整份重写主题，滚动条模式必须跟着重新盖一次，
+        // 否则切完主题滚动条又退回「滚动时才浮现」。
+        self.apply_scrollbar_mode(cx);
         cx.notify();
+    }
+
+    /// 把当前选择的滚动条模式写进主题。
+    ///
+    /// 默认 **常驻**：甘特图月档的横向滚动条在 `Scrolling` 模式下不滚就看不见，
+    /// 而普通鼠标滚轮又被外层纵向容器吃掉，结果就是用户完全没有横向操作入口
+    /// （见 PLAN-scroll-trash-settings §1）。
+    pub fn apply_scrollbar_mode(&self, cx: &mut Context<Self>) {
+        let mode = match self.scrollbar_mode {
+            0 => gpui_kit::component::scroll::ScrollbarMode::Scrolling,
+            1 => gpui_kit::component::scroll::ScrollbarMode::Hover,
+            _ => gpui_kit::component::scroll::ScrollbarMode::Always,
+        };
+        gpui_kit::component::theme::Theme::set_scrollbar_mode(mode, cx);
     }
 
     // ── 甘特图时间导航 ────────────────────────────────────
@@ -1943,6 +1964,9 @@ fn main() {
             };
             open_window(options, cx, |window, cx| {
                 let view = cx.new(|cx| TodoApp::new(window, cx, &args));
+                // 主题刚应用完就把滚动条模式盖上去，否则月档的横向滚动条
+                // 在默认的 Scrolling 模式下不滚就看不见（见 apply_scrollbar_mode）
+                view.update(cx, |this, cx| this.apply_scrollbar_mode(cx));
                 if let Some(hint) = startup_hint {
                     view.update(cx, |this, cx| {
                         this.hint = Some(hint);
