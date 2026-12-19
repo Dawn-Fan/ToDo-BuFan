@@ -13,7 +13,8 @@ Rust + GPUI 写的**单机**待办应用，四栏布局（图标栏 / 清单导�
 
 - 应用显示名 **Todo不烦**，包名 / 二进制 / 工程目录统一 `todo-bufan`
 - 仓库：`https://github.com/Dawn-Fan/ToDo-BuFan`
-- 数据版本 `DATA_VERSION = 8`，v1~v7 的老文件靠 `serde(default)` 直接读，**没有迁移代码**
+- 数据版本 `DATA_VERSION = 9`，v1~v8 的老文件靠 `serde(default)` 直接读，**没有迁移代码**
+  （v8 加 `settings`，v9 加 `persons` / `person_fields`；`normalize()` 负责补齐默认列定义）
 - 四个视图：任务列表 / 日历 / 甘特图（日·周·月）/ 统计
 
 ## 2. 先跑起来（这台机器特有的坑）

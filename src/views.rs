@@ -13,15 +13,17 @@ pub enum MainView {
     Calendar,
     Gantt,
     Stats,
+    People,
 }
 
 impl MainView {
     /// 全部视图，按图标栏顺序。
-    pub const ALL: [MainView; 4] = [
+    pub const ALL: [MainView; 5] = [
         MainView::Tasks,
         MainView::Calendar,
         MainView::Gantt,
         MainView::Stats,
+        MainView::People,
     ];
 
     /// 启动参数用的 key，小写 ASCII。
@@ -31,6 +33,7 @@ impl MainView {
             MainView::Calendar => "calendar",
             MainView::Gantt => "gantt",
             MainView::Stats => "stats",
+            MainView::People => "people",
         }
     }
 
@@ -41,6 +44,7 @@ impl MainView {
             MainView::Calendar => "日历",
             MainView::Gantt => "甘特图",
             MainView::Stats => "统计",
+            MainView::People => "人员",
         }
     }
 
@@ -51,6 +55,7 @@ impl MainView {
             MainView::Calendar => "日历",
             MainView::Gantt => "甘特图",
             MainView::Stats => "统计",
+            MainView::People => "人员档案",
         }
     }
 
@@ -61,6 +66,7 @@ impl MainView {
             MainView::Calendar => "月历视图，看每天安排",
             MainView::Gantt => "时间轴、排期跨度与依赖关系",
             MainView::Stats => "完成率、时间分布与清单负载",
+            MainView::People => "人事与设备台账：联系方式、桌面账号、资产编号",
         }
     }
 
@@ -86,6 +92,7 @@ impl MainView {
             "calendar" | "cal" | "日历" | "月历" | "month" => Some(MainView::Calendar),
             "gantt" | "chart" | "甘特" | "甘特图" => Some(MainView::Gantt),
             "stats" | "stat" | "statistics" | "统计" => Some(MainView::Stats),
+            "people" | "person" | "staff" | "人员" | "人事" | "人员管理" => Some(MainView::People),
             _ => None,
         }
     }

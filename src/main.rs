@@ -20,6 +20,7 @@ mod hand;
 mod logic;
 mod model;
 mod nl_time;
+mod people;
 mod theme;
 mod tray;
 mod view;
@@ -201,6 +202,21 @@ pub struct TodoApp {
     pub pending_restart: bool,
     /// 已验货、等待二次确认的备份文件夹。
     pub pending_import: Option<PathBuf>,
+    // ── 人员档案视图（v9）────────────────────────────────
+    pub selected_person: Option<u64>,
+    /// 正在就地编辑的单元格：(人员 ID, 列 key)。同一时刻只允许一格，
+    /// 否则每格都要一个 InputState，实体数量随表格增长。
+    pub editing_cell: Option<(u64, String)>,
+    pub cell_input: Entity<InputState>,
+    /// 已展开的敏感单元格。30 秒后整体收回，见 `expire_reveals`。
+    pub revealed_cells: std::collections::HashSet<(u64, String)>,
+    pub reveals_at: i64,
+    pub show_field_dialog: bool,
+    pub new_field_input: Entity<InputState>,
+    pub new_field_secret: bool,
+    /// 二次确认待命：删除档案 / 删除自定义列都是不可逆的。
+    pub pending_person_delete: Option<u64>,
+    pub pending_field_delete: Option<String>,
     pub scrollbar_mode: u8,
     /// 关闭行为的镜像。关闭钩子的闭包在实体建好之前就要注册，
     /// 里面读不到 `self.data.settings`，所以用共享 Cell 传值。
@@ -354,6 +370,10 @@ impl TodoApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("如：下周三下午3点 / 12月25日 09:30"));
         let owner_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入负责人姓名后点指派"));
+        // 人员视图：一格共用一个输入实体，进入编辑态时把该格的值灌进去。
+        let cell_input = cx.new(|cx| InputState::new(window, cx));
+        let new_field_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("新字段名，例如：工位"));
         let list_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("清单名称"));
         let gantt_jump_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("跳到：下周一 / 2027-01-05"));
@@ -478,6 +498,16 @@ impl TodoApp {
             show_settings: args.settings,
             pending_restart: false,
             pending_import: None,
+            selected_person: None,
+            editing_cell: None,
+            cell_input,
+            revealed_cells: std::collections::HashSet::new(),
+            reveals_at: 0,
+            show_field_dialog: false,
+            new_field_input,
+            new_field_secret: false,
+            pending_person_delete: None,
+            pending_field_delete: None,
             now: Local::now().timestamp(),
         };
         // 托盘线程只能通过原子标志说话，主线程这边用短周期定时器轮询。
@@ -829,6 +859,203 @@ impl TodoApp {
             format!("「{name}」手上还有未完成的任务，不能移除")
         }));
         self.persist();
+        cx.notify();
+    }
+
+    // ── 人员档案（v9）────────────────────────────────────
+
+    pub fn select_person(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
+        // 换人时丢掉上一格的编辑态：留着会把 A 的输入内容提交到 B 的行上。
+        self.editing_cell = None;
+        self.pending_person_delete = None;
+        self.selected_person = id;
+        cx.notify();
+    }
+
+    /// 进入某格的就地编辑。姓名在这里就挡掉，不给「改了不生效」的机会。
+    pub fn begin_cell_edit(&mut self, pid: u64, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        if key == people::K_NAME {
+            self.hint = Some(SharedString::from("姓名请用下方「改名」——改名会同步所有任务上的负责人"));
+            cx.notify();
+            return;
+        }
+        let value = self
+            .data
+            .person_by_id(pid)
+            .map(|p| p.get(&key).to_string())
+            .unwrap_or_default();
+        self.editing_cell = Some((pid, key));
+        self.cell_input.update(cx, |s, cx| s.set_value(value, window, cx));
+        let inp = self.cell_input.clone();
+        window.defer(cx, move |window, cx| inp.focus_handle(cx).focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn commit_cell_edit(&mut self, pid: u64, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.cell_input.read(cx).value().to_string();
+        // 姓名走这里说明是「改名」入口进来的，需要连带同步任务负责人
+        let n = if key == people::K_NAME {
+            self.data.rename_person(pid, &value, Local::now().timestamp())
+        } else {
+            usize::from(
+                self.data
+                    .person_by_id_mut(pid)
+                    .map(|p| p.set(&key, &value))
+                    .unwrap_or(false),
+            )
+        };
+        self.editing_cell = None;
+        let _ = self.cell_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.persist();
+        self.hint = Some(SharedString::from(if key == people::K_NAME {
+            if n > 0 { format!("已改名，同步更新 {n} 件任务的负责人") } else { "名字没变或为空，未改动".to_string() }
+        } else if n > 0 {
+            "已保存".to_string()
+        } else {
+            "这一列不可直接修改".to_string()
+        }));
+        cx.notify();
+    }
+
+    pub fn cancel_cell_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_cell = None;
+        let _ = self.cell_input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn toggle_reveal(&mut self, pid: u64, key: String, cx: &mut Context<Self>) {
+        let cell = (pid, key);
+        if self.revealed_cells.contains(&cell) {
+            self.revealed_cells.remove(&cell);
+        } else {
+            self.revealed_cells.insert(cell);
+            self.reveals_at = Local::now().timestamp();
+        }
+        cx.notify();
+    }
+
+    /// 敏感值展开久了自动收回。这类页面常一开几小时，明文一直挂着不合适。
+    pub fn expire_reveals(&mut self, cx: &mut Context<Self>) {
+        if self.revealed_cells.is_empty() {
+            return;
+        }
+        if Local::now().timestamp() - self.reveals_at >= 30 {
+            self.revealed_cells.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn copy_person_field(&mut self, value: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        self.hint = Some(SharedString::from(
+            "已复制到剪贴板。剪贴板归系统管，之后被粘到哪里、留存多久本程序控制不了",
+        ));
+        cx.notify();
+    }
+
+    pub fn add_person_row(&mut self, cx: &mut Context<Self>) {
+        let id = self.data.add_person("");
+        self.selected_person = Some(id);
+        self.persist();
+        self.hint = Some(SharedString::from("已新增一行，点行末 ✎ 逐项填写"));
+        cx.notify();
+    }
+
+    pub fn ask_delete_person(&mut self, pid: u64, cx: &mut Context<Self>) {
+        if self.pending_person_delete == Some(pid) {
+            let name = self.data.person_by_id(pid).map(|p| p.name.clone()).unwrap_or_default();
+            if self.data.remove_person(pid) {
+                self.selected_person = None;
+                self.pending_person_delete = None;
+                self.persist();
+                self.hint = Some(SharedString::from(format!(
+                    "已删除「{name}」的档案。任务上已记录的负责人不受影响"
+                )));
+            }
+        } else {
+            self.pending_person_delete = Some(pid);
+            self.hint = Some(SharedString::from("再点一次「删除档案」确认"));
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_field_dialog(&mut self, cx: &mut Context<Self>) {
+        self.show_field_dialog = !self.show_field_dialog;
+        self.pending_field_delete = None;
+        cx.notify();
+    }
+
+    pub fn toggle_new_field_secret(&mut self, cx: &mut Context<Self>) {
+        self.new_field_secret = !self.new_field_secret;
+        cx.notify();
+    }
+
+    pub fn add_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self.new_field_input.read(cx).value().trim().to_string();
+        let kind = if self.new_field_secret { people::FieldKind::Secret } else { people::FieldKind::Text };
+        match self.data.add_person_field(&label, kind) {
+            Ok(_) => {
+                let _ = self.new_field_input.update(cx, |s, cx| s.set_value("", window, cx));
+                self.new_field_secret = false;
+                self.persist();
+                self.hint = Some(SharedString::from(format!("已添加列「{label}」")));
+            }
+            Err(e) => self.hint = Some(SharedString::from(e)),
+        }
+        cx.notify();
+    }
+
+    /// 删列两步确认。第一次就报出会影响几条——静默删列等于静默删数据，
+    /// 代价必须在点之前看见。
+    pub fn request_delete_field(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.pending_field_delete.as_deref() == Some(key.as_str()) {
+            let filled = self.data.remove_person_field(&key).unwrap_or(0);
+            self.pending_field_delete = None;
+            self.persist();
+            self.hint = Some(SharedString::from(format!("已删除该列，连带清掉 {filled} 条填写值")));
+        } else {
+            let filled = people::filled_count(&self.data.persons, &key);
+            self.pending_field_delete = Some(key);
+            self.hint = Some(SharedString::from(format!(
+                "再点一次「删除」确认；该列有 {filled} 条内容会被清掉"
+            )));
+        }
+        cx.notify();
+    }
+
+    /// 导出 CSV。**没有**「要不要带敏感列」这个参数——过滤在 `people::to_csv` 里，
+    /// 所以也不存在选错的可能。
+    pub fn export_people(&mut self, cx: &mut Context<Self>) {
+        if self.data.persons.is_empty() {
+            self.hint = Some(SharedString::from("还没有人员档案可导出"));
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = rfd::AsyncFileDialog::new().set_title("选择导出位置").pick_folder().await
+            else {
+                return;
+            };
+            let root = handle.path().to_path_buf();
+            let _ = this.update(cx, |this, cx| this.write_people_csv(&root, cx));
+        })
+        .detach();
+    }
+
+    fn write_people_csv(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
+        let name = format!("人员档案-{}.csv", Local::now().format("%Y%m%d-%H%M%S"));
+        let path = root.join(&name);
+        let csv = people::to_csv(&self.data.persons, &self.data.person_fields, |who| {
+            self.data.open_count_of_owner(who)
+        });
+        match model::atomic_write(&path, csv.as_bytes()) {
+            Ok(_) => self.hint = Some(SharedString::from(format!(
+                "已导出 {}（{} 人，不含身份证与密码）",
+                name,
+                self.data.persons.len()
+            ))),
+            Err(e) => self.hint = Some(SharedString::from(format!("导出失败：{e}"))),
+        }
         cx.notify();
     }
 
@@ -2674,6 +2901,8 @@ fn main() {
                                 .await;
                             let _ = ticker.update_in(cx, |this, _win, cx| {
                                 this.touch_now();
+                                // 敏感值展开超时收回。30 秒的节拍正好等于自动遮罩的阈值。
+                                this.expire_reveals(cx);
                                 cx.notify();
                             });
                         }

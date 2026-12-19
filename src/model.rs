@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use crate::files::Attachment;
 
 /// 当前数据格式版本号。
-pub const DATA_VERSION: u32 = 8;
+pub const DATA_VERSION: u32 = 9;
 
 /// 回收站条目保留天数，超期自动永久删除。
 pub const TRASH_KEEP_DAYS: i64 = 30;
@@ -473,7 +473,9 @@ impl Settings {
     /// 把越界值钳回可用区间。读文件后与每次写入前都走一遍。
     pub fn clamp(&mut self) {
         self.scrollbar_mode = self.scrollbar_mode.min(2);
-        self.default_view = self.default_view.min(3);
+        // 视图数量变了这里必须跟着变：写死 3 会把新加的视图悄悄钳回旧视图，
+        // 用户选了「人员」结果打开的是「甘特」，还不报错。
+        self.default_view = self.default_view.min(crate::views::MainView::ALL.len() as u8 - 1);
         self.default_zoom = self.default_zoom.min(2);
         self.reminder_per_group = self.reminder_per_group.clamp(2, 10);
         self.chase_grace_days = self.chase_grace_days.clamp(1, 14);
@@ -518,6 +520,17 @@ pub struct AppData {
     /// 所以它只增不减（除非手动删除空闲的人）。
     #[serde(default)]
     pub owners: Vec<String>,
+    /// 人员档案。v9 新增，与 `owners` 是两回事：`owners` 只是「名字集合」
+    /// （谁挂在任务上），`persons` 是有完整人事与设备信息的人。
+    /// 两者**按姓名匹配**，不引入 ID 关联——那样会让老数据里的名字全部失联。
+    #[serde(default)]
+    pub persons: Vec<crate::people::Person>,
+    /// 人员表的列定义（含用户自定义列）。全局共用，不是每人一套，
+    /// 否则「全量展示」的表格对不齐、导出没有稳定表头。
+    #[serde(default)]
+    pub person_fields: Vec<crate::people::PersonField>,
+    #[serde(default)]
+    pub next_person_id: u64,
 }
 
 fn current_version() -> u32 {
@@ -531,6 +544,10 @@ impl Default for AppData {
             lists: vec![TaskList::inbox()],
             tags: Vec::new(),
             owners: Vec::new(),
+            persons: Vec::new(),
+            // 列定义开箱即有一整套：没有它，人员页第一次打开就是一张空表头的表
+            person_fields: crate::people::default_fields(),
+            next_person_id: 1,
             todos: Vec::new(),
             next_id: 1,
             next_list_id: INBOX_LIST_ID + 1,
@@ -593,6 +610,23 @@ impl AppData {
             }
             self.owners = out;
         }
+
+        // 人员列定义：老文件里这个字段不存在（serde(default) 给空表）。
+        // 空表意味着人员页打开是一张没有列的表——不是「还没加字段」，
+        // 而是看起来像坏了。所以补齐内置列，同时保留用户已自定义的那些。
+        if self.person_fields.is_empty() {
+            self.person_fields = crate::people::default_fields();
+        } else {
+            // 只补少的，不覆盖已有的 label / kind —— 用户可能把「手机」改名成「电话」，
+            // 升级时冲回去等于删掉他的定制。
+            for f in crate::people::default_fields() {
+                if !self.person_fields.iter().any(|x| x.key == f.key) {
+                    self.person_fields.push(f);
+                }
+            }
+        }
+        let max_person = self.persons.iter().map(|p| p.id).max().unwrap_or(0);
+        self.next_person_id = self.next_person_id.max(max_person + 1);
 
         let max_todo = self.todos.iter().map(|t| t.id).max().unwrap_or(0);
         self.next_id = self.next_id.max(max_todo + 1);
@@ -735,6 +769,124 @@ impl AppData {
             .todos
             .iter()
             .any(|t| !t.is_deleted() && !t.completed && t.owner.trim() == n)
+    }
+
+    /// 某人名下未完成任务数。人员页的「在办」列和导出都用它。
+    /// 空姓名返回 0——未命名的档案不该把任务算到自己头上。
+    pub fn open_count_of_owner(&self, name: &str) -> usize {
+        let n = name.trim();
+        if n.is_empty() {
+            return 0;
+        }
+        self.todos
+            .iter()
+            .filter(|t| !t.is_deleted() && !t.completed && t.owner.trim() == n)
+            .count()
+    }
+
+    // ── 人员档案（v9）─────────────────────────────────────
+
+    /// 新增一人。名字空白照样允许——用户常常先建行再补字段，
+    /// 卡住空名会让人以为按钮坏了。空名在列表里显示成「未命名」。
+    pub fn add_person(&mut self, name: &str) -> u64 {
+        let id = self.next_person_id;
+        self.next_person_id += 1;
+        self.persons.push(crate::people::Person::new(id, name));
+        id
+    }
+
+    pub fn person_by_id(&self, id: u64) -> Option<&crate::people::Person> {
+        self.persons.iter().find(|p| p.id == id)
+    }
+
+    pub fn person_by_id_mut(&mut self, id: u64) -> Option<&mut crate::people::Person> {
+        self.persons.iter_mut().find(|p| p.id == id)
+    }
+
+    /// 改名。这是唯一允许改姓名的入口——它同时更新花名册和所有任务上的负责人，
+    /// 避免「档案叫张三、任务上还挂着张三三」这种分裂状态。
+    /// 返回被同步改名的任务数。
+    pub fn rename_person(&mut self, id: u64, new_name: &str, now: i64) -> usize {
+        let new = new_name.trim().to_string();
+        if new.is_empty() {
+            return 0;
+        }
+        let Some(old) = self.person_by_id(id).map(|p| p.name.clone()) else {
+            return 0;
+        };
+        if old == new {
+            return 0;
+        }
+        if let Some(p) = self.person_by_id_mut(id) {
+            p.name = new.clone();
+        }
+        // 花名册：旧名没人了也不删（那是历史），但新名要登记上
+        self.note_owner(&new);
+        let mut n = 0usize;
+        for t in &mut self.todos {
+            if t.owner.trim() == old.as_str() {
+                t.owner = new.clone();
+                crate::hand::push_event(
+                    &mut t.hand_log,
+                    crate::hand::HandEvent {
+                        at: now,
+                        kind: crate::hand::HandKind::Handed,
+                        note: new.clone(),
+                    },
+                );
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn remove_person(&mut self, id: u64) -> bool {
+        let before = self.persons.len();
+        self.persons.retain(|p| p.id != id);
+        self.persons.len() != before
+    }
+
+    /// 新增自定义列。名字重复或空白都拒绝，返回 `None` 并说明原因——
+    /// 让视图自己判断重名会需要再遍历一次，容易和这里的规则写得不一致。
+    pub fn add_person_field(
+        &mut self,
+        label: &str,
+        kind: crate::people::FieldKind,
+    ) -> Result<String, String> {
+        let label = label.trim().to_string();
+        if label.is_empty() {
+            return Err("字段名不能为空".into());
+        }
+        if self.person_fields.iter().any(|f| f.label == label) {
+            return Err("已有同名列".into());
+        }
+        let key = format!("{}_{}", crate::people::EXTRA_PREFIX, self.next_person_id);
+        // 列也吃这个计数器：保证 key 唯一，不需要另开一个 next_field_id
+        self.next_person_id += 1;
+        self.person_fields.push(crate::people::PersonField {
+            key: key.clone(),
+            label,
+            kind,
+            options: Vec::new(),
+            builtin: false,
+        });
+        Ok(key)
+    }
+
+    /// 删除自定义列，连带清掉每个人在这列上的值。内置列拒绝删除。
+    pub fn remove_person_field(&mut self, key: &str) -> Result<usize, String> {
+        let Some(f) = self.person_fields.iter().find(|f| f.key == key) else {
+            return Err("没有这一列".into());
+        };
+        if f.builtin {
+            return Err("内置列不能删除，只能改显示名".into());
+        }
+        let filled = crate::people::filled_count(&self.persons, key);
+        self.person_fields.retain(|f| f.key != key);
+        for p in &mut self.persons {
+            p.extra.remove(key);
+        }
+        Ok(filled)
     }
 
     pub fn distinct_owners(&self) -> Vec<OwnerStat> {
@@ -1531,6 +1683,9 @@ pub fn parse_data_opt(text: &str) -> Option<AppData> {
             // v1 根本没有负责人概念，留空即可；normalize() 会把任务上挂着的
             // owner 补进花名册，不需要在这里手写迁移。
             owners: Vec::new(),
+            persons: Vec::new(),
+            person_fields: crate::people::default_fields(),
+            next_person_id: 1,
             todos,
             next_id: 1,
             next_list_id: INBOX_LIST_ID + 1,
@@ -2006,7 +2161,13 @@ mod tests {
                         "trash_keep_days":-1,"trash_keep_count":0,"backup_keep":0}}"#;
         let s = parse_data(json).settings;
         assert_eq!(s.scrollbar_mode, 2);
-        assert_eq!(s.default_view, 3);
+        // 断言规则而不是魔数：越界的视图编号应钳到「最后一个存在的视图」。
+        // 之前这里写死 3，加一个视图就得改一次，忘了改就悄悄把新视图钳没了。
+        assert_eq!(
+            s.default_view,
+            crate::views::MainView::ALL.len() as u8 - 1,
+            "default_view 越界后应停在最后一个视图"
+        );
         assert_eq!(s.default_zoom, 2);
         assert_eq!(s.reminder_per_group, 2);
         assert_eq!(s.chase_grace_days, 1);
@@ -2449,6 +2610,129 @@ mod tests {
         let back: AppData = serde_json::from_str(&json).unwrap();
         assert_eq!(back.settings, d.settings);
         assert_eq!(back.version, DATA_VERSION);
+    }
+
+    #[test]
+    fn person_crud_round_trips() {
+        let mut data = AppData::default();
+        let id = data.add_person("张三");
+        assert_eq!(data.persons.len(), 1);
+        data.add_person("李四");
+        assert_ne!(data.add_person("王五"), id, "ID 不能重复");
+        let p = data.person_by_id(id).unwrap();
+        assert_eq!(p.name, "张三");
+        assert!(data.remove_person(id));
+        assert!(!data.remove_person(id), "重复删除要返回 false，别装作删掉了");
+        assert_eq!(data.persons.len(), 2);
+    }
+
+    #[test]
+    fn blank_name_still_creates_a_row() {
+        // 用户习惯先建行再填字段。空名拒绝创建会让人以为按钮坏了。
+        let mut data = AppData::default();
+        let id = data.add_person("   ");
+        assert_eq!(data.persons.len(), 1);
+        assert!(data.person_by_id(id).unwrap().name.is_empty());
+    }
+
+    #[test]
+    fn renaming_a_person_repoints_their_tasks() {
+        // 档案改名如果只改档案，任务上还挂着旧名，
+        // 于是负责人筛选和人员页从此对不上——这是最典型的「两处写一个状态」。
+        let mut data = AppData::default();
+        let id = data.add_person("张三");
+        for i in 1..=3u64 {
+            let mut t = Todo::new(i, format!("任务{i}"), INBOX_LIST_ID, None, Priority::None);
+            t.owner = "张三".into();
+            data.todos.push(t);
+            // 走正常入口登记花名册。上一版这里漏了，于是断言「旧名还在册」
+            // 其实是在测一个从没被写过的列表——测试自己错了，不是代码错了。
+            data.note_owner("张三");
+        }
+        let mut t_other = Todo::new(9, "别人的".into(), INBOX_LIST_ID, None, Priority::None);
+        t_other.owner = "李四".into();
+        data.todos.push(t_other);
+
+        let n = data.rename_person(id, "张三丰", 1_700_000_000);
+        assert_eq!(n, 3, "应当同步改到 3 件任务");
+        assert!(data.todos.iter().all(|t| t.owner != "张三"));
+        assert_eq!(data.todos.iter().filter(|t| t.owner == "张三丰").count(), 3);
+        assert_eq!(data.person_by_id(id).unwrap().name, "张三丰");
+        // 新名进花名册，旧名作为历史保留
+        assert!(data.owners.contains(&"张三丰".to_string()));
+        assert!(data.owners.contains(&"张三".to_string()), "历史名字不该被顺手抹掉");
+        // 别人的任务不能被牵连
+        assert_eq!(data.todos.iter().find(|t| t.id == 9).unwrap().owner, "李四");
+    }
+
+    #[test]
+    fn rename_rejects_blank_and_noop() {
+        let mut data = AppData::default();
+        let id = data.add_person("张三");
+        data.todos.push({
+            let mut t = Todo::new(1, "任务".into(), INBOX_LIST_ID, None, Priority::None);
+            t.owner = "张三".into();
+            t
+        });
+        assert_eq!(data.rename_person(id, "  ", 1_700_000_000), 0);
+        assert_eq!(data.rename_person(id, "张三", 1_700_000_000), 0, "同名不该产生交接记录");
+        assert_eq!(data.todos[0].owner, "张三", "两次无效改名后任务不该被动过");
+        assert_eq!(data.person_by_id(id).unwrap().name, "张三");
+    }
+
+    #[test]
+    fn person_fields_start_populated_and_reject_duplicates() {
+        let mut data = AppData::default();
+        assert_eq!(data.person_fields.len(), 10, "开箱要有默认列，不能是一张空表头的表");
+        let key = data.add_person_field("工位", crate::people::FieldKind::Text).unwrap();
+        assert!(key.starts_with(crate::people::EXTRA_PREFIX));
+        assert_eq!(data.person_fields.len(), 11);
+        assert!(data.add_person_field("工位", crate::people::FieldKind::Text).is_err());
+        assert!(data.add_person_field("   ", crate::people::FieldKind::Text).is_err());
+        assert_eq!(data.person_fields.len(), 11, "被拒绝的添加不该留下空列");
+    }
+
+    #[test]
+    fn removing_a_field_clears_values_and_protects_builtins() {
+        let mut data = AppData::default();
+        let key = data.add_person_field("工位", crate::people::FieldKind::Text).unwrap();
+        let a = data.add_person("张三");
+        let b = data.add_person("李四");
+        data.person_by_id_mut(a).unwrap().extra.insert(key.clone(), "3F".into());
+
+        let filled = data.remove_person_field(&key).unwrap();
+        assert_eq!(filled, 1, "要如实报告清掉了几条有内容的值");
+        assert!(!data.person_fields.iter().any(|f| f.key == key));
+        assert!(data.person_by_id(a).unwrap().extra.is_empty());
+        assert!(data.person_by_id(b).unwrap().extra.is_empty());
+        // 内置列删不掉
+        assert!(data.remove_person_field(crate::people::K_PHONE).is_err());
+        assert!(data.person_fields.iter().any(|f| f.key == crate::people::K_PHONE));
+    }
+
+    #[test]
+    fn v8_file_gets_person_columns_backfilled() {
+        // v8 文件没有 persons / person_fields。读进来后 normalize 要补出默认列，
+        // 否则人员页第一次打开是一张没有列的表，看起来像坏了。
+        let json = r#"{"version":8,"lists":[],"tags":[],"todos":[],"next_id":1,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1,"owners":[]}"#;
+        let mut data: AppData = serde_json::from_str(json).expect("v8 必须能读");
+        assert!(data.persons.is_empty());
+        assert!(data.person_fields.is_empty(), "文件里没有就是空");
+        data.normalize();
+        assert_eq!(data.person_fields.len(), 10, "normalize 应补齐内置列");
+    }
+
+    #[test]
+    fn normalize_preserves_renamed_builtin_labels() {
+        // 用户把「手机」改成「电话」，升级补列时不能冲回去——
+        // 那等于悄悄删掉他的定制。
+        let mut data = AppData::default();
+        data.person_fields.iter_mut().find(|f| f.key == crate::people::K_PHONE).unwrap().label =
+            "电话".into();
+        data.normalize();
+        let f = data.person_fields.iter().find(|x| x.key == crate::people::K_PHONE).unwrap();
+        assert_eq!(f.label, "电话", "定制名被升级逻辑冲掉了");
+        assert_eq!(data.person_fields.len(), 10, "补齐时不该产生重复列");
     }
 
     #[test]

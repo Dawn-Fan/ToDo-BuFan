@@ -22,6 +22,11 @@ pub mod theme;
 #[path = "../../src/nl_time.rs"]
 pub mod nl_time;
 
+/// 人员档案：字段定义、脱敏、CSV 导出。无 gpui 依赖，
+/// 策略②（敏感列永不进导出）的保证就在这里，必须能被独立断言。
+#[path = "../../src/people.rs"]
+pub mod people;
+
 #[path = "../../src/gantt.rs"]
 pub mod gantt;
 

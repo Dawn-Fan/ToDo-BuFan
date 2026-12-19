@@ -11,6 +11,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         ViewMode::Calendar => super::calendar_view::render(app, pal, cx).into_any_element(),
         ViewMode::Gantt => super::gantt_view::render(app, pal, cx).into_any_element(),
         ViewMode::Stats => super::stats_view::render(app, pal, cx).into_any_element(),
+        ViewMode::People => super::people_view::render(app, pal, cx).into_any_element(),
     };
 
     div()
