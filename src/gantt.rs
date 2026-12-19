@@ -163,6 +163,36 @@ pub fn day_width_for(zoom: Zoom, avail_w: f32, titles: &[&str]) -> f32 {
     }
 }
 
+/// 滚轮走一格后的新值。
+///
+/// `notches` 的**符号**决定方向（正数 → 值增大），幅度一律忽略：
+/// 一次滚轮事件 = 一个值。这是刻意选的，理由有两条——
+/// ① Windows 一格默认送 3 行，按幅度换算会让轻点一格就跳 3 个小时；
+/// ② 快速拨动本来就会产生很多次事件，速度自然上得去，不需要靠幅度补。
+///
+/// 至于「向上还是向下滚算正」由视图决定，不在这里断言——实测 GPUI 在
+/// 向下滚时给出负 y，于是本应用是「下滚 = 往前调」，与 Windows 原生时间
+/// 微调控件一致（见 `view::detail::wheel_column` 里的注释）。
+///
+/// 到边界**环绕**（23 → 0、0 → 23），因为时和分本来就是环形的，
+/// 钳在两端反而更难用。
+///
+/// 抽成纯函数是有原因的：这台机器的合成输入能不能把滚轮事件送进浮层，
+/// 我没法先验保证（本仓库已经栽过 overlay 层收不到全局键盘绑定那次，
+/// 见 IMPLEMENTATION-NOTES §4.23）。逻辑本身可测，界面只负责把 delta 递进来——
+/// 万一滚不动，也能确定是输入通道的问题而不是算错。
+pub fn wheel_step(current: u32, count: u32, notches: f32) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    if notches == 0.0 {
+        return current;
+    }
+    let n = count as i64;
+    let step: i64 = if notches > 0.0 { 1 } else { -1 };
+    ((((current as i64 + step) % n) + n) % n) as u32
+}
+
 /// 把日期对齐到该档位的窗口起点。
 pub fn align_start(anchor: NaiveDate, zoom: Zoom) -> NaiveDate {
     match zoom {
@@ -1334,6 +1364,40 @@ mod tests {
         );
         // 空串是 0，不能是负数或 NaN
         assert_eq!(estimate_text_width("", f), 0.0);
+    }
+
+    #[test]
+    fn wheel_wraps_at_both_ends() {
+        // 时：23 向下滚一格回到 0
+        assert_eq!(wheel_step(23, 24, 1.0), 0, "向下越界应环绕到 0");
+        assert_eq!(wheel_step(0, 24, -1.0), 23, "向上越界应环绕到最大");
+        // 分同理
+        assert_eq!(wheel_step(59, 60, 1.0), 0);
+        assert_eq!(wheel_step(0, 60, -1.0), 59);
+        // 中间正常走
+        assert_eq!(wheel_step(9, 24, 1.0), 10);
+        assert_eq!(wheel_step(9, 24, -1.0), 8);
+    }
+
+    #[test]
+    fn wheel_ignores_magnitude_and_moves_one_step_per_event() {
+        // 一次事件 = 一个值。Windows 一格默认送 3 行，按幅度换算会一次跳 3 个小时，
+        // 那是最容易被用户骂成「不受控」的行为。
+        assert_eq!(wheel_step(10, 24, 1.0), 11);
+        assert_eq!(wheel_step(10, 24, 3.0), 11, "Windows 一格的 3 行也只能走一格");
+        assert_eq!(wheel_step(10, 24, 999.0), 11, "幅度一律忽略");
+        assert_eq!(wheel_step(10, 24, -0.0001), 9, "极小负值也只走一格");
+        assert_eq!(wheel_step(10, 24, 0.0), 10, "完全没动就不该改");
+    }
+
+    #[test]
+    fn wheel_is_degenerate_safe() {
+        // count = 0 不能除零 panic；count = 1 时永远停在 0
+        assert_eq!(wheel_step(5, 0, 1.0), 0);
+        assert_eq!(wheel_step(0, 1, 7.0), 0);
+        // 巨大的 delta 不溢出（幅度被忽略，只取方向）
+        assert_eq!(wheel_step(1, 24, f32::MAX), 2);
+        assert_eq!(wheel_step(1, 24, f32::MIN), 0);
     }
 
     #[test]

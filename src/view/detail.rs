@@ -2,6 +2,8 @@
 //!
 //! 未选中任务时显示引导插画，与滴答清单右侧空状态一致。
 
+use std::rc::Rc;
+
 use chrono::{Datelike, Timelike, TimeZone};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -14,7 +16,7 @@ use gpui_kit::*;
 use super::palette::Palette;
 use super::widgets::{circle_checkbox, icon_button, progress_bar, tag_chip};
 use crate::model::Priority;
-use crate::{AttachTarget, TodoApp, due_label, gantt, truncate};
+use crate::{AttachTarget, PopTarget, TodoApp, due_label, gantt, truncate};
 
 /// 一个「标签 + 内容」的小节。
 fn field(label: &'static str, pal: &Palette, content: impl IntoElement) -> impl IntoElement {
@@ -31,75 +33,145 @@ fn field(label: &'static str, pal: &Palette, content: impl IntoElement) -> impl 
         .child(content)
 }
 
-/// 时刻步进按钮（− / +）。
-fn step_btn(
-    idx: usize,
-    glyph: &'static str,
+/// 滚轮一行的可见高度。5 行 = 120px，和原来「步进 + 芯片」两块加起来差不多高。
+const WHEEL_ROW_H: f32 = 24.0;
+
+/// 一列时间滚轮。
+///
+/// 5 行可见，选中项居中，上下各露两行并逐级变淡——形成「轮」的观感。
+/// 滚一格 ±1（到边界环绕），**点任意一行直接跳到那个值**：后者是「精确到分」
+/// 不必滚 40 下的关键，也是这个控件比 ±按钮人性化的地方。
+///
+/// 值怎么变住在 `gantt::wheel_step`（纯函数、有单测），这里只把 `ScrollDelta`
+/// 折算成格数。之所以这么拆：overlay 层能不能收到合成滚轮事件还没实测
+/// （本仓库在键盘上栽过一次，见 NOTES §4.23），逻辑独立可测之后，
+/// 万一滚不动能立刻判断是输入通道的问题而不是算错。
+fn wheel_column(
+    id: &'static str,
+    unit: &'static str,
+    selected: u32,
+    count: u32,
     pal: Palette,
-    app: Entity<TodoApp>,
-    todo_id: u64,
-    dh: i32,
-    dm: i32,
+    cx: &mut Context<TodoApp>,
+    on_notch: impl Fn(&mut TodoApp, f32, &mut Context<TodoApp>) + 'static,
+    on_pick: impl Fn(&mut TodoApp, u32, &mut Context<TodoApp>) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(("tp_step", idx))
-        .size(px(22.0))
-        .rounded(px(5.0))
+    let n = count as i32;
+    let sel = selected as i32;
+    // 5 行都要用到同一个回调，而闭包不是 Copy —— 包一层 Rc 让它们共享
+    let on_pick: Rc<dyn Fn(&mut TodoApp, u32, &mut Context<TodoApp>)> = Rc::new(on_pick);
+    let mut col = div()
+        .id(id)
+        .w(px(58.0))
         .flex_none()
+        .flex()
+        .flex_col()
+        .items_center()
+        .cursor_pointer()
+        .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _window, cx| {
+            // Lines 是「几行」，Pixels 是「几像素」；都归一成格数。
+            // 方向（实机验证过，不是推断）：GPUI 在向下滚时给出**负** y，
+            // 于是「下滚 = 往前调」，和 Windows 原生时间微调控件一致。
+            // 我最初写的「下滚 = 值增大」是错的，别照那句改符号。
+            let notches = match ev.delta {
+                ScrollDelta::Lines(p) => p.y,
+                ScrollDelta::Pixels(p) => f32::from(p.y) / 60.0,
+            };
+            on_notch(this, notches, cx);
+        }))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(pal.text_quaternary)
+                .pb(px(2.0))
+                .child(unit),
+        );
+    for (i, off) in (-2i32..=2).enumerate() {
+        // 环绕取值，负数也落在 [0, count) 内
+        let value = (((sel + off) % n) + n) % n;
+        let pick = Rc::clone(&on_pick);
+        col = col.child(wheel_row(
+            (id, i),
+            format!("{value:02}"),
+            off,
+            pal,
+            cx,
+            move |this, cx| pick(this, value as u32, cx),
+        ));
+    }
+    col
+}
+
+/// 滚轮里的一行。`offset` 决定它离中心多远（0 = 选中）。
+fn wheel_row(
+    id: impl Into<ElementId>,
+    text: String,
+    offset: i32,
+    pal: Palette,
+    cx: &mut Context<TodoApp>,
+    on_click: impl Fn(&mut TodoApp, &mut Context<TodoApp>) + 'static,
+) -> impl IntoElement {
+    let (color, weight, bg) = match offset {
+        0 => (pal.brand, FontWeight::SEMIBOLD, pal.brand_soft),
+        1 | -1 => (pal.text_secondary, FontWeight::NORMAL, rgba(0x00000000).into()),
+        _ => (pal.text_quaternary, FontWeight::NORMAL, rgba(0x00000000).into()),
+    };
+    div()
+        .id(id)
+        .w(px(44.0))
+        .h(px(WHEEL_ROW_H))
+        .rounded(px(5.0))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .border_1()
-        .border_color(pal.border)
-        .hover(|s| s.bg(pal.hover))
-        .on_click(move |_, _, cx| {
-            app.update(cx, |this, cx| this.time_pop_nudge(todo_id, dh, dm, cx));
-        })
+        .bg(bg)
+        .hover(|s| s.bg(if offset == 0 { pal.brand_soft } else { pal.hover }))
+        .on_click(cx.listener(move |this, _, _window, cx| on_click(this, cx)))
         .child(
             div()
-                .text_size(px(13.0))
-                .text_color(pal.text_secondary)
-                .child(glyph),
+                .text_size(px(if offset == 0 { 15.0 } else { 12.5 }))
+                .font_weight(weight)
+                .text_color(color)
+                .child(text),
         )
 }
 
-/// 常用时刻芯片。
-fn clock_chip(
+/// 「开始 / 截止」切换页签。
+fn target_tab(
     idx: usize,
-    hour: u32,
-    minute: u32,
-    active: bool,
+    which: PopTarget,
+    active: PopTarget,
     pal: Palette,
     app: Entity<TodoApp>,
-    todo_id: u64,
 ) -> impl IntoElement {
+    let on = which == active;
     div()
-        .id(("tp_clock", idx))
+        .id(("tp_tab", idx))
         .h(px(22.0))
-        .px(px(7.0))
+        .px(px(10.0))
         .rounded(px(11.0))
         .flex_none()
         .flex()
         .items_center()
         .cursor_pointer()
-        .bg(if active { pal.brand_soft } else { rgba(0x00000000).into() })
+        .bg(if on { pal.brand_soft } else { rgba(0x00000000).into() })
         .border_1()
-        .border_color(if active { pal.brand } else { pal.border })
-        .hover(|s| s.bg(pal.hover))
+        .border_color(if on { pal.brand } else { pal.border })
+        .hover(|s| s.bg(if on { pal.brand_soft } else { pal.hover }))
         .on_click(move |_, _, cx| {
-            app.update(cx, |this, cx| this.time_pop_set_clock(todo_id, hour, minute, cx));
+            app.update(cx, |this, cx| this.time_pop_set_target(which, cx));
         })
         .child(
             div()
                 .text_size(px(11.0))
-                .font_weight(if active {
+                .font_weight(if on {
                     FontWeight::SEMIBOLD
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if active { pal.brand } else { pal.text_secondary })
-                .child(format!("{hour:02}:{minute:02}")),
+                .text_color(if on { pal.brand } else { pal.text_secondary })
+                .child(which.label()),
         )
 }
 
@@ -185,36 +257,56 @@ fn day_cell(
 /// 阶段 E 先做了 Popover spike，结论是三条都成立：能承载自定义内容、
 /// 内容里的按钮模拟点击打得中、外部点击能自动收起（见 NOTES §4.22），
 /// 所以没有走「详情面板内联展开」的降级方案。
+///
+/// 浮层内部所有控件都作用于 `data.time_pop_target` 选中的那一端（开始 / 截止），
+/// 因此不再从外部接 `due_at`——那样会绕过切换开关，出现「切到开始却改了截止」。
 fn time_popover(
     data: &TodoApp,
     todo_id: u64,
-    due_at: Option<i64>,
     pal: Palette,
     cx: &mut Context<TodoApp>,
 ) -> impl IntoElement {
     // `app` 只是给点击闭包用的句柄；数据一律从已经借到的 `data` 上读。
     // 在 render 里再 `entity.read(cx)` 读自己会撞上 gpui 的重入保护而 panic。
     let app = cx.entity();
-    let anchor = data.time_pop_anchor(due_at);
+    let target = data.time_pop_target;
+    // 浮层里所有控件（日期格、滚轮、自然语言输入）都作用于当前选中的那一端，
+    // 所以取值也要走同一端，不能再直接读 due_at。
+    let cur_ts = data.pop_endpoint(todo_id);
+    let anchor = data.time_pop_anchor(cur_ts);
     let today = gantt::today_from_ts(data.now);
     let grid = gantt::month_grid(anchor);
-    let due_days: std::collections::HashSet<chrono::NaiveDate> = data
+    let marked_days: std::collections::HashSet<chrono::NaiveDate> = data
         .data
         .todos
         .iter()
         .filter_map(|t| t.due_at.map(gantt::date_of_ts))
         .collect();
     let time_input = data.time_input.clone();
-    // 当前截止的时:分；还没有截止时间时按 18:00 起算，与快捷按钮保持一致
-    let (cur_h, cur_m) = due_at
+    // 当前端的时:分；还没有值时由 `pop_endpoint` 兜好底，这里不会再拿到 None
+    let (cur_h, cur_m) = cur_ts
         .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
         .map(|dt| {
             let local = dt.with_timezone(&chrono::Local);
             (local.hour(), local.minute())
         })
         .unwrap_or((18, 0));
+    let cur_day = cur_ts.map(gantt::date_of_ts);
 
     let mut body = div().w(px(248.0)).flex().flex_col().gap(px(2.0));
+
+    // 编辑哪一端：开始时间以前没有入口，只能改截止（需求 TIME-14）。
+    // 用切换而不是复制一套控件，是因为浮层宽度只有 248px，塞两组日期格放不下。
+    body = body.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .pb(px(4.0))
+            .child("编辑")
+            .child(target_tab(0, PopTarget::Start, target, pal, app.clone()))
+            .child(target_tab(1, PopTarget::Due, target, pal, app.clone())),
+    );
 
     // 月份导航
     body = body.child(
@@ -265,8 +357,8 @@ fn time_popover(
                 day,
                 day.year() == anchor.year() && day.month() == anchor.month(),
                 day == today,
-                due_at.is_some_and(|ts| gantt::date_of_ts(ts) == day),
-                due_days.contains(&day),
+                cur_day == Some(day),
+                marked_days.contains(&day),
                 pal,
                 app.clone(),
                 todo_id,
@@ -275,72 +367,44 @@ fn time_popover(
         body = body.child(row);
     }
 
-    // 时刻（需求 3）：选完日子还得能定到小时和分钟，否则只能落到 23:59 这种兜底值
-    let presets: [(u32, u32); 7] = [(6, 0), (9, 0), (12, 0), (14, 0), (16, 0), (18, 0), (21, 0)];
-    body = body
-        .child(
-            div()
-                .pt(px(6.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(pal.text_quaternary)
-                                .child("时"),
-                        )
-                        .child(step_btn(0, "−", pal, app.clone(), todo_id, -1, 0))
-                        .child(
-                            div()
-                                .w(px(26.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_align(TextAlign::Center)
-                                .text_color(pal.text)
-                                .child(format!("{cur_h:02}")),
-                        )
-                        .child(step_btn(1, "＋", pal, app.clone(), todo_id, 1, 0)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(pal.text_quaternary)
-                                .child("分"),
-                        )
-                        .child(step_btn(2, "−", pal, app.clone(), todo_id, 0, -15))
-                        .child(
-                            div()
-                                .w(px(26.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_align(TextAlign::Center)
-                                .text_color(pal.text)
-                                .child(format!("{cur_m:02}")),
-                        )
-                        .child(step_btn(3, "＋", pal, app.clone(), todo_id, 0, 15)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(4.0))
-                .pt(px(2.0))
-                .children(presets.into_iter().enumerate().map(|(i, (h, m))| {
-                    clock_chip(i, h, m, h == cur_h && m == cur_m, pal, app.clone(), todo_id)
-                })),
-        );
+    // 时刻（需求 3 + TIME-15）：**滚轮**而不是 ±按钮。
+    // 24 / 60 个候选用按钮一格一格点，点 40 下才从 00 到 40，非常不人性化。
+    // 滚轮连续浏览 + 点任意一行直接跳值，两者配合才够用。
+    body = body.child(
+        div()
+            .pt(px(6.0))
+            .flex()
+            .items_start()
+            .justify_center()
+            .gap(px(6.0))
+            .child(wheel_column(
+                "tp_wheel_h",
+                "时",
+                cur_h,
+                24,
+                pal,
+                cx,
+                move |this, notches, cx| this.time_pop_wheel(todo_id, true, notches, cx),
+                move |this, value, cx| this.time_pop_pick_value(todo_id, true, value, cx),
+            ))
+            .child(
+                div()
+                    .pt(px(34.0))
+                    .text_size(px(14.0))
+                    .text_color(pal.text_quaternary)
+                    .child(":"),
+            )
+            .child(wheel_column(
+                "tp_wheel_m",
+                "分",
+                cur_m,
+                60,
+                pal,
+                cx,
+                move |this, notches, cx| this.time_pop_wheel(todo_id, false, notches, cx),
+                move |this, value, cx| this.time_pop_pick_value(todo_id, false, value, cx),
+            )),
+    );
 
     // 自然语言输入：解析失败不关浮层、不丢输入
     //
@@ -1145,7 +1209,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let quick_row = div()
         .flex()
         .gap(px(6.0))
-        .child(time_popover(app, id, due, *pal, cx))
+        .child(time_popover(app, id, *pal, cx))
         .child(quick_time_btn("qt_today", "今天", id, pal, cx, 0))
         .child(quick_time_btn("qt_tomorrow", "明天", id, pal, cx, 1))
         .child(quick_time_btn("qt_nextweek", "下周", id, pal, cx, 7))
