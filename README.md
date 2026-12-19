@@ -1,5 +1,9 @@
 # Todo不烦（ToDo-BuFan）
 
+> **下载 Windows 版**：[Releases](https://github.com/Dawn-Fan/ToDo-BuFan/releases) —
+> 解压后双击 `todo-bufan.exe` 即可，不需要安装、不需要管理员权限。
+> 程序未做代码签名，首次运行若被 SmartScreen 拦截，点「更多信息」→「仍要运行」。
+
 用 Rust + GPUI 构建的四栏待办应用。包名 / 二进制名 / 工程目录统一为 `todo-bufan`，应用显示名为 **Todo不烦**。
 
 ## 界面结构
