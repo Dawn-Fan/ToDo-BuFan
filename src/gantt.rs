@@ -25,7 +25,7 @@ use crate::model::Todo;
 pub enum Zoom {
     /// 单日 24 小时
     Day,
-    /// 6 周，逐日
+    /// 一个自然周（周一~周日），逐日
     Week,
     /// 当月，逐日
     Month,
@@ -56,38 +56,110 @@ impl Zoom {
         }
     }
 
-    /// 每格宽度。
-    ///
-    /// 日档不用这个值——它按容器宽度铺满 24 小时（见 [`Timeline::new`]），
-    /// 否则要么横向拖不到头、要么在宽窗口下留一大片空白。
-    pub fn px_per_day(self) -> f32 {
-        match self {
-            Zoom::Day => 0.0,
-            // 30px 是「周一」这样的两个字能看清又不挤成一团的下限
-            Zoom::Week => 30.0,
-            Zoom::Month => 34.0,
-        }
-    }
-
-    /// 日档在容器太窄时的保底格宽，保证 24 格还点得中。
+    /// 日档在容器太窄时的整窗保底宽度，保证 24 格还点得中。
     pub const DAY_MIN_WIDTH: f32 = 720.0;
+
+    /// 周档每天保底格宽：7 × 96 = 672px，比多数窗口的可用宽度还小一点，
+    /// 所以窄窗口下会退化成横向滚动而不是把「周一」两个字挤没。
+    pub const WEEK_MIN_DAY_W: f32 = 96.0;
+
+    /// 月档每天的上下限。见 [`month_day_width`]。
+    pub const MONTH_MIN_DAY_W: f32 = 56.0;
+    pub const MONTH_MAX_DAY_W: f32 = 160.0;
 
     /// 窗口跨度（天数）。月档由 [`window_end`] 按实际月份算。
     pub fn span_days(self) -> i64 {
         match self {
             Zoom::Day => 1,
-            Zoom::Week => 42,
+            Zoom::Week => 7,
             Zoom::Month => 31,
         }
     }
 
-    /// 翻页步长。日档一天一跳，周档跳半个窗口保持上下文，月档整月跳。
+    /// 翻页步长。日档一天一跳，周档整周跳，月档整月跳。
+    ///
+    /// 周档以前是 21（跳半个 42 天窗口保持上下文）。窗口只有 7 天之后
+    /// 「半个窗口」没有意义，直接整周跳，翻页不重不漏。
     pub fn nav_step(self) -> i64 {
         match self {
             Zoom::Day => 1,
-            Zoom::Week => 21,
+            Zoom::Week => 7,
             Zoom::Month => 31,
         }
+    }
+}
+
+/// 条形标题最多显示多少个字符。
+///
+/// 视图截断和月档列宽估算**共用这一个常量**——否则「按最长标题定宽」算的是
+/// 整条标题的宽度，画出来的却是截断后的，两边对不上就又变成两套定义。
+pub const BAR_TITLE_CHARS: usize = 18;
+
+/// 条形标题字号，宽度估算要用同一个值。
+pub const BAR_TITLE_FONT: f32 = 11.5;
+
+/// 把字符串按字符数截断（超出补 `…`）。
+///
+/// 不在 `view` 层复用 `crate::truncate`：`gantt.rs` 要能被 testkit 单独引入，
+/// 挂到二进制 crate 的辅助函数上就会断掉。
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 估算一段文字在 `font_size` 下的像素宽度。
+///
+/// **这是估算，不是排版**：非 ASCII（中日韩与全角标点）按 1em，ASCII 按 0.55em，
+/// 不含字距、连字与粗体加成。之所以敢用估算：
+/// ① 它只决定「每天那一格多宽」，不影响文字可读性（标题画在条形外部，见 GANTT-05）；
+/// ② 上下限兜底，再偏也不会失控；
+/// ③ 真实测量要 `window.text_system()`，会把纯函数拉进 GPUI，
+///    这套布局就算不上测试了。
+///
+/// 非 ASCII 的拉丁字母（é 之类）会被算成全角，属于**偏保守的高估**——
+/// 宁可格子宽一点，也不要挤。
+pub fn estimate_text_width(text: &str, font_size: f32) -> f32 {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                font_size * 0.55
+            } else {
+                font_size
+            }
+        })
+        .sum()
+}
+
+/// 月档每天多宽。
+///
+/// 需求：「按每月最长的标题长度自适应」。取当月所有任务标题**截断后**的最宽者，
+/// 加固定余量（条形端点 + 左右内边距），再夹到 `[MONTH_MIN_DAY_W, MONTH_MAX_DAY_W]`。
+///
+/// 下限存在是因为没有标题、或全是短标题时，格子不该窄到又挤回去；
+/// 上限存在是因为一条 60 字的长标题不该把整月拉成 5000px。
+pub fn month_day_width(titles: &[&str]) -> f32 {
+    let longest = titles
+        .iter()
+        .map(|t| estimate_text_width(&truncate_chars(t, BAR_TITLE_CHARS), BAR_TITLE_FONT))
+        .fold(0.0_f32, f32::max);
+    (longest + 26.0).clamp(Zoom::MONTH_MIN_DAY_W, Zoom::MONTH_MAX_DAY_W)
+}
+
+/// 某档位的每格像素宽。
+///
+/// 日档 / 周档按容器铺满（太窄时保底，交给横向滚动）；月档看内容。
+pub fn day_width_for(zoom: Zoom, avail_w: f32, titles: &[&str]) -> f32 {
+    match zoom {
+        Zoom::Day => avail_w.max(Zoom::DAY_MIN_WIDTH),
+        Zoom::Week => (avail_w / Zoom::Week.span_days() as f32).max(Zoom::WEEK_MIN_DAY_W),
+        Zoom::Month => month_day_width(titles),
     }
 }
 
@@ -207,23 +279,49 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    /// 同 [`Timeline::new`]，但月档会用 `titles` 决定列宽。视图走这个。
+    pub fn new_with_titles(
+        anchor: NaiveDate,
+        zoom: Zoom,
+        avail_w: f32,
+        titles: &[&str],
+    ) -> Timeline {
+        Timeline::with_titles(anchor, zoom, avail_w, Local::now().timestamp(), titles)
+    }
+
     /// 以 `anchor` 所在日期构建窗口（自动对齐刻度边界）。
     ///
-    /// `avail_w` 是时间轴可用像素宽，只有日档会用到——它要把 24 小时铺满
-    /// 而不是横向拖不到头。太窄时保底 [`Zoom::DAY_MIN_WIDTH`]，交给横向滚动。
+    /// `avail_w` 是时间轴可用像素宽。日档与周档要按它铺满，否则要么横向拖不到头、
+    /// 要么在宽窗口下留一大片空白。月档不看它，看内容（见 [`with_titles`]）。
+    ///
+    /// 视图用的是 [`Timeline::new_with_titles`]；这两个不带 titles 的入口
+    /// 只服务于「不关心列宽」的测试，所以在二进制里是 dead code。
+    #[allow(dead_code)]
     pub fn new(anchor: NaiveDate, zoom: Zoom, avail_w: f32) -> Timeline {
         Timeline::at(anchor, zoom, avail_w, Local::now().timestamp())
     }
 
     /// 同 [`Timeline::new`]，但把「现在」也交进来，便于单测断言红线位置。
+    #[allow(dead_code)]
     pub fn at(anchor: NaiveDate, zoom: Zoom, avail_w: f32, now: i64) -> Timeline {
+        Timeline::with_titles(anchor, zoom, avail_w, now, &[])
+    }
+
+    /// 完整版：月档用 `titles` 里最长的标题决定列宽。
+    ///
+    /// 拆成两个入口是为了让「不带内容也能建窗口」这条路径保持可测——
+    /// 大量单测只关心刻度对齐，不该被迫编一组假标题。
+    pub fn with_titles(
+        anchor: NaiveDate,
+        zoom: Zoom,
+        avail_w: f32,
+        now: i64,
+        titles: &[&str],
+    ) -> Timeline {
         let start = align_start(anchor, zoom);
         let end = window_end(start, zoom);
         let days = (end - start).num_days() + 1;
-        let px_per_day = match zoom {
-            Zoom::Day => avail_w.max(Zoom::DAY_MIN_WIDTH),
-            _ => zoom.px_per_day(),
-        };
+        let px_per_day = day_width_for(zoom, avail_w, titles);
         let bottom = build_ticks(start, end, zoom, px_per_day);
         let top = build_head_groups(&bottom, zoom, days as f32 * px_per_day);
         let now_dt = DateTime::from_timestamp(now, 0)
@@ -1123,17 +1221,119 @@ mod tests {
     }
 
     #[test]
-    fn week_window_is_six_weeks_of_daily_ticks() {
+    fn week_window_is_one_natural_week_of_daily_ticks() {
+        // 需求：周档就是「一屏 7 天」。这里曾经是 42 天（六周），
+        // 按钮写着「周」画的却是六周，属于实现和命名不符。
         let tl = Timeline::new(d(2026, 12, 17), Zoom::Week, 400.0);
         assert_eq!(tl.start, d(2026, 12, 14), "周档起点应对齐到周一");
-        assert_eq!(tl.days, 42);
-        assert_eq!(tl.bottom.len(), 42, "周档改成逐日刻度，才能标出周一周二");
+        assert_eq!(tl.end, d(2026, 12, 20), "周档终点应是同一周的周日");
+        assert_eq!(tl.days, 7);
+        assert_eq!(tl.bottom.len(), 7, "逐日刻度，才能标出周一周二");
         assert_eq!(tl.bottom[0].sub, "周一");
         assert_eq!(tl.bottom[5].sub, "周六");
         assert_eq!(tl.bottom[6].sub, "周日");
         assert!(tl.bottom[5].is_weekend && tl.bottom[6].is_weekend);
         assert!(!tl.bottom[0].is_weekend);
         assert_eq!(tl.bottom[0].label, "14");
+    }
+
+    #[test]
+    fn week_width_fills_the_container_and_keeps_a_floor() {
+        // 7 天要铺满可用宽度，不能像旧的 30px 那样只占一小条
+        let wide = Timeline::new(d(2026, 12, 17), Zoom::Week, 1400.0);
+        assert!((wide.px_per_day - 200.0).abs() < 1e-3, "1400 / 7 = 200");
+        // 容器太窄时保底，多出来的交给横向滚动，而不是把「周一」挤没
+        let narrow = Timeline::new(d(2026, 12, 17), Zoom::Week, 200.0);
+        assert!(
+            (narrow.px_per_day - Zoom::WEEK_MIN_DAY_W).abs() < 1e-3,
+            "窄窗口应落到保底格宽，实际 {}",
+            narrow.px_per_day
+        );
+        assert!(narrow.total_width() > 200.0, "保底后应超出容器，交给滚动");
+    }
+
+    #[test]
+    fn week_nav_steps_whole_weeks_without_gaps() {
+        // 步长 7：连续翻页不重不漏。旧的 21 是「跳半个 42 天窗口」，
+        // 窗口只有 7 天之后没有半个窗口可言。
+        let mut cursor = d(2026, 12, 17);
+        let mut starts = Vec::new();
+        for _ in 0..4 {
+            let tl = Timeline::new(cursor, Zoom::Week, 900.0);
+            starts.push(tl.start);
+            cursor = tl.end + Duration::days(1);
+        }
+        assert_eq!(
+            starts,
+            vec![d(2026, 12, 14), d(2026, 12, 21), d(2026, 12, 28), d(2027, 1, 4)],
+            "每次翻页应正好前进 7 天"
+        );
+    }
+
+    #[test]
+    fn month_day_width_follows_the_longest_title() {
+        // 需求：月档「按每月最长的标题长度自适应」
+        let short = month_day_width(&["开会", "买菜"]);
+        let long = month_day_width(&["开会", "和下级对齐新版首页视觉规范细节"]);
+        assert!(
+            long > short,
+            "长标题应把列撑宽：short={short} long={long}"
+        );
+        // 空标题 / 无任务时落到下限，而不是窄到没法看
+        assert!(
+            (month_day_width(&[]) - Zoom::MONTH_MIN_DAY_W).abs() < 1e-3,
+            "没有标题时用下限"
+        );
+        // 上限：一条超长标题不能把整月拉成几千米宽
+        let huge = month_day_width(&["一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"]);
+        assert!(
+            (huge - Zoom::MONTH_MAX_DAY_W).abs() < 1e-3,
+            "超长标题应被夹到上限，实际 {huge}"
+        );
+    }
+
+    #[test]
+    fn month_day_width_uses_the_truncated_title() {
+        // 画出来的是截断后的标题（GANTT-05 与 BAR_TITLE_CHARS），
+        // 估算却按整条标题算的话，列会被撑得比实际需要宽
+        let full = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十";
+        let capped = "一二三四五六七八九十一二三四五六七八九十"; // 正好 BAR_TITLE_CHARS 个字
+        assert_eq!(
+            month_day_width(&[full]),
+            month_day_width(&[capped]),
+            "超过 BAR_TITLE_CHARS 的部分不该再影响列宽"
+        );
+    }
+
+    #[test]
+    fn text_width_estimate_distinguishes_fullwidth_from_halfwidth() {
+        let f = 11.5;
+        // 6 个全角 = 6em；12 个 ASCII = 6.6em。字符数不同但宽度接近，
+        // 真正要验的是「全角按 1em、半角按 0.55em」这个比例关系
+        let cjk = estimate_text_width("十个汉字测试", f);
+        assert!(
+            (cjk - 6.0 * f).abs() < 1e-3,
+            "6 个全角字符应是 6em，实际 {cjk}"
+        );
+        let ascii = estimate_text_width("abcdefghijkl", f);
+        assert!(
+            (ascii - 12.0 * f * 0.55).abs() < 1e-3,
+            "12 个 ASCII 应是 6.6em，实际 {ascii}"
+        );
+        // 同样 6 个字符，全角应明显宽于半角
+        let six_ascii = estimate_text_width("abcdef", f);
+        assert!(
+            cjk > six_ascii,
+            "6 个全角（{cjk}）应比 6 个半角（{six_ascii}）宽"
+        );
+        // 混排：1 全角 + 2 半角
+        let mixed = estimate_text_width("ab日", f);
+        assert!(
+            (mixed - (f + 2.0 * f * 0.55)).abs() < 1e-3,
+            "混排应按字符逐个加权，实际 {mixed}"
+        );
+        // 空串是 0，不能是负数或 NaN
+        assert_eq!(estimate_text_width("", f), 0.0);
     }
 
     #[test]
@@ -1198,14 +1398,15 @@ mod tests {
 
     #[test]
     fn top_groups_span_their_children() {
-        let tl = Timeline::new(d(2026, 12, 17), Zoom::Week, 900.0);
-        assert!(tl.top.len() >= 2, "跨月窗口上层应有多个分组");
+        // 12-28 是周一，7 天窗口正好跨到 1 月 3 日，上层才会出现两个月份分组
+        let tl = Timeline::new(d(2026, 12, 28), Zoom::Week, 900.0);
+        assert_eq!(tl.top.len(), 2, "跨年窗口应有 12 月与 1 月两个分组");
         let first = &tl.top[0];
         assert_eq!(first.x, 0.0, "首个分组应从 0 开始");
         let last = tl.top.last().unwrap();
         assert!(
             (first.width - last.width).abs() > 1.0,
-            "跨月天数不同，分组宽度应不相等"
+            "12 月占 4 天、1 月占 3 天，分组宽度应不相等"
         );
         for g in &tl.top {
             assert!(g.width > 0.0);
@@ -1231,11 +1432,18 @@ mod tests {
 
     #[test]
     fn week_groups_split_when_the_window_crosses_a_month() {
-        let tl = Timeline::new(d(2026, 12, 17), Zoom::Week, 900.0);
+        let tl = Timeline::new(d(2026, 12, 28), Zoom::Week, 900.0);
         let labels: Vec<_> = tl.top.iter().map(|g| g.label.clone()).collect();
         assert!(
             labels.contains(&"2026年12月".to_string()) && labels.contains(&"2027年1月".to_string()),
-            "6 周窗口跨过年末，上层应出现两个月份分组，实际 {labels:?}"
+            "跨年的那一周上层应出现两个月份分组，实际 {labels:?}"
+        );
+        // 反过来：整周都在同一个月内时不该被拆成两段
+        let same = Timeline::new(d(2026, 12, 17), Zoom::Week, 900.0);
+        assert_eq!(
+            same.top.len(),
+            1,
+            "12-14~12-20 全在 12 月，上层应只有一个分组"
         );
     }
 
@@ -1269,7 +1477,7 @@ mod tests {
         // 周 / 月档仍然标在当天 00:00，那里红线表示「今天从哪儿开始」
         let wk = Timeline::at(d(2026, 12, 14), Zoom::Week, 900.0, now);
         assert!(
-            (wk.today_x.unwrap() - 3.0 * Zoom::Week.px_per_day()).abs() < 1e-2,
+            (wk.today_x.unwrap() - 3.0 * wk.px_per_day).abs() < 1e-2,
             "周档红线应在 12-17 那一格起点"
         );
     }
@@ -1359,8 +1567,8 @@ mod tests {
 
     #[test]
     fn bars_carry_progress_and_flags() {
-        // 锚点向前挪几天，让逾期任务的截止日期仍落在窗口内
-        let tl = Timeline::new(d(2026, 12, 10), Zoom::Week, 900.0);
+        // 窗口只有 7 天了，锚点要落在截止日期那一周（12-14~12-20）才装得下
+        let tl = Timeline::new(d(2026, 12, 17), Zoom::Week, 900.0);
         let mut t = make_todo(
             1,
             Some(ts("2026-12-17 09:00")),
@@ -1448,18 +1656,20 @@ mod tests {
 
     #[test]
     fn bar_positions_track_the_real_calendar() {
-        // 逐日刻度必须严格按自然日推进，跨月也不例外——旧实现按 7/30 天近似时
+        // 逐日刻度必须严格按自然日推进——旧实现按 7/30 天近似时
         // 就是在这里累积错位，条形和表头会慢慢对不上
-        let tl = Timeline::new(d(2026, 1, 26), Zoom::Week, 900.0);
+        // 注：这里用月档而不是周档。周档从 42 天改成 7 天之后装不下跨月场景，
+        // 而「一格一格按自然日推进」这个不变量在 31 天的月档上更容易暴露。
+        let tl = Timeline::new(d(2026, 1, 26), Zoom::Month, 900.0);
         let pxd = tl.px_per_day;
-        // 1-26 起 6 周会跨过 2 月末：3 月 1 日是第 34 格（1 月剩 5 天 + 2 月 28 天 + 1）
-        let mar = tl.bottom.iter().find(|t| t.date == d(2026, 3, 1)).unwrap();
+        assert_eq!(tl.start, d(2026, 1, 1), "月档起点应是当月 1 号");
+        let jan31 = tl.bottom.iter().find(|t| t.date == d(2026, 1, 31)).unwrap();
         assert!(
-            (mar.x - 34.0 * pxd).abs() < 1e-3,
-            "3 月 1 日应按自然日数（DOY 60 − 26）定位，实际 {}",
-            mar.x
+            (jan31.x - 30.0 * pxd).abs() < 1e-3,
+            "1 月 31 日是第 31 格（下标 30），实际 {}",
+            jan31.x
         );
-        assert_eq!(mar.sub, "周日", "跨月后星期标签也不能错位");
+        assert_eq!(jan31.sub, "周六", "月档星期标签不能错位");
         for t in &tl.bottom {
             let expected = (t.date - tl.start).num_days() as f32 * pxd;
             assert!(
@@ -1469,6 +1679,11 @@ mod tests {
                 t.x
             );
         }
+        // 周档同样要逐日对齐（窗口只有一周，单独验一遍边界）
+        let wk = Timeline::new(d(2026, 1, 26), Zoom::Week, 900.0);
+        assert_eq!(wk.bottom.first().unwrap().date, d(2026, 1, 26));
+        assert_eq!(wk.bottom.last().unwrap().date, d(2026, 2, 1));
+        assert_eq!(wk.bottom.len(), 7);
         // 月末那格的下一格必须落到下月 1 号，而不是跳成 31 号 / 0 号
         let feb = Timeline::new(d(2026, 2, 20), Zoom::Month, 900.0);
         assert_eq!(feb.bottom.last().unwrap().date, d(2026, 2, 28));
