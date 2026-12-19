@@ -439,11 +439,13 @@ fn owner_chip(
     };
     div()
         .id(("detail_owner", idx))
+        .flex_1()
         .h(px(26.0))
         .px(px(9.0))
         .rounded(px(13.0))
         .flex()
         .items_center()
+        .justify_center()
         .gap(px(4.0))
         .cursor_pointer()
         .border_1()
@@ -490,9 +492,9 @@ fn state_badge(state: crate::hand::HandState, pal: &Palette) -> impl IntoElement
         .child(state.label())
 }
 
-/// 交接动作按钮。
+/// 交接动作按钮。id 用元组，和详情面板里其它可点击元素一致。
 fn action_btn(
-    id: &'static str,
+    idx: usize,
     label: &'static str,
     pal: &Palette,
     cx: &mut Context<TodoApp>,
@@ -500,12 +502,14 @@ fn action_btn(
     action: HandAction,
 ) -> impl IntoElement {
     div()
-        .id(id)
+        .id(("hand_act", idx))
+        .flex_1()
         .h(px(26.0))
         .px(px(9.0))
         .rounded(px(6.0))
         .flex()
         .items_center()
+        .justify_center()
         .cursor_pointer()
         .border_1()
         .border_color(pal.border)
@@ -536,6 +540,7 @@ fn quick_time_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_1()
         .h(px(26.0))
         .px(px(10.0))
         .rounded(px(6.0))
@@ -543,6 +548,7 @@ fn quick_time_btn(
         .border_color(pal.border)
         .flex()
         .items_center()
+        .justify_center()
         .cursor_pointer()
         .hover(|s| s.bg(pal.hover))
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -783,7 +789,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     }
 
     // ── 所属清单 ──
-    let mut list_row = div().flex().flex_wrap().gap(px(6.0));
+    let mut list_row = div().flex().gap(px(6.0));
     for l in app.data.lists.iter().filter(|l| !l.archived) {
         let lid = l.id;
         let active = lid == list_id;
@@ -827,7 +833,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let mut owner_col = div().flex().flex_col().gap(px(6.0));
 
     // 候选：我自己 + 已出现过的负责人（复用标签那套自动收集，不用先建花名册）
-    let mut owner_chips = div().flex().flex_wrap().gap(px(5.0));
+    let mut owner_chips = div().flex().gap(px(5.0));
     let cur_owner = owner.clone();
     owner_chips = owner_chips.child(owner_chip(
         0,
@@ -880,66 +886,27 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
 
     // 状态 + 操作
     let state = crate::hand::hand_state(&owner, completed, &todo.hand_log);
-    let mut act_row = div().flex().flex_wrap().items_center().gap(px(5.0));
+    let mut act_row = div().flex().items_center().gap(px(5.0));
     act_row = act_row.child(state_badge(state, pal));
     match state {
         crate::hand::HandState::Waiting => {
-            act_row = act_row.child(action_btn(
-                "hand_report",
-                "记录他做完了",
-                pal,
-                cx,
-                id,
-                HandAction::Report,
-            ));
-            act_row = act_row.child(action_btn(
-                "hand_chase",
-                "复制催办",
-                pal,
-                cx,
-                id,
-                HandAction::Chase,
-            ));
+            act_row = act_row.child(action_btn(0, "记录他做完了", pal, cx, id, HandAction::Report));
+            act_row = act_row.child(action_btn(1, "复制催办", pal, cx, id, HandAction::Chase));
         }
         crate::hand::HandState::AwaitingMe => {
-            act_row = act_row.child(action_btn(
-                "hand_accept",
-                "验收通过",
-                pal,
-                cx,
-                id,
-                HandAction::Accept,
-            ));
-            act_row = act_row.child(action_btn(
-                "hand_reject",
-                "退回",
-                pal,
-                cx,
-                id,
-                HandAction::Reject,
-            ));
+            act_row = act_row.child(action_btn(2, "验收通过", pal, cx, id, HandAction::Accept));
+            act_row = act_row.child(action_btn(3, "退回", pal, cx, id, HandAction::Reject));
         }
         crate::hand::HandState::Mine => {
-            act_row = act_row.child(action_btn(
-                "hand_assign",
-                "复制指派话术",
-                pal,
-                cx,
-                id,
-                HandAction::Assign,
-            ));
+            act_row = act_row.child(action_btn(4, "复制指派话术", pal, cx, id, HandAction::Assign));
         }
         crate::hand::HandState::Done => {}
     }
-    if state != crate::hand::HandState::Mine && !matches!(state, crate::hand::HandState::Done) {
-        act_row = act_row.child(action_btn(
-            "hand_assign_copy",
-            "复制指派话术",
-            pal,
-            cx,
-            id,
-            HandAction::Assign,
-        ));
+    if matches!(
+        state,
+        crate::hand::HandState::Waiting | crate::hand::HandState::AwaitingMe
+    ) {
+        act_row = act_row.child(action_btn(5, "复制指派话术", pal, cx, id, HandAction::Assign));
     }
     owner_col = owner_col.child(act_row);
 
@@ -1102,7 +1069,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     );
 
     // ── 标签 ──
-    let mut tag_row = div().flex().flex_wrap().gap(px(6.0));
+    let mut tag_row = div().flex().gap(px(6.0));
     for (ti, t) in app.data.tags.iter().enumerate() {
         let name = t.name.clone();
         let has = tags.iter().any(|x| *x == name);
@@ -1171,9 +1138,12 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     };
 
     // ── 快捷时间按钮 ──
+    // 用 flex + 子项 flex_1 而不是 flex_wrap，和上面的优先级行保持一致：
+    // 340px 面板里这五个按钮一行放得下，不需要换行。
+    // （这里一度被我误判成「flex_wrap 让按钮点不动」，实际是我按旧坐标点了别的行
+    //   ——列表会因为改优先级而重排。教训见 IMPLEMENTATION-NOTES §4.30。）
     let quick_row = div()
         .flex()
-        .flex_wrap()
         .gap(px(6.0))
         .child(time_popover(app, id, due, *pal, cx))
         .child(quick_time_btn("qt_today", "今天", id, pal, cx, 0))
