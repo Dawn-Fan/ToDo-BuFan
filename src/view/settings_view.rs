@@ -298,6 +298,16 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             this.toggle_close_to_taskbar(cx);
         }),
     ));
+    body = body.child(setting_row(
+        14,
+        "每日摘要",
+        "每天第一次打开时，在顶部弹一条「今天该看的」：逾期 / 等我验收 / 被前置阻塞，可一键关",
+        if s.daily_digest { "开" } else { "关" }.to_string(),
+        pal,
+        mini_btn(("set_digest", 14usize), "切换", pal, cx, |this, cx| {
+            this.toggle_daily_digest(cx);
+        }),
+    ));
 
     body = body.child(section("提醒", pal));
     body = body.child(setting_row(

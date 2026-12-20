@@ -457,6 +457,94 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
         Some(block)
     };
 
+    // ── 团队负荷看板 ──
+    // 比上面的负荷条更「看板」：每人一张卡，列出 在办/逾期/等我验收/阻塞，并给
+    // 空闲/正常/过载 定档。派活给别人时尤其有用——一眼看出谁该分担。
+    let board_block = {
+        let loads = crate::logic::team_load(&app.data.todos, app.now);
+        if loads.is_empty() {
+            None
+        } else {
+            let mut b = div()
+                .w_full()
+                .p(px(16.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(block_title("团队负荷看板", pal))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.text_tertiary)
+                        .child(format!(
+                            "在办 ≥ {} 记为过载；点左侧「负责人」可只看某人",
+                            crate::logic::HEAVY_THRESHOLD
+                        )),
+                );
+            for (i, o) in loads.iter().enumerate() {
+                let name = if o.name.is_empty() {
+                    "我自己".to_string()
+                } else {
+                    truncate(&o.name, 10)
+                };
+                let (lvl, lvl_color) = match o.level {
+                    crate::logic::LoadLevel::Idle => ("空闲", pal.text_tertiary),
+                    crate::logic::LoadLevel::Normal => ("正常", pal.brand),
+                    crate::logic::LoadLevel::Heavy => ("过载", pal.danger),
+                };
+                b = b.child(
+                    div()
+                        .id(("board", i))
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(pal.panel_bg)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(13.5))
+                                        .text_color(pal.text_secondary)
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(1.0))
+                                        .rounded(px(6.0))
+                                        .text_size(px(11.0))
+                                        .text_color(lvl_color)
+                                        .child(lvl.to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.text_tertiary)
+                                .child(format!(
+                                    "在办 {} · 逾期 {} · 等我验收 {} · 阻塞 {}",
+                                    o.open, o.overdue, o.awaiting, o.blocked
+                                )),
+                        ),
+                );
+            }
+            Some(b)
+        }
+    };
+
     div()
         .flex_1()
         .min_h(px(0.0))
@@ -486,7 +574,8 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
                         .child(prio_block),
                 )
                 .child(list_block)
-                .when_some(owner_block, |d, b| d.child(b)),
+                .when_some(owner_block, |d, b| d.child(b))
+                .when_some(board_block, |d, b| d.child(b)),
         )
         .into_any_element()
 }

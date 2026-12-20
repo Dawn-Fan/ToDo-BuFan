@@ -411,6 +411,10 @@ pub struct Settings {
     /// 绝不降级成「隐藏但没有任何入口」，那是找不回来的死局。
     #[serde(default = "default_true", alias = "close_to_taskbar")]
     pub close_to_taskbar: bool,
+    /// 每天第一次打开时弹一条「今天该看的」摘要（逾期 / 等我验收 / 阻塞）。
+    /// 默认开。关掉后不再自动弹，铃铛提醒中心照常可手动打开。
+    #[serde(default = "default_true")]
+    pub daily_digest: bool,
 }
 
 fn default_true() -> bool {
@@ -465,6 +469,7 @@ impl Default for Settings {
             tags_per_row: default_tags_per_row(),
             autostart: false,
             close_to_taskbar: default_true(),
+            daily_digest: default_true(),
         }
     }
 }
@@ -531,6 +536,10 @@ pub struct AppData {
     pub person_fields: Vec<crate::people::PersonField>,
     #[serde(default)]
     pub next_person_id: u64,
+    /// 上次弹「每日摘要」的日期（`YYYY-MM-DD`，本地）。用它保证一天只自动弹一次，
+    /// 而不是每次启动 / 每次跨天检查都骚扰。属于状态不是配置，所以放在 AppData 里。
+    #[serde(default)]
+    pub last_digest: Option<String>,
 }
 
 fn current_version() -> u32 {
@@ -548,6 +557,7 @@ impl Default for AppData {
             // 列定义开箱即有一整套：没有它，人员页第一次打开就是一张空表头的表
             person_fields: crate::people::default_fields(),
             next_person_id: 1,
+            last_digest: None,
             todos: Vec::new(),
             next_id: 1,
             next_list_id: INBOX_LIST_ID + 1,
@@ -1692,6 +1702,7 @@ pub fn parse_data_opt(text: &str) -> Option<AppData> {
             persons: Vec::new(),
             person_fields: crate::people::default_fields(),
             next_person_id: 1,
+            last_digest: None,
             todos,
             next_id: 1,
             next_list_id: INBOX_LIST_ID + 1,
@@ -1729,7 +1740,9 @@ pub fn load_data_from(path: &Path) -> AppData {
     }
     let data = match parse_data_opt(&text) {
         Some(data) => {
-            let _ = daily_backup(path, BACKUP_KEEP);
+            // 用设置里的保留份数，而不是写死的常量——否则「每日备份保留 N 份」那个
+            // 设置项就是摆设。BACKUP_KEEP 只作为默认值（见 default_backup_keep）。
+            let _ = daily_backup(path, data.settings.backup_keep);
             data
         }
         // 读坏了：把原件改名保留，绝不覆盖。返回空数据让应用照常启动，

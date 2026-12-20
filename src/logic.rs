@@ -418,6 +418,135 @@ pub fn start_of_day(ts: i64) -> i64 {
         .unwrap_or(ts)
 }
 
+/// 一条未完成任务是否「被前置阻塞」：它依赖的前置里至少有一个还没完成。
+/// 调用方应先过滤掉已完成 / 回收站里的任务。`completed` 是全部已完成任务的 id 集合。
+pub fn is_blocked(t: &Todo, completed: &std::collections::HashSet<u64>) -> bool {
+    t.deps.iter().any(|d| !completed.contains(d))
+}
+
+/// 每日摘要：今天该盯的三类事——逾期、等我验收、被前置阻塞。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Digest {
+    pub overdue: usize,
+    pub awaiting: usize,
+    pub blocked: usize,
+}
+
+impl Digest {
+    pub fn is_empty(&self) -> bool {
+        self.overdue == 0 && self.awaiting == 0 && self.blocked == 0
+    }
+}
+
+/// 从任务集合算每日摘要。已完成、回收站一律排除。
+/// 逾期用**日历日边界**（截止早于今天 00:00），与「已过期」智能清单同口径，
+/// 而不是用此刻的时间戳——否则早上打开会因为「今天 09:00 还没到」而漏算。
+pub fn digest(todos: &[Todo], now: i64) -> Digest {
+    let day_start = start_of_day(now);
+    let completed: std::collections::HashSet<u64> =
+        todos.iter().filter(|t| t.completed).map(|t| t.id).collect();
+    let mut d = Digest { overdue: 0, awaiting: 0, blocked: 0 };
+    for t in todos.iter().filter(|t| !t.completed && !t.is_deleted()) {
+        if t.due_at.map(|x| x < day_start).unwrap_or(false) {
+            d.overdue += 1;
+        }
+        if hand::hand_state(&t.owner, t.completed, &t.hand_log) == hand::HandState::AwaitingMe {
+            d.awaiting += 1;
+        }
+        if is_blocked(t, &completed) {
+            d.blocked += 1;
+        }
+    }
+    d
+}
+
+/// 团队负荷档位。空闲=没有在办，正常=在办不多，过载=在办堆太多。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadLevel {
+    Idle,
+    Normal,
+    Heavy,
+}
+
+impl LoadLevel {
+    pub fn title(self) -> &'static str {
+        match self {
+            LoadLevel::Idle => "空闲",
+            LoadLevel::Normal => "正常",
+            LoadLevel::Heavy => "过载",
+        }
+    }
+}
+
+/// 在办数达到此值即算「过载」。给单人一个合理上限，超了就该分担。
+pub const HEAVY_THRESHOLD: usize = 6;
+
+pub fn load_level(open: usize) -> LoadLevel {
+    if open == 0 {
+        LoadLevel::Idle
+    } else if open < HEAVY_THRESHOLD {
+        LoadLevel::Normal
+    } else {
+        LoadLevel::Heavy
+    }
+}
+
+/// 一个负责人的负荷切片。`name` 为空串表示「我自己」（未指派）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerLoad {
+    pub name: String,
+    pub open: usize,
+    pub overdue: usize,
+    pub awaiting: usize,
+    pub blocked: usize,
+    pub level: LoadLevel,
+}
+
+/// 团队负荷看板数据：按负责人聚合在办 / 逾期 / 等我验收 / 阻塞，并定档。
+/// 只统计不在回收站的任务；已完成的任务不计入在办，但参与「前置是否完成」的判定。
+/// 排序：过载/在办多的在前，同负荷按名字稳定；空名（我自己）在同负荷时排最后。
+pub fn team_load(todos: &[Todo], now: i64) -> Vec<OwnerLoad> {
+    let day_start = start_of_day(now);
+    let completed: std::collections::HashSet<u64> =
+        todos.iter().filter(|t| t.completed).map(|t| t.id).collect();
+    let mut map: std::collections::BTreeMap<String, OwnerLoad> = Default::default();
+    for t in todos.iter().filter(|t| !t.is_deleted()) {
+        let name = t.owner.trim().to_string();
+        let e = map.entry(name.clone()).or_insert_with(|| OwnerLoad {
+            name,
+            open: 0,
+            overdue: 0,
+            awaiting: 0,
+            blocked: 0,
+            level: LoadLevel::Idle,
+        });
+        if t.completed {
+            continue;
+        }
+        e.open += 1;
+        if t.due_at.map(|x| x < day_start).unwrap_or(false) {
+            e.overdue += 1;
+        }
+        if hand::hand_state(&t.owner, t.completed, &t.hand_log) == hand::HandState::AwaitingMe {
+            e.awaiting += 1;
+        }
+        if is_blocked(t, &completed) {
+            e.blocked += 1;
+        }
+    }
+    let mut out: Vec<OwnerLoad> = map.into_values().collect();
+    for o in &mut out {
+        o.level = load_level(o.open);
+    }
+    out.sort_by(|a, b| {
+        b.open
+            .cmp(&a.open)
+            .then_with(|| a.name.is_empty().cmp(&b.name.is_empty()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
 /// 列表分组：按截止时间把任务归入不同区块。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
@@ -1190,5 +1319,69 @@ mod tests {
         let mut stale = fresh;
         stale.hand_log[0].at = now - 10 * 86_400;
         assert!(is_chase(stale), "等了一周没回音就该催了");
+    }
+
+    #[test]
+    fn digest_counts_overdue_awaiting_blocked() {
+        let now = ts("2026-12-20 10:00");
+        let o = todo(1, Some(ts("2026-12-19 09:00")), false); // 逾期（截止过了今天 00:00）
+        let mut a = todo(2, None, false);
+        a.owner = "张三".into();
+        a.hand_log.push(hand::HandEvent { at: now - 100, kind: hand::HandKind::Reported, note: String::new() });
+        let mut b = todo(4, None, false);
+        b.deps = vec![3]; // 依赖 3，而 3 未完成 → 阻塞
+        let dep = todo(3, None, false);
+        let d = digest(&[o, a, b, dep], now);
+        assert_eq!(d.overdue, 1, "只有截止真正过了今天的才算逾期");
+        assert_eq!(d.awaiting, 1);
+        assert_eq!(d.blocked, 1);
+    }
+
+    #[test]
+    fn digest_ignores_completed_and_trash() {
+        let now = ts("2026-12-20 10:00");
+        let mut done = todo(1, Some(ts("2026-12-19 09:00")), true);
+        done.completed_at = Some(now);
+        let mut trashed = todo(2, Some(ts("2026-12-19 09:00")), false);
+        trashed.deleted_at = Some(now);
+        assert!(digest(&[done, trashed], now).is_empty(), "已完成与回收站都不该进摘要");
+    }
+
+    #[test]
+    fn blocked_when_a_prerequisite_is_unfinished() {
+        let mut t = todo(2, None, false);
+        t.deps = vec![1];
+        let done: std::collections::HashSet<u64> = [1u64].into_iter().collect();
+        assert!(!is_blocked(&t, &done), "前置都完成了就不算阻塞");
+        assert!(is_blocked(&t, &Default::default()), "前置没完成就是阻塞");
+    }
+
+    #[test]
+    fn load_level_boundaries() {
+        assert_eq!(load_level(0), LoadLevel::Idle);
+        assert_eq!(load_level(1), LoadLevel::Normal);
+        assert_eq!(load_level(HEAVY_THRESHOLD - 1), LoadLevel::Normal);
+        assert_eq!(load_level(HEAVY_THRESHOLD), LoadLevel::Heavy);
+    }
+
+    #[test]
+    fn team_load_groups_by_owner_and_sorts_heaviest_first() {
+        let now = ts("2026-12-20 10:00");
+        let mut todos = Vec::new();
+        for i in 0..3u64 {
+            let mut t = todo(10 + i, None, false);
+            t.owner = "张三".into();
+            todos.push(t);
+        }
+        for i in 0..2u64 {
+            todos.push(todo(20 + i, None, false)); // 空 owner = 我自己
+        }
+        let load = team_load(&todos, now);
+        assert_eq!(load.len(), 2);
+        assert_eq!(load[0].name, "张三");
+        assert_eq!(load[0].open, 3);
+        assert_eq!(load[0].level, LoadLevel::Normal);
+        assert!(load[1].name.is_empty(), "我自己（空名）应排在负荷相同者的后面");
+        assert_eq!(load[1].open, 2);
     }
 }

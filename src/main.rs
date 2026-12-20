@@ -174,6 +174,9 @@ pub struct TodoApp {
     /// 提醒面板的顶部位置：按窗口高度倒推，让它贴在铃铛上方，
     /// 又不会因为 GPUI 的 `bottom` 在这里不生效而被窗口下缘裁掉。
     pub reminder_top: f32,
+    /// 每日摘要横幅内容；`Some` 时主区顶部显示一条可关闭的「今天该看的」。
+    /// 是否自动出现由 `settings.daily_digest` 决定，`data.last_digest` 保证一天只弹一次。
+    pub digest: Option<crate::logic::Digest>,
     /// 甘特图时间轴可用像素宽，由 render 每帧按窗口宽度推算。
     /// 日档要用它把 24 小时铺满，而不是留一堆空白或凭空多出横向滚动。
     pub gantt_avail_w: f32,
@@ -483,7 +486,7 @@ impl TodoApp {
         // 这样 `--nav=list:3 --view=gantt` 能直接复核「只看某个清单的排期」。
         gantt_filter.list_ids = logic::list_ids_from_nav(&nav);
 
-        let app = Self {
+        let mut app = Self {
             data,
             view_mode: args.view.or_else(|| init_default_view).unwrap_or(ViewMode::Tasks),
             nav,
@@ -509,6 +512,7 @@ impl TodoApp {
             reminder_open: false,
             calendar_month: None,
             reminder_top: 480.0,
+            digest: None,
             // 首帧的占位值，真正的宽度在 render 里按窗口实测刷新
             gantt_avail_w: gantt::Zoom::DAY_MIN_WIDTH,
             gantt_drag: None,
@@ -564,7 +568,54 @@ impl TodoApp {
             }
         })
         .detach();
+        // 每日摘要：今天第一次打开就弹一次（设置里可关）。`last_digest` 记着上次弹的日期，
+        // 保证一天只骚扰一次；长时间不关、跨了午夜的情况交给下面的定时器补弹。
+        app.maybe_show_digest();
+        // 10 分钟看一次是否换了天。不追求准点——开机弹一次已覆盖绝大多数场景，
+        // 这里只是让常开的人在新的一天也能看到摘要。实体被释放时退出循环。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(StdDuration::from_secs(600))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        this.now = Local::now().timestamp();
+                        this.maybe_show_digest();
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    return;
+                }
+            }
+        })
+        .detach();
         app
+    }
+
+    /// 若开了每日摘要且今天还没弹过，就算一次、记下日期、有内容就显示横幅。
+    /// 即使三类都为 0 也把 `last_digest` 记到今天，避免每次启动/跨天重复计算与落盘。
+    pub fn maybe_show_digest(&mut self) {
+        if !self.data.settings.daily_digest {
+            return;
+        }
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        if self.data.last_digest.as_deref() == Some(today.as_str()) {
+            return;
+        }
+        let d = crate::logic::digest(&self.data.todos, self.now);
+        self.data.last_digest = Some(today);
+        self.persist();
+        if !d.is_empty() {
+            self.digest = Some(d);
+        }
+    }
+
+    /// 关掉每日摘要横幅（今天不再自动弹，因为 last_digest 已记到今天）。
+    pub fn dismiss_digest(&mut self, cx: &mut Context<Self>) {
+        self.digest = None;
+        cx.notify();
     }
 
     /// 持久化当前数据；失败时把错误写进提示条。
@@ -1836,6 +1887,18 @@ impl TodoApp {
         }));
     }
 
+    /// 切换「每天第一次打开弹一条今日摘要」。关掉后横幅不再自动出现，铃铛提醒中心仍可用。
+    pub fn toggle_daily_digest(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| s.daily_digest = !s.daily_digest);
+        if self.data.settings.daily_digest {
+            // 刚打开：今天还没弹过的话立刻算一次并显示，给用户即时反馈。
+            self.maybe_show_digest();
+        } else {
+            self.digest = None;
+        }
+        cx.notify();
+    }
+
     /// 切换开机自启动。
     ///
     /// 注册表才是事实来源，设置里的布尔只是意图。写完之后**回读一次**，
@@ -2859,6 +2922,65 @@ impl Render for TodoApp {
                 )
             })
             .child(title_bar)
+            // 每日摘要横幅：全宽一条，贴在标题栏下、主区上。可「查看提醒」直接打开提醒中心，
+            // 也可 × 关掉（今天不再自动弹）。
+            .when(self.digest.is_some(), |d| {
+                let dg = match self.digest {
+                    Some(x) => x,
+                    None => return d,
+                };
+                d.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(16.0))
+                        .py(px(8.0))
+                        .bg(pal.brand_soft)
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(13.0))
+                                .text_color(pal.text_secondary)
+                                .child(format!(
+                                    "今天该看的：逾期 {} · 等我验收 {} · 被前置阻塞 {}",
+                                    dg.overdue, dg.awaiting, dg.blocked
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("digest_open")
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(pal.brand)
+                                .hover(|s| s.bg(pal.hover))
+                                .child("查看提醒")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.digest = None;
+                                    this.toggle_reminders(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("digest_close")
+                                .cursor_pointer()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .text_size(px(13.0))
+                                .text_color(pal.text_tertiary)
+                                .hover(|s| s.bg(pal.hover).text_color(pal.danger))
+                                .child("×")
+                                .on_click(cx.listener(|this, _, _, cx| this.dismiss_digest(cx))),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
