@@ -399,16 +399,40 @@ pub fn spawn() -> bool {
         LAST_FAIL.store(-9, Ordering::SeqCst);
         return false;
     }
-    // 线程起不来或注册失败都不能让主线程卡住：给一个短超时兜底
-    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+    // 线程起不来或注册失败都不能让主线程卡住：给一个短超时兜底。
+    // 冷启动 / 杀软扫描时托盘线程可能慢于 3 秒，放宽到 5 秒减少误判。
+    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
         Ok(0) => true,
         Ok(code) => {
             LAST_FAIL.store(code, Ordering::SeqCst);
+            log_failure(code);
             false
         }
         Err(_) => {
             LAST_FAIL.store(-8, Ordering::SeqCst);
+            log_failure(-8);
             false
+        }
+    }
+}
+
+/// 把失败阶段码 + Win32 错误码写进数据目录下的 `tray.log`。
+/// 启动提示条会一闪而过，日志能把原因留下来，便于在“这台机正常、用户机失败”时定位。
+fn log_failure(code: i32) {
+    let err = LAST_ERR.load(Ordering::SeqCst);
+    let msg = format!(
+        "tray spawn failed: code={code} hint={} win32_error={err}\n",
+        failure_hint(code)
+    );
+    if let Some(dir) = dirs::data_dir() {
+        let sub = dir.join("todo-bufan");
+        let _ = std::fs::create_dir_all(&sub);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sub.join("tray.log"))
+        {
+            let _ = std::io::Write::write_all(&mut f, msg.as_bytes());
         }
     }
 }
@@ -499,7 +523,13 @@ unsafe fn run_loop(tx: std::sync::mpsc::Sender<i32>) {
     for (i, c) in tip.iter().take(63).enumerate() {
         d.tip[i] = *c;
     }
-    if Shell_NotifyIconW(NIM_ADD, &d) != TRUE {
+    // 某些环境下通知区域尚未就绪，首次 NIM_ADD 会被挡一下——重试一次再判失败。
+    let mut added = Shell_NotifyIconW(NIM_ADD, &d) == TRUE;
+    if !added {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        added = Shell_NotifyIconW(NIM_ADD, &d) == TRUE;
+    }
+    if !added {
         DestroyWindow(wnd);
         TRAY_WND.store(0, Ordering::SeqCst);
         let _ = tx.send(-4);

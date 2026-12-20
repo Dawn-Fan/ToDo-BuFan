@@ -931,7 +931,13 @@ impl AppData {
                 e.awaiting_me += 1;
             }
         }
-        let mut out: Vec<OwnerStat> = map.into_values().collect();
+        let mut out: Vec<OwnerStat> = map
+            .into_values()
+            // 只保留「有未完成任务」或「仍在花名册里」的人。
+            // 否则 forget_owner 把人从花名册删掉后，他名下那些已完成任务又会在
+            // 上面的循环里把他重新建出来，表现为「任务都完成了还是删不掉」。
+            .filter(|o| o.open > 0 || self.owners.iter().any(|n| n.trim() == o.name))
+            .collect();
         // 未完成的多的排前面，同样多时按名字稳定排序，避免每次启动顺序跳动
         out.sort_by(|a, b| {
             b.open
@@ -3419,6 +3425,40 @@ mod tests {
         let s = &data.distinct_owners()[0];
         assert_eq!(s.awaiting_me, 1, "球在我这边的数量要能单独看到");
         assert_eq!(s.open, 1);
+    }
+
+    #[test]
+    fn idle_roster_owner_disappears_after_forget() {
+        let mut data = AppData::default();
+        // 张三被派过活 → 进花名册；那条任务后来完成了
+        data.note_owner("张三");
+        let mut t = Todo::new(1, "已完成的事".into(), INBOX_LIST_ID, None, Priority::None);
+        t.owner = "张三".into();
+        t.completed = true;
+        data.todos.push(t);
+        let before: Vec<String> = data.distinct_owners().into_iter().map(|o| o.name).collect();
+        assert!(before.contains(&"张三".to_string()), "空闲成员应仍留在名单里（可点删除）");
+        assert!(data.forget_owner("张三"), "手上没活的人应能移除");
+        let after: Vec<String> = data.distinct_owners().into_iter().map(|o| o.name).collect();
+        assert!(
+            !after.contains(&"张三".to_string()),
+            "移除后不能被自己的已完成任务重新生成出来"
+        );
+    }
+
+    #[test]
+    fn owner_with_only_completed_tasks_and_not_in_roster_is_hidden() {
+        let mut data = AppData::default();
+        // 直接塞一条已完成任务，但没登记进花名册
+        let mut t = Todo::new(1, "历史".into(), INBOX_LIST_ID, None, Priority::None);
+        t.owner = "李四".into();
+        t.completed = true;
+        data.todos.push(t);
+        let names: Vec<String> = data.distinct_owners().into_iter().map(|o| o.name).collect();
+        assert!(
+            !names.contains(&"李四".to_string()),
+            "不在花名册、又只有已完成任务的人不该占位"
+        );
     }
 
     #[test]

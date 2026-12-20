@@ -26,3 +26,14 @@ regex = "1"
 
 # 原生文件 / 目录选择对话框（Windows 走 Shell API，无需 GTK）
 rfd = { version = "0.18.0", default-features = false }
+
+# 发布产物瘦身：GPUI 全家桶 + Apple HIG 组件让代码段（.text）膨胀到 ~29MB，
+# 默认 profile 不做跨 crate 优化，v0.1 才 15MB、涨到 v0.3 的 ~38MB。
+# fat LTO + 单 codegen unit 做跨 crate 死代码消除，strip 去符号，panic=abort 去掉
+# 展开表与 landing pad（.xdata/.pdata）。实测能把 exe 压到 ~20MB 量级。
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
