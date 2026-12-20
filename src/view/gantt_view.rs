@@ -18,6 +18,7 @@ use super::widgets::{circle_checkbox, empty_state, hint_bar};
 use crate::deps::{link_bend_x, LinkPoint};
 use crate::gantt::{Bar, Timeline, Zoom, build_bars, drag_mode_at};
 use crate::{Nav, SmartList, TodoApp, truncate};
+use std::collections::HashMap;
 
 /// 左侧任务树列宽。日档推算时间轴宽度时共用同一个值。
 const TREE_WIDTH: f32 = crate::gantt::TREE_W;
@@ -52,6 +53,10 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             app.data.settings.bar_title_chars,
         );
     let bars = build_bars(&filtered, &timeline);
+    // 每帧先把 bars 收成 id→&Bar 的表，后续查表 O(1)。条形上百根时，
+    // 逐条 `bars.iter().find/any` 是 O(n²)，而拖动会每帧触发一次重渲染——
+    // 这是拖拽 CPU 峰值的主要来源之一，换成哈希表后每帧线性。
+    let bar_by_id: HashMap<u64, &Bar> = bars.iter().map(|b| (b.todo_id, b)).collect();
     let total_dated = filtered.iter().filter(|t| t.due_at.is_some()).count();
     let any_dated_at_all = app.data.todos.iter().filter(|t| t.due_at.is_some()).count();
     // 空态判定交给纯函数，视图只负责取文案
@@ -64,7 +69,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     // 参与甘特图的任务（与条形一一对应）
     let rows: Vec<_> = filtered
         .iter()
-        .filter(|t| bars.iter().any(|b| b.todo_id == t.id))
+        .filter(|t| bar_by_id.contains_key(&t.id))
         .collect();
 
     let total_w = timeline.total_width();
@@ -398,7 +403,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let mut body = div().relative().w(px(total_w)).flex().flex_col();
     for todo in &rows {
         let id = todo.id;
-        let bar = bars.iter().find(|b| b.todo_id == id).cloned();
+        let bar = bar_by_id.get(&id).copied();
 
         let mut row = div()
             .w(px(total_w))
@@ -415,7 +420,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .filter(|d| d.todo_id == b.todo_id)
                 .map(|d| (d.mode, d.delta_secs));
             row = row.child(bar_element(
-                &b,
+                b,
                 app.selected == Some(b.todo_id),
                 pal,
                 preview,
@@ -480,7 +485,9 @@ fn build_links(
 ) -> Vec<LinkPoint> {
     let row_of: std::collections::HashMap<u64, usize> =
         rows.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
-    let bar_of = |id: u64| bars.iter().find(|b| b.todo_id == id);
+    // 一次性建 id→&Bar 索引，bar_of 从 O(n) 线性查找变成 O(1) 查表。
+    let bar_index: HashMap<u64, &Bar> = bars.iter().map(|b| (b.todo_id, b)).collect();
+    let bar_of = |id: u64| bar_index.get(&id).copied();
     // 冲突判定复用已单测过的纯函数，不在视图里再写一遍时间比较
     let conflict_set: std::collections::HashSet<(u64, u64)> =
         crate::deps::conflicts(all).into_iter().collect();
@@ -566,12 +573,14 @@ fn body_overlay(
     let conflict = pal.danger;
     let links: std::rc::Rc<Vec<LinkPoint>> = std::rc::Rc::new(links.to_vec());
 
+    let bar_index: HashMap<u64, &Bar> = bars.iter().map(|b| (b.todo_id, b)).collect();
     let hits: std::rc::Rc<Vec<Hit>> = std::rc::Rc::new(
         rows.iter()
             .enumerate()
             .filter_map(|(i, t)| {
-                bars.iter()
-                    .find(|b| b.todo_id == t.id)
+                bar_index
+                    .get(&t.id)
+                    .copied()
                     .map(|b| (i, b.todo_id, b.completed, b.x, b.width))
             })
             .collect(),
