@@ -104,8 +104,9 @@ $env:CARGO_HOME = Join-Path $Tc 'cargo'
 # tail/grep fails with "command not found", which looks like a build error.
 $env:PATH = (Join-Path $Tc 'mingw-tools\mingw64\bin') + ';' + (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
-$env:CARGO_PROFILE_RELEASE_LTO = 'thin'
-$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '4'
+# 发布瘦身参数（fat LTO / codegen-units=1 / panic=abort / strip）统一写在 Cargo.toml 的
+# [profile.release] 里，这里**不再用 env 覆盖**——之前设的 LTO=thin、CODEGEN_UNITS=4 会盖掉
+# Cargo.toml 的 fat/1，把 exe 从 ~17MB 又涨回 ~38MB。要保持唯一真源，别在这里改这两个。
 $env:PATH = ($fxc | Split-Path -Parent) + ';' + $env:PATH
 
 # Pin the output directory. An inherited CARGO_TARGET_DIR silently sends the

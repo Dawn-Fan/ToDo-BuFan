@@ -29,7 +29,7 @@
   与 Win32 错误码写进 `%APPDATA%\todo-bufan\tray.log`，方便定位「关闭没进托盘」这类只在一台机器上出现的问题。
 
 **发布产物瘦身**：给 `Cargo.toml` 加了 `[profile.release]`（fat LTO + 单 codegen unit + strip +
-`panic=abort`），可执行文件从约 38MB 降到约 **17MB**（代码段 29MB→13MB），下载包约 7.1MB。
+`panic=abort`），可执行文件从约 38MB 降到约 **17MB**（代码段 29MB→13MB），下载包约 7MB。
 
 **工程侧**：新增 Windows 迁移指南与工具链打包脚本、甘特图滚动虚拟化设计文档，方便换机器
 和后续接手。

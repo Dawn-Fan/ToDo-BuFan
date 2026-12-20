@@ -92,3 +92,56 @@ git push origin main v0.3.0                                                     
    正文取模板、填 `{version}/{size_mb}/{sha256}`。
 6. `git push origin main vX.Y.Z`。
 7. 打开 release 页确认：名称正确、中文不乱码、资源大小对、SHA 对得上。
+
+## 8. 发布产物瘦身：为什么 exe 从 38MB 降到 17MB（以后发布都要这样）
+
+**症状**：v0.3 第一次出的标准 release exe 有 38MB，而 v0.1 才 15MB。用户会问“是不是没 strip”。
+
+**先排除 strip**：`objdump -h` 看段表——没有 `.symtab`/`.debug_*`，说明**已经 strip 了**。
+真正的大头是 **`.text`（代码段）= 29MB**。
+
+**根因**：默认的 `[profile.release]` 不做跨 crate 优化。GPUI + `gpui-apple-hig`（整套 HIG 控件）
++ 各视图的泛型单态化，让代码段随版本越堆越大；没有 LTO 时，跨 crate 的死代码、重复单态、
+未内联的调用全都留在二进制里。
+
+**解法（写进 `Cargo.toml` 的 `[profile.release]`，作为唯一真源）**：
+
+```toml
+[profile.release]
+opt-level = 3
+lto = "fat"          # 跨 crate 死代码消除 + 全局内联，.text 29MB→13MB，是最大的一刀
+codegen-units = 1    # 整程序优化，配合 fat LTO（比 thin 更小，代价是编译更慢）
+panic = "abort"      # 去掉展开表(.xdata/.pdata)与 landing pad，再省几 MB
+strip = true         # 去符号表
+```
+
+**实测**：exe 38.2MB → **17.0MB**（加图标后 17.4MB），下载 zip 14.7MB → **7.1MB**。
+构建约 8–10 分钟（fat LTO 链接慢，属正常）。
+
+**取舍**：`panic="abort"` 后，某个视图里一次 panic 会**直接终止进程**，而不是被 GPUI 的
+`catch_unwind` 兜住继续跑。对这种单机工具可以接受；若将来要做“崩溃自愈”，去掉 `panic="abort"`
+会涨回几 MB，届时在本文更新结论。
+
+**别再踩**：`scripts/release.ps1` 曾经用 `$env:CARGO_PROFILE_RELEASE_LTO='thin'` 和
+`CODEGEN_UNITS='4'` 覆盖 Cargo.toml，把 fat/1 压回 thin/4，exe 又涨回 ~38MB。现已删除这两个
+env 覆盖——**瘦身参数只在 `Cargo.toml` 配，脚本不再覆盖**。
+
+## 9. exe 品牌图标嵌入（任务栏 / 资源管理器 / Alt-Tab）
+
+**症状**：最小化到任务栏、资源管理器、Alt-Tab 里显示的是 Windows 默认图标，不是品牌图标。
+
+**根因**：GPUI 建窗口不设 `WM_SETICON`，Windows 于是回退用 exe 里的第一个 `RT_GROUP_ICON` 资源；
+而 exe 从来没嵌过图标——`assets/app.ico` 一直躺在仓库里，却没进资源段。
+
+**解法**：新增 `build.rs`，用 mingw 自带的 `windres` 把 `1 ICON "assets/app.ico"` 编成 COFF 目标
+文件，再经 `cargo:rustc-link-arg=<appicon.o>` 交给链接器，图标就进了 `.rsrc` 段。
+
+**依赖与降级**：构建机要有 `windres`（mingw 工具链自带，`release.ps1` 已把 mingw bin 加进 PATH）。
+可用 `WINDRES` 环境变量指定路径。**找不到 windres 时 build.rs 只打 `cargo:warning` 并跳过，不阻断构建**
+（产物照常，只是没品牌图标）——图标是锦上添花，不能因为它缺了就发不出包。
+
+**验证**：
+- `objdump -h todo-bufan.exe` 看 `.rsrc`：嵌入后约 **367KB**，未嵌约 2KB。
+- 或 PowerShell：`[System.Drawing.Icon]::ExtractAssociatedIcon(exe)` 返回 32×32 即已嵌入。
+
+**注意**：托盘图标是**另一套**（`tray.rs` 从 `assets/tray.ico` 造 HICON），与本节独立，别混淆。
