@@ -225,6 +225,9 @@ pub struct TodoApp {
     pub tray_ready: bool,
     /// 当前时间戳缓存，避免一次渲染内多次系统调用导致分组不一致。
     pub now: i64,
+    /// 任务栏按钮的图标与标题是否已设好。GPUI 无 Windows 图标接口，首帧起
+    /// 用裸 Win32 设一次；窗口尚未可见时会在后续帧重试，成功后置位不再执行。
+    pub taskbar_named: bool,
 }
 
 impl Focusable for TodoApp {
@@ -493,6 +496,7 @@ impl TodoApp {
             scrollbar_mode: init_scrollbar,
             close_mode: close_cell,
             tray_ready,
+            taskbar_named: false,
             pending_purge: None,
             pending_empty_trash: false,
             show_settings: args.settings,
@@ -2678,6 +2682,12 @@ impl Render for TodoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 输入组件没有变更回调，渲染时顺手把备注写回任务
         self.sync_notes(cx);
+        // 任务栏按钮的品牌图标 + 悬停标题。首帧窗口可能尚未可见，返回 false 时
+        // 下一帧再试，成功后置位不再执行。设图标/标题都是 OS 级操作，不回调 GPUI，
+        // 因此不需要 cx.notify。
+        if !self.taskbar_named && tray::set_taskbar_identity("Todo不烦") {
+            self.taskbar_named = true;
+        }
         // 日档要把 24 小时铺满，得先知道时间轴有多宽。布局是 flex，
         // 渲染前量不到，只能按已知列宽推算（见 gantt::timeline_avail_w）。
         let win_w = f32::from(window.viewport_size().width);

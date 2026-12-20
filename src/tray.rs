@@ -46,6 +46,10 @@ const WM_RBUTTONUP: UINT = 0x0205;
 const WM_CONTEXTMENU: UINT = 0x007B;
 const WM_COMMAND: UINT = 0x0111;
 const WM_CLOSE: UINT = 0x0010;
+// 给主窗口设任务栏按钮图标：向窗口发 WM_SETICON，wParam 选大/小图标槽。
+const WM_SETICON: UINT = 0x0080;
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
 
 const SW_HIDE: INT = 0;
 const SW_SHOW: INT = 5;
@@ -78,6 +82,11 @@ const IDM_QUIT: usize = 0x1002;
 /// 内嵌的托盘图标（32×32，方案 C 品牌蓝底白勾）。
 /// 用文件而不是 `IDI_APPLICATION`：通用齿轮图标会让托盘里看起来像个系统组件。
 static TRAY_ICO: &[u8] = include_bytes!("../assets/tray.ico");
+
+/// 内嵌的应用主图标（多尺寸 16/24/32/48/64/128/256，全 32bpp）。
+/// 用途与 `TRAY_ICO` 不同：这是**任务栏按钮**要用的品牌图标，托盘用 32 方图即可，
+/// 任务栏大小槽分别取 48 与 16，交给 `make_icon_at` 按目录项挑最合适的尺寸。
+static APP_ICO: &[u8] = include_bytes!("../assets/app.ico");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -209,6 +218,8 @@ extern "system" {
         cy: i32,
         flags: UINT,
     ) -> isize;
+    fn SendMessageW(wnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT;
+    fn SetWindowTextW(wnd: HWND, text: LPCWSTR) -> BOOL;
 }
 
 #[link(name = "shell32")]
@@ -272,6 +283,47 @@ unsafe fn make_icon() -> HICON {
     let bits = TRAY_ICO.as_ptr().add(off);
     // 0x00030000 = 版本 3，是 API 要求的固定值
     CreateIconFromResourceEx(bits, size as DWORD, TRUE, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR)
+}
+
+/// 从内嵌多尺寸 .ico 里挑一个最接近 `want` 的不大于它的位图，造 HICON。
+///
+/// 与 `make_icon`（只吃第一张、写死 32）不同：任务栏大小槽想要各自的尺寸，
+/// 拿错尺寸会被系统拉伸发虚。目录项 bWidth==0 表示 256。若没有 `<= want` 的，
+/// 退回第一张（最小的），至少不会返回 0。
+unsafe fn make_icon_at(bytes: &[u8], want: i32) -> HICON {
+    if bytes.len() < 22 {
+        return 0;
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    if count < 1 {
+        return 0;
+    }
+    let mut pick = 0usize;
+    let mut best_w = -1i32;
+    for i in 0..count {
+        let base = 6 + 16 * i;
+        if base + 16 > bytes.len() {
+            break;
+        }
+        let bw = bytes[base] as i32;
+        let bw = if bw == 0 { 256 } else { bw };
+        if bw <= want && bw > best_w {
+            best_w = bw;
+            pick = i;
+        }
+    }
+    let base = 6 + 16 * pick;
+    let size =
+        u32::from_le_bytes([bytes[base + 8], bytes[base + 9], bytes[base + 10], bytes[base + 11]])
+            as usize;
+    let off =
+        u32::from_le_bytes([bytes[base + 12], bytes[base + 13], bytes[base + 14], bytes[base + 15]])
+            as usize;
+    if off == 0 || size == 0 || off + size > bytes.len() {
+        return 0;
+    }
+    let bits = bytes.as_ptr().add(off);
+    CreateIconFromResourceEx(bits, size as DWORD, TRUE, 0x0003_0000, want, want, LR_DEFAULTCOLOR)
 }
 
 /// 找到本进程自己的主窗口。
@@ -573,6 +625,36 @@ pub fn remove() {
         let mut d = NotifyIconDataW::blank(wnd, icon);
         d.flags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         Shell_NotifyIconW(NIM_DELETE, &d);
+    }
+}
+
+/// 给主窗口的任务栏按钮挂上品牌图标并写入标题文案。
+///
+/// GPUI 0.3.9 在 Windows 上没有窗口图标接口（`WindowOptions.icon` 注明「X11 only」），
+/// 且它的窗口类用 `IDI_APPLICATION` 兜底，于是任务栏按钮显示的是系统通用图标；
+/// 自绘标题栏（`appears_transparent`）不带 `WS_CAPTION`，任务栏悬停说明也可能落空。
+/// 这里和托盘一样走裸 Win32：对主窗口句柄下 `WM_SETICON`（大 + 小槽）与 `SetWindowTextW`。
+///
+/// 返回是否**至少成功设了图标**。窗口尚未可见时 `main_window()` 返回 0，调用方应择机重试。
+/// 刻意不 `DestroyIcon`——任务栏按钮要在整个进程生命周期里持有这两个 HICON。
+pub fn set_taskbar_identity(title: &str) -> bool {
+    unsafe {
+        let w = main_window();
+        if w == 0 {
+            return false;
+        }
+        let big = make_icon_at(APP_ICO, 48);
+        let small = make_icon_at(APP_ICO, 16);
+        if big != 0 {
+            SendMessageW(w, WM_SETICON, ICON_BIG, big as LPARAM);
+        }
+        if small != 0 {
+            SendMessageW(w, WM_SETICON, ICON_SMALL, small as LPARAM);
+        }
+        // 标题无论图标成没成都要设：这是任务栏悬停文案，独立于图标。
+        let t = wide(title);
+        SetWindowTextW(w, t.as_ptr());
+        big != 0 || small != 0
     }
 }
 
