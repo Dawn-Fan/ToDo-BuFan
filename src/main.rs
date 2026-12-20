@@ -183,6 +183,9 @@ pub struct TodoApp {
     pub gantt_preview: Rc<RefCell<Option<drag_overlay::GanttPreview>>>,
     /// 预览 overlay 的弱引用，避免 TodoApp ↔ overlay 形成强引用环。
     pub gantt_overlay: Option<WeakEntity<drag_overlay::GanttDragOverlay>>,
+    /// 甘特图左右两列的纵向滚动句柄：任务树与条形列各一个 uniform_list
+    /// 共享它，保证两列同步滚动、且滚动只惰性合成可见行而不是重建整树。
+    pub gantt_scroll: UniformListScrollHandle,
     /// 刚提交过拖拽的条形 id，用于吃掉拖拽收尾时补发的那次 click。
     pub gantt_drag_moved: Option<u64>,
     /// 甘特图「跳到指定日期」输入框
@@ -511,6 +514,7 @@ impl TodoApp {
             gantt_drag: None,
             gantt_preview,
             gantt_overlay: None,
+            gantt_scroll: UniformListScrollHandle::new(),
             gantt_drag_moved: None,
             gantt_jump_input,
             sidebar_collapsed: false,

@@ -78,6 +78,30 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let links = build_links(&rows, &bars, &app.data.todos);
     let hidden_links = count_hidden_links(&rows, &app.data.todos);
 
+    // ── 虚拟列表所需的拥有化数据 ─────────────────────────────
+    // `rows` 是 `filtered`（Vec<&Todo>）里的借用，不能进 uniform_list 的 'static
+    // 闭包；这里克隆成两份对齐的只读数据，随 render 重建（render 在滚动时不再触发，
+    // 所以这份 O(n) 克隆只发生在真实状态变化时，不在滚动热路径上）。
+    let entity = cx.entity();
+    let handle = app.gantt_scroll.clone();
+    let pal_owned = *pal;
+    let tree_cells: std::rc::Rc<Vec<TreeCell>> = std::rc::Rc::new(
+        rows.iter()
+            .map(|t| TreeCell {
+                id: t.id,
+                title: t.title.clone(),
+                completed: t.completed,
+                progress: t.progress(),
+                selected: app.selected == Some(t.id),
+            })
+            .collect(),
+    );
+    let bar_list: std::rc::Rc<Vec<Bar>> = std::rc::Rc::new(
+        rows.iter()
+            .map(|t| bar_by_id.get(&t.id).copied().cloned().unwrap())
+            .collect(),
+    );
+
     // ── 顶部工具栏 ──
     let toolbar = div()
         .h(px(56.0))
@@ -217,7 +241,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .into_any_element();
     }
 
-    // ── 左侧任务树 ──
+    // ── 左侧任务树（表头固定 + 虚拟列表）──
     let tree = div()
         .w(px(TREE_WIDTH))
         .flex_none()
@@ -242,62 +266,24 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                         .child("任务"),
                 ),
         )
-        .children(rows.iter().map(|todo| {
-            let id = todo.id;
-            let selected = app.selected == Some(id);
-            let done = todo.completed;
-            let title = todo.title.clone();
-            let progress = todo.progress();
-            div()
-                .id(("tree_row", id))
-                .w_full()
-                .h(px(ROW_HEIGHT))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(12.0))
-                .border_b_1()
-                .border_color(pal.grid)
-                .bg(if selected {
-                    pal.selected
-                } else {
-                    rgba(0x00000000).into()
+        .child({
+            let cells = tree_cells.clone();
+            let e = entity.clone();
+            uniform_list("gantt_tree", cells.len(), move |range, _window, cx| {
+                e.update(cx, |_, cx| {
+                    let cells = cells.clone();
+                    let mut out = Vec::with_capacity(range.len());
+                    for i in range {
+                        out.push(tree_cell_element(&cells[i], pal_owned, cx).into_any_element());
+                    }
+                    out
                 })
-                .hover(|s| s.bg(if selected { pal.selected } else { pal.hover }))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    // 走 focus_todo 而不是裸 select_todo：详情面板只在任务列表渲染，
-                    // 在甘特图里只选中会让界面毫无变化（看起来像点坏了）
-                    this.focus_todo(id, window, cx);
-                }))
-                .child(circle_checkbox(
-                    ("gantt_chk", id),
-                    done,
-                    pal.brand,
-                    pal,
-                    cx,
-                    move |this, _, cx| this.toggle_todo(id, cx),
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(13.0))
-                        .text_color(if done { pal.text_tertiary } else { pal.text })
-                        .when(done, |d| d.line_through())
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(truncate(&title, 22)),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(pal.text_tertiary)
-                        .child(format!("{progress}%")),
-                )
-        }));
+            })
+            .track_scroll(&handle)
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+        });
 
     // ── 表头：上层分组 + 下层刻度 ──
     let mut head = div()
@@ -399,37 +385,36 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         }
     }
 
-    // ── 条形区 ──
-    let mut body = div().relative().w(px(total_w)).flex().flex_col();
-    for todo in &rows {
-        let id = todo.id;
-        let bar = bar_by_id.get(&id).copied();
+    // ── 条形区（虚拟列表）──
+    let bars_list = {
+        let bars = bar_list.clone();
+        let e = entity.clone();
+        uniform_list("gantt_bars", bars.len(), move |range, _window, cx| {
+            e.update(cx, |this, cx| {
+                let bars = bars.clone();
+                let mut out = Vec::with_capacity(range.len());
+                for i in range {
+                    let b = &bars[i];
+                    let selected = this.selected == Some(b.todo_id);
+                    let dragging = this.gantt_drag.map(|d| d.todo_id) == Some(b.todo_id);
+                    out.push(
+                        bar_row_element(b, selected, dragging, pal_owned, title_chars, cx)
+                            .into_any_element(),
+                    );
+                }
+                out
+            })
+        })
+        .track_scroll(&handle)
+        .w_full()
+        .flex_1()
+        .min_h(px(0.0))
+        .with_decoration(LinksDecoration::new(links.clone(), pal_owned))
+    };
 
-        let mut row = div()
-            .w(px(total_w))
-            .h(px(ROW_HEIGHT))
-            .flex_none()
-            .relative()
-            .border_b_1()
-            .border_color(pal.grid);
-
-        if let Some(b) = bar {
-            // 拖拽期间隐藏原条：独立 overlay 会画实时预览，主视图缓存不动。
-            if app.gantt_drag.map(|d| d.todo_id) != Some(b.todo_id) {
-                row = row.child(bar_element(
-                    b,
-                    app.selected == Some(b.todo_id),
-                    pal,
-                    title_chars,
-                    cx,
-                ));
-            }
-        }
-        body = body.child(row);
-    }
-
-    // 单层背景 + 拖拽探针 + 依赖连线
-    let grid = body_overlay(&timeline, &rows, &bars, &links, pal, cx);
+    // 固定背景：周末底色 / 网格线 / 今天红线 + 拖拽探针。竖向不随内容滚，
+    // 只随右侧横向滚动；依赖连线由上面的 LinksDecoration 跟随内容滚动。
+    let grid = grid_background(&timeline, &rows, &bars, pal, &handle, cx);
 
     div()
         .flex_1()
@@ -443,25 +428,32 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             div()
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_y_scrollbar()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .child(tree)
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .child(tree)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h_full()
+                        .overflow_x_scrollbar()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_x_scrollbar()
+                                .w(px(total_w))
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .child(head)
                                 .child(
                                     div()
-                                        .w(px(total_w))
+                                        .flex_1()
+                                        .min_h(px(0.0))
                                         .flex()
                                         .flex_col()
-                                        .child(head)
-                                        .child(body.child(grid)),
+                                        .relative()
+                                        .child(grid)
+                                        .child(bars_list),
                                 ),
                         ),
                 ),
@@ -492,6 +484,16 @@ struct DragStart {
     height: f32,
     progress: u8,
     color: Hsla,
+}
+
+/// 左侧任务树一行所需的拥有化数据（`filtered` 是借用，不能进 'static 闭包）。
+#[derive(Clone)]
+struct TreeCell {
+    id: u64,
+    title: String,
+    completed: bool,
+    progress: u8,
+    selected: bool,
 }
 
 /// 计算可见的依赖连线。只画两端都在当前行集合里的，否则线会指向空白处。
@@ -538,10 +540,12 @@ fn count_hidden_links(rows: &[&&crate::model::Todo], all: &[crate::model::Todo])
 
 /// 把窗口坐标换算成条形区内容坐标，判断落在哪根条形的哪个部位。
 ///
-/// `ox` / `oy` 是条形区在窗口里的实际原点，滚动后依然正确。
+/// `ox` / `oy` 是条形区在窗口里的实际原点（已扣除横向滚动）；`scroll_top` 是
+/// 纵向已滚动的像素（正数），滚动后据此把视口 y 换算回内容行号。
 fn hit_test(
     ox: f32,
     oy: f32,
+    scroll_top: f32,
     hits: &[Hit],
     pos: gpui_kit::Point<Pixels>,
 ) -> Option<DragStart> {
@@ -550,7 +554,7 @@ fn hit_test(
     if x < 0.0 || y < 0.0 {
         return None;
     }
-    let row = (y / ROW_HEIGHT).floor() as usize;
+    let row = ((y + scroll_top) / ROW_HEIGHT).floor() as usize;
     let hit = hits.iter().find(|h| h.row == row)?;
     if hit.completed {
         return None;
@@ -560,42 +564,37 @@ fn hit_test(
         id: hit.id,
         mode,
         x: ox + hit.x,
-        y: oy + row as f32 * ROW_HEIGHT + 7.0,
+        y: oy + (row as f32 * ROW_HEIGHT - scroll_top) + 7.0,
         width: hit.width,
         height: ROW_HEIGHT - 14.0,
         progress: hit.progress,
         color: hit.color,
     })
 }
-/// 一层画布：画背景元素，同时充当拖拽探针。
+/// 固定背景画布：画周末底色 / 网格线 / 今天红线，并充当拖拽探针。
 ///
-/// `window.on_mouse_event` 只能在元素 paint 阶段调用，所以借画布的 paint 闭包注册。
-fn body_overlay(
+/// 竖向不随内容滚动（这些是竖向条纹，只需铺满视口），只随右侧横向滚动。
+/// 依赖连线由 `LinksDecoration` 跟随虚拟列表内容滚动。`window.on_mouse_event`
+/// 只能在元素 paint 阶段调用，所以借画布的 paint 闭包注册。
+fn grid_background(
     timeline: &Timeline,
     rows: &[&&crate::model::Todo],
     bars: &[Bar],
-    links: &[LinkPoint],
     pal: &Palette,
+    handle: &UniformListScrollHandle,
     cx: &mut Context<TodoApp>,
 ) -> impl IntoElement {
-    let h = rows.len() as f32 * ROW_HEIGHT;
-    let w = timeline.total_width();
     let bands: Vec<(f32, f32)> = timeline
         .bottom
         .iter()
         .filter(|t| t.is_weekend)
         .map(|t| (t.x, t.width))
         .collect();
-    // 分隔线一律按下层刻度画：日档得到 24 条小时线，周 / 月档得到逐日线
     let lines: Vec<f32> = timeline.bottom.iter().skip(1).map(|t| t.x).collect();
     let today_x = timeline.today_x;
     let weekend = pal.weekend;
     let grid = pal.grid;
     let danger = pal.danger;
-    // 依赖连线：正常用次要文字色，时间冲突用警示色（只提示，不自动改时间）
-    let normal = pal.text_tertiary;
-    let conflict = pal.danger;
-    let links: std::rc::Rc<Vec<LinkPoint>> = std::rc::Rc::new(links.to_vec());
 
     let bar_index: HashMap<u64, &Bar> = bars.iter().map(|b| (b.todo_id, b)).collect();
     let hits: std::rc::Rc<Vec<Hit>> = std::rc::Rc::new(
@@ -625,19 +624,21 @@ fn body_overlay(
     let entity = cx.entity().clone();
     let zoom = timeline.zoom;
     let pxd = timeline.px_per_day;
+    let scroll_handle = handle.clone();
 
     canvas(
         move |_, _, _| (),
         move |bounds, _, window, _cx| {
             let ox = bounds.origin.x;
             let oy = bounds.origin.y;
+            let h = bounds.size.height;
 
             for (x, bw) in &bands {
                 let mut p = PathBuilder::fill();
                 p.move_to(point(ox + px(*x), oy));
                 p.line_to(point(ox + px(*x + *bw), oy));
-                p.line_to(point(ox + px(*x + *bw), oy + px(h)));
-                p.line_to(point(ox + px(*x), oy + px(h)));
+                p.line_to(point(ox + px(*x + *bw), oy + h));
+                p.line_to(point(ox + px(*x), oy + h));
                 if let Ok(path) = p.build() {
                     window.paint_path(path, weekend);
                 }
@@ -645,7 +646,7 @@ fn body_overlay(
             for x in &lines {
                 let mut p = PathBuilder::stroke(px(1.0));
                 p.move_to(point(ox + px(*x), oy));
-                p.line_to(point(ox + px(*x), oy + px(h)));
+                p.line_to(point(ox + px(*x), oy + h));
                 if let Ok(path) = p.build() {
                     window.paint_path(path, grid);
                 }
@@ -653,30 +654,9 @@ fn body_overlay(
             if let Some(x) = today_x {
                 let mut p = PathBuilder::stroke(px(2.0));
                 p.move_to(point(ox + px(x), oy));
-                p.line_to(point(ox + px(x), oy + px(h)));
+                p.line_to(point(ox + px(x), oy + h));
                 if let Ok(path) = p.build() {
                     window.paint_path(path, danger);
-                }
-            }
-
-            // 依赖连线：正交折线 + 箭头；时间冲突的用警示色
-            for l in links.iter() {
-                let bend = link_bend_x(l.from_x, l.to_x, 12.0);
-                let color = if l.conflict { conflict } else { normal };
-                let mut p = PathBuilder::stroke(px(1.4));
-                p.move_to(point(ox + px(l.from_x), oy + px(l.from_y)));
-                p.line_to(point(ox + px(bend), oy + px(l.from_y)));
-                p.line_to(point(ox + px(bend), oy + px(l.to_y)));
-                p.line_to(point(ox + px(l.to_x - 6.0), oy + px(l.to_y)));
-                if let Ok(path) = p.build() {
-                    window.paint_path(path, color);
-                }
-                let mut a = PathBuilder::fill();
-                a.move_to(point(ox + px(l.to_x), oy + px(l.to_y)));
-                a.line_to(point(ox + px(l.to_x - 7.0), oy + px(l.to_y - 4.0)));
-                a.line_to(point(ox + px(l.to_x - 7.0), oy + px(l.to_y + 4.0)));
-                if let Ok(path) = a.build() {
-                    window.paint_path(path, color);
                 }
             }
 
@@ -685,8 +665,10 @@ fn body_overlay(
 
             let e = entity.clone();
             let hits = std::rc::Rc::clone(&hits);
+            let sh = scroll_handle.clone();
             window.on_mouse_event(move |ev: &MouseDownEvent, _phase, _w, cx| {
-                let Some(start) = hit_test(ox_f, oy_f, &hits, ev.position) else {
+                let scroll_top = -f32::from(sh.0.borrow().base_handle.offset().y);
+                let Some(start) = hit_test(ox_f, oy_f, scroll_top, &hits, ev.position) else {
                     return;
                 };
                 e.update(cx, |this, cx| {
@@ -723,11 +705,7 @@ fn body_overlay(
         },
     )
     .absolute()
-    .left(px(0.0))
-    .top(px(0.0))
-    .w(px(w))
-    .h(px(h))
-    .flex_none()
+    .inset_0()
 }
 
 /// 单根条形：轨道用主色浅色版，进度用主色实心，标题放在条形右侧外部。
@@ -818,6 +796,147 @@ fn bar_element(
                         .child(truncate(&b.title, title_chars)),
                 ),
         )
+}
+
+/// 左侧任务树里的一行（复选框 + 标题 + 进度）。
+fn tree_cell_element(cell: &TreeCell, pal: Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
+    let id = cell.id;
+    let done = cell.completed;
+    let title = cell.title.clone();
+    let progress = cell.progress;
+    let selected = cell.selected;
+    div()
+        .id(("tree_row", id))
+        .w_full()
+        .h(px(ROW_HEIGHT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .border_b_1()
+        .border_color(pal.grid)
+        .bg(if selected {
+            pal.selected
+        } else {
+            rgba(0x00000000).into()
+        })
+        .hover(|s| s.bg(if selected { pal.selected } else { pal.hover }))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.focus_todo(id, window, cx);
+        }))
+        .child(circle_checkbox(
+            ("gantt_chk", id),
+            done,
+            pal.brand,
+            &pal,
+            cx,
+            move |this, _, cx| this.toggle_todo(id, cx),
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .text_color(if done { pal.text_tertiary } else { pal.text })
+                .when(done, |d| d.line_through())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(truncate(&title, 22)),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(pal.text_tertiary)
+                .child(format!("{progress}%")),
+        )
+}
+
+/// 条形区里的一行：拖拽期间隐藏原条（预览由独立 overlay 画）。
+fn bar_row_element(
+    bar: &Bar,
+    selected: bool,
+    dragging: bool,
+    pal: Palette,
+    title_chars: usize,
+    cx: &mut Context<TodoApp>,
+) -> impl IntoElement {
+    let mut row = div()
+        .w_full()
+        .h(px(ROW_HEIGHT))
+        .flex_none()
+        .relative()
+        .border_b_1()
+        .border_color(pal.grid);
+    if !dragging {
+        row = row.child(bar_element(bar, selected, &pal, title_chars, cx));
+    }
+    row
+}
+
+/// 依赖连线的虚拟列表装饰：随内容一起纵向滚动，不会像固定背景那样错位。
+struct LinksDecoration {
+    links: std::rc::Rc<Vec<LinkPoint>>,
+    normal: Hsla,
+    conflict: Hsla,
+}
+
+impl LinksDecoration {
+    fn new(links: Vec<LinkPoint>, pal: Palette) -> Self {
+        Self {
+            links: std::rc::Rc::new(links),
+            normal: pal.text_tertiary,
+            conflict: pal.danger,
+        }
+    }
+}
+
+impl UniformListDecoration for LinksDecoration {
+    fn compute(
+        &self,
+        _visible_range: std::ops::Range<usize>,
+        _bounds: Bounds<Pixels>,
+        _scroll_offset: Point<Pixels>,
+        _item_height: Pixels,
+        _item_count: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> AnyElement {
+        let links = self.links.clone();
+        let normal = self.normal;
+        let conflict = self.conflict;
+        canvas(
+            move |_, _, _| (),
+            move |bounds, _, window, _| {
+                let ox = bounds.origin.x;
+                let oy = bounds.origin.y;
+                for l in links.iter() {
+                    let bend = link_bend_x(l.from_x, l.to_x, 12.0);
+                    let color = if l.conflict { conflict } else { normal };
+                    let mut p = PathBuilder::stroke(px(1.4));
+                    p.move_to(point(ox + px(l.from_x), oy + px(l.from_y)));
+                    p.line_to(point(ox + px(bend), oy + px(l.from_y)));
+                    p.line_to(point(ox + px(bend), oy + px(l.to_y)));
+                    p.line_to(point(ox + px(l.to_x - 6.0), oy + px(l.to_y)));
+                    if let Ok(path) = p.build() {
+                        window.paint_path(path, color);
+                    }
+                    let mut a = PathBuilder::fill();
+                    a.move_to(point(ox + px(l.to_x), oy + px(l.to_y)));
+                    a.line_to(point(ox + px(l.to_x - 7.0), oy + px(l.to_y - 4.0)));
+                    a.line_to(point(ox + px(l.to_x - 7.0), oy + px(l.to_y + 4.0)));
+                    if let Ok(path) = a.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
 }
 
 /// 筛选行上的一个小开关。
