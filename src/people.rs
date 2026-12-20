@@ -175,12 +175,6 @@ impl Person {
     }
 }
 
-/// 姓名是否与该人的档案对得上。联动只做名字匹配，不做账号体系。
-pub fn matches_owner(person: &Person, owner: &str) -> bool {
-    let o = owner.trim();
-    !o.is_empty() && person.name.trim() == o
-}
-
 /// 脱敏显示。
 ///
 /// 身份证保留前 4 后 4，方便辨认是哪一位；**密码一律定长掩码**，
@@ -385,15 +379,6 @@ mod tests {
         let mut p = Person::new(1, "张三");
         p.set(K_PHONE, "  13800002210  ");
         assert_eq!(p.phone, "13800002210");
-    }
-
-    #[test]
-    fn owner_matching_is_by_trimmed_name_only() {
-        let p = Person::new(1, "张三".into());
-        assert!(matches_owner(&p, "张三"));
-        assert!(matches_owner(&p, "  张三 "));
-        assert!(!matches_owner(&p, ""), "空负责人是「我自己」，不该匹配到任何档案");
-        assert!(!matches_owner(&p, "李四"));
     }
 
     #[test]
