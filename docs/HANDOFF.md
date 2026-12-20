@@ -159,6 +159,7 @@ exe 新于最新源文件、PE 头确认 x64、版本号取自 `Cargo.toml`。
 | `docs/REQUIREMENTS.md` | 需求编号的唯一来源（CAP / SET / TRASH / HAND / GANTT / NAV / BUG-xx） |
 | `docs/IMPLEMENTATION-NOTES.md` | **最有价值的一份**。§4.x 每条都是一个真实踩坑 + 固化规则 |
 | `docs/WINDOWS-SDK-RELEASE-BUILD.md` | 标准 release 与变通构建的区别、fxc 的三条查找通道 |
+| `docs/MIGRATION.md` | 搬机器 / 搬虚拟机：三种目的、四层记忆、GPU 风险、迁移包再生成 |
 | `docs/PLAN-*.md` | 各轮需求的设计与取舍，含「明确不做的」 |
 | `CONTRIBUTING.md` | 提交规范 + 测试规范 |
 | `docs/START-HERE.txt` / `docs/RELEASE-NOTES.md` | 发版文案模板，脚本会读它们，别硬编码在代码里 |
