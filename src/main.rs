@@ -14,6 +14,7 @@
 mod autostart;
 mod cli;
 mod deps;
+mod drag_overlay;
 mod files;
 mod gantt;
 mod hand;
@@ -26,6 +27,7 @@ mod tray;
 mod view;
 mod views;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration as StdDuration;
@@ -177,6 +179,10 @@ pub struct TodoApp {
     pub gantt_avail_w: f32,
     /// 甘特图进行中的拖拽；None 表示没在拖
     pub gantt_drag: Option<GanttDrag>,
+    /// 拖拽预览的共享状态：overlay 每帧读它，主视图不需要重建。
+    pub gantt_preview: Rc<RefCell<Option<drag_overlay::GanttPreview>>>,
+    /// 预览 overlay 的弱引用，避免 TodoApp ↔ overlay 形成强引用环。
+    pub gantt_overlay: Option<WeakEntity<drag_overlay::GanttDragOverlay>>,
     /// 刚提交过拖拽的条形 id，用于吃掉拖拽收尾时补发的那次 click。
     pub gantt_drag_moved: Option<u64>,
     /// 甘特图「跳到指定日期」输入框
@@ -225,6 +231,26 @@ pub struct TodoApp {
     pub tray_ready: bool,
     /// 当前时间戳缓存，避免一次渲染内多次系统调用导致分组不一致。
     pub now: i64,
+}
+
+/// 窗口根视图：主界面缓存复用，拖拽 overlay 独立刷新。
+///
+/// GPUI 0.3.9 的 root 每次 draw 都会重新执行 render；把重型 TodoApp 放到
+/// `Entity::cached` 后，overlay 的 notify 只会让这层轻量 root 重建，TodoApp
+/// 的整棵元素树会复用旧 paint/layout，直到拖拽结束提交时再失效一次。
+struct AppRoot {
+    app: Entity<TodoApp>,
+    overlay: Entity<drag_overlay::GanttDragOverlay>,
+}
+
+impl Render for AppRoot {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .size_full()
+            .child(self.app.clone().cached(StyleRefinement::default().size_full()))
+            .child(self.overlay.clone())
+    }
 }
 
 impl Focusable for TodoApp {
@@ -278,6 +304,7 @@ fn view_from_setting(v: u8) -> Option<ViewMode> {
 impl TodoApp {
     fn new(window: &mut Window, cx: &mut Context<Self>, args: &LaunchArgs) -> Self {
         let mut data = load_data();
+        let gantt_preview = Rc::new(RefCell::new(None));
         // 自启动的真实状态在注册表里，不在我们存的那个布尔里。
         // 用户可能手动删了 Run 键、换了 exe 位置、或上次写入被拦。
         // 不回读的话界面会长期显示「已开启」而实际不会自启。
@@ -482,6 +509,8 @@ impl TodoApp {
             // 首帧的占位值，真正的宽度在 render 里按窗口实测刷新
             gantt_avail_w: gantt::Zoom::DAY_MIN_WIDTH,
             gantt_drag: None,
+            gantt_preview,
+            gantt_overlay: None,
             gantt_drag_moved: None,
             gantt_jump_input,
             sidebar_collapsed: false,
@@ -2905,6 +2934,9 @@ fn main() {
             };
             open_window(options, cx, |window, cx| {
                 let view = cx.new(|cx| TodoApp::new(window, cx, &args));
+                let preview = view.read(cx).gantt_preview.clone();
+                let overlay = cx.new(|_| drag_overlay::GanttDragOverlay::new(view.clone(), preview));
+                view.update(cx, |this, _| this.gantt_overlay = Some(overlay.downgrade()));
                 // 主题刚应用完就把滚动条模式盖上去，否则月档的横向滚动条
                 // 在默认的 Scrolling 模式下不滚就看不见（见 apply_scrollbar_mode）
                 view.update(cx, |this, cx| this.apply_scrollbar_mode(cx));
@@ -2936,7 +2968,7 @@ fn main() {
                         }
                     })
                     .detach();
-                view
+                cx.new(|_| AppRoot { app: view, overlay })
             })
             .expect("无法创建窗口");
             cx.activate(true);

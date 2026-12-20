@@ -414,21 +414,16 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .border_color(pal.grid);
 
         if let Some(b) = bar {
-            // 正在拖的那根条形叠加预览位移
-            let preview = app
-                .gantt_drag
-                .filter(|d| d.todo_id == b.todo_id)
-                .map(|d| (d.mode, d.delta_secs));
-            row = row.child(bar_element(
-                b,
-                app.selected == Some(b.todo_id),
-                pal,
-                preview,
-                zoom,
-                timeline.px_per_day,
-                title_chars,
-                cx,
-            ));
+            // 拖拽期间隐藏原条：独立 overlay 会画实时预览，主视图缓存不动。
+            if app.gantt_drag.map(|d| d.todo_id) != Some(b.todo_id) {
+                row = row.child(bar_element(
+                    b,
+                    app.selected == Some(b.todo_id),
+                    pal,
+                    title_chars,
+                    cx,
+                ));
+            }
         }
         body = body.child(row);
     }
@@ -474,8 +469,30 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .into_any_element()
 }
 
-/// 一行的命中信息：行号、任务 ID、是否已完成、条形左边界与宽度。
-type Hit = (usize, u64, bool, f32, f32);
+/// 一行的命中信息：行号、任务 ID、是否已完成、条形几何与外观。
+#[derive(Clone, Copy)]
+struct Hit {
+    row: usize,
+    id: u64,
+    completed: bool,
+    x: f32,
+    width: f32,
+    progress: u8,
+    color: Hsla,
+}
+
+/// 一次有效起拖的几何信息（窗口客户区坐标），交给独立 preview overlay。
+#[derive(Clone, Copy)]
+struct DragStart {
+    id: u64,
+    mode: crate::gantt::DragMode,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    progress: u8,
+    color: Hsla,
+}
 
 /// 计算可见的依赖连线。只画两端都在当前行集合里的，否则线会指向空白处。
 fn build_links(
@@ -527,21 +544,28 @@ fn hit_test(
     oy: f32,
     hits: &[Hit],
     pos: gpui_kit::Point<Pixels>,
-) -> Option<(u64, crate::gantt::DragMode)> {
+) -> Option<DragStart> {
     let x = f32::from(pos.x) - ox;
     let y = f32::from(pos.y) - oy;
     if x < 0.0 || y < 0.0 {
         return None;
     }
     let row = (y / ROW_HEIGHT).floor() as usize;
-    let (id, completed, bx, bw) = hits
-        .iter()
-        .find(|(r, ..)| *r == row)
-        .map(|(_, id, c, l, w)| (*id, *c, *l, *w))?;
-    if completed {
+    let hit = hits.iter().find(|h| h.row == row)?;
+    if hit.completed {
         return None;
     }
-    drag_mode_at(x, bx, bw).map(|m| (id, m))
+    let mode = drag_mode_at(x, hit.x, hit.width)?;
+    Some(DragStart {
+        id: hit.id,
+        mode,
+        x: ox + hit.x,
+        y: oy + row as f32 * ROW_HEIGHT + 7.0,
+        width: hit.width,
+        height: ROW_HEIGHT - 14.0,
+        progress: hit.progress,
+        color: hit.color,
+    })
 }
 /// 一层画布：画背景元素，同时充当拖拽探针。
 ///
@@ -578,10 +602,23 @@ fn body_overlay(
         rows.iter()
             .enumerate()
             .filter_map(|(i, t)| {
-                bar_index
-                    .get(&t.id)
-                    .copied()
-                    .map(|b| (i, b.todo_id, b.completed, b.x, b.width))
+                let b = bar_index.get(&t.id).copied()?;
+                let color = if b.completed {
+                    pal.text_quaternary
+                } else if b.overdue {
+                    pal.danger
+                } else {
+                    rgb(crate::priority_color(b.priority)).into()
+                };
+                Some(Hit {
+                    row: i,
+                    id: b.todo_id,
+                    completed: b.completed,
+                    x: b.x,
+                    width: b.width,
+                    progress: b.progress,
+                    color,
+                })
             })
             .collect(),
     );
@@ -649,41 +686,39 @@ fn body_overlay(
             let e = entity.clone();
             let hits = std::rc::Rc::clone(&hits);
             window.on_mouse_event(move |ev: &MouseDownEvent, _phase, _w, cx| {
-                if let Some((id, mode)) = hit_test(ox_f, oy_f, &hits, ev.position) {
-                    e.update(cx, |this, cx| {
-                        this.gantt_drag = Some(crate::GanttDrag {
-                            todo_id: id,
-                            mode,
-                            grab_x: f32::from(ev.position.x),
-                            delta_secs: 0,
-                        });
-                        cx.notify();
-                    });
-                }
-            });
-
-            let e = entity.clone();
-            window.on_mouse_event(move |ev: &MouseMoveEvent, _phase, _w, cx| {
-                if ev.pressed_button.is_none() {
+                let Some(start) = hit_test(ox_f, oy_f, &hits, ev.position) else {
                     return;
-                }
-                let x = f32::from(ev.position.x);
+                };
                 e.update(cx, |this, cx| {
-                    let Some(drag) = this.gantt_drag.as_mut() else {
+                    if this.gantt_drag.is_some() {
                         return;
-                    };
-                    let secs = crate::gantt::drag_delta_secs(x - drag.grab_x, zoom, pxd);
-                    if secs != drag.delta_secs {
-                        drag.delta_secs = secs;
-                        cx.notify();
+                    }
+                    this.gantt_drag = Some(crate::GanttDrag {
+                        todo_id: start.id,
+                        mode: start.mode,
+                        grab_x: f32::from(ev.position.x),
+                        delta_secs: 0,
+                    });
+                    *this.gantt_preview.borrow_mut() = Some(crate::drag_overlay::GanttPreview {
+                        todo_id: start.id,
+                        mode: start.mode,
+                        grab_x: f32::from(ev.position.x),
+                        delta_secs: 0,
+                        x: start.x,
+                        y: start.y,
+                        width: start.width,
+                        height: start.height,
+                        progress: start.progress,
+                        color: start.color,
+                        zoom,
+                        px_per_day: pxd,
+                    });
+                    // 按下时只重建一次：隐藏原条。之后移动由 overlay 独自刷新。
+                    cx.notify();
+                    if let Some(overlay) = this.gantt_overlay.as_ref().and_then(|w| w.upgrade()) {
+                        overlay.update(cx, |_, cx| cx.notify());
                     }
                 });
-            });
-
-            window.on_mouse_event(move |_ev: &MouseUpEvent, _phase, _w, cx| {
-                if entity.read(cx).gantt_drag.is_some() {
-                    entity.update(cx, |this, cx| this.commit_gantt_drag(cx));
-                }
             });
         },
     )
@@ -696,15 +731,11 @@ fn body_overlay(
 }
 
 /// 单根条形：轨道用主色浅色版，进度用主色实心，标题放在条形右侧外部。
-///
-/// `drag` 为进行中的预览位移（天），只影响渲染不落盘。
+/// 拖拽中的实时预览由独立 `drag_overlay` 绘制，这里只渲染静态条形。
 fn bar_element(
     b: &Bar,
     selected_bar: bool,
     pal: &Palette,
-    drag: Option<(crate::gantt::DragMode, i64)>,
-    zoom: Zoom,
-    px_per_day: f32,
     title_chars: usize,
     cx: &mut Context<TodoApp>,
 ) -> impl IntoElement {
@@ -718,23 +749,8 @@ fn bar_element(
     let track = Hsla { a: 0.22, ..base };
     let ratio = (b.progress.min(100) as f32) / 100.0;
     let id = b.todo_id;
-    let min_w = crate::gantt::min_bar_w(zoom, px_per_day);
-
-    // 预览位移：平移改左边界，拉伸改宽度，最小不少于一格
-    let mut x = b.x;
-    let mut w = b.width;
-    if let Some((mode, secs)) = drag {
-        let dx = crate::gantt::drag_preview_x(secs, zoom, px_per_day);
-        match mode {
-            crate::gantt::DragMode::Move => x += dx,
-            crate::gantt::DragMode::ResizeEnd => w = (w + dx).max(min_w),
-            crate::gantt::DragMode::ResizeStart => {
-                let nw = (w - dx).max(min_w);
-                x += w - nw;
-                w = nw;
-            }
-        }
-    }
+    let x = b.x;
+    let w = b.width;
     let label_x = x + w + 8.0;
 
     div()
