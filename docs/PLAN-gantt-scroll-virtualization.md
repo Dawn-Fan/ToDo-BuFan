@@ -46,8 +46,19 @@
 - 代码在 `perf/gantt-vlist` 分支，`main.rs` 新增 `gantt_scroll: UniformListScrollHandle`，
   `gantt_view.rs` 完成两列 `uniform_list` + 固定网格背景 + `LinksDecoration` + 滚动感知命中。
   `cargo build` 通过、`testkit` 357 全绿、渲染 + 滚动 + 滚动后拖拽均真机验证通过。
-- 建议后续补做（可选）：
-  1. **量化收益**：真机连续滚动采样 `todo-bufan` CPU，对照 canvas-drag 基线，确认下降幅度。
-  2. 确认合入前，用 100+ 行数据快速滚到底再回顶，检查首/尾行与表头对齐无跳动。
-  3. 合并到主开发线并推送。
+- 合入：`perf/gantt-vlist` 领先 `main` 4 个提交（O(n) 查表 → canvas 拖拽 → 本文档 → 虚拟化），
+  `main` 无分叉，合入为 **fast-forward**。
 - 遗留说明：本次为验证滚动+拖拽命中，对演示数据 `写测试用例`(id=22) 改了一天 due（可重新生成，未精确回滚；应用当前无撤销）。
+
+## 5. CPU 量化：自动化受阻，改用手动脚本
+
+- 尝试用自动化在沙箱内对比 baseline / vlist 的滚动 CPU，**两条路都被环境卡住**：
+  1. 合成滚轮（`mouse_event MOUSEEVENTF_WHEEL` / `PostMessage WM_MOUSEWHEEL`）会让前台 app 的
+     输入队列阻塞，采样脚本随之挂起；且被冻住的 app 持有 shell 的 stdout 管道，导致后续命令级联超时。
+  2. 真实滚轮（Computer Use）能正常滚动、app 不冻，但需要 app 跨多次工具调用保持存活，
+     与"脚本内必须杀进程否则管道不关"的约束冲突。
+- 结论：**沙箱内无法可靠地自动量化滚动 CPU**。功能层面已用真实滚轮验证（同步、跟手、不卡死）。
+- 交付：`outputs/gantt_cpu_probe.ps1` —— 真机手动采样脚本。对两个分支各跑一次、用真实滚轮匀速滚动，
+  比较 `cpu_per_sec`（越低越好）。预期 vlist 因每帧只合成可见行而显著低于 canvas-drag 基线。
+- 结构性依据：基线每次滚动 notify → 重建全部 ~100 行 + 表头 + 网格 canvas；vlist 每次滚动只重建
+  可见约 20 行的子项（`uniform_list` 惰性合成），渲染/布局工作量随可见行数而非总行数缩放。
