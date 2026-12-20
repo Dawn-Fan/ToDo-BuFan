@@ -250,17 +250,28 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// 从内嵌 .ico 造 HICON。
 ///
-/// ICO 文件头是 ICONDIR(6) + ICONDIRENTRY(16)，图像数据从第 22 字节开始，
-/// 正好是 `CreateIconFromResourceEx` 要的 BITMAPINFOHEADER + AND 掩码 + XOR 位图。
-/// 只支持单图 ICO —— 我们的资源就是单图，多图时取第一张的偏移更稳，但没必要。
+/// ICO 结构：ICONDIR(6) + 每张图一条 ICONDIRENTRY(16) + 各张图的位图数据。
+/// **第一张图的数据偏移不是固定 22**——单图 ICO 碰巧是 22（6+16），
+/// 多图 ICO 必须从目录项里读 `dwImageOffset`（字节 18~21）。
+/// 换成多尺寸 ICO 之后还按 22 硬算，`CreateIconFromResourceEx` 拿到的是
+/// 目录项而不是位图，返回 0，托盘就静默失灵 —— 测试先抓住了这一点。
 unsafe fn make_icon() -> HICON {
-    if TRAY_ICO.len() <= 22 {
+    if TRAY_ICO.len() < 22 {
         return 0;
     }
-    let bits = TRAY_ICO.as_ptr().add(22);
-    let len = (TRAY_ICO.len() - 22) as DWORD;
+    let count = u16::from_le_bytes([TRAY_ICO[4], TRAY_ICO[5]]) as usize;
+    if count < 1 {
+        return 0;
+    }
+    // 第一条目录项从字节 6 开始：dwBytesInRes 在 8..12，dwImageOffset 在 12..16
+    let size = u32::from_le_bytes([TRAY_ICO[14], TRAY_ICO[15], TRAY_ICO[16], TRAY_ICO[17]]) as usize;
+    let off = u32::from_le_bytes([TRAY_ICO[18], TRAY_ICO[19], TRAY_ICO[20], TRAY_ICO[21]]) as usize;
+    if off == 0 || size == 0 || off + size > TRAY_ICO.len() {
+        return 0;
+    }
+    let bits = TRAY_ICO.as_ptr().add(off);
     // 0x00030000 = 版本 3，是 API 要求的固定值
-    CreateIconFromResourceEx(bits, len, TRUE, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR)
+    CreateIconFromResourceEx(bits, size as DWORD, TRUE, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR)
 }
 
 /// 找到本进程自己的主窗口。
@@ -603,16 +614,42 @@ mod tests {
         assert_eq!(&TRAY_ICO[0..2], &[0, 0]);
         assert_eq!(TRAY_ICO[2], 1);
         assert_eq!(TRAY_ICO[3], 0);
-        let count = u16::from_le_bytes([TRAY_ICO[4], TRAY_ICO[5]]);
-        assert_eq!(count, 1, "本模块只取第一张图，多图 ICO 需要改偏移计算");
-        // 第一张图的偏移应正好是 22（ICONDIR 6 + ICONDIRENTRY 16）
-        let off = u32::from_le_bytes([
+        let count = u16::from_le_bytes([TRAY_ICO[4], TRAY_ICO[5]]) as usize;
+        assert!(count >= 1, "至少要有一张图");
+        assert!(count <= 16, "托盘用不到更多尺寸，多了说明生成脚本出了问题");
+
+        // 逐条校验目录项：偏移不重叠、不越界。
+        // make_icon() 用第一条的 dwImageOffset 取位图，这条错了托盘会静默失灵。
+        let mut prev_end = 6 + 16 * count;
+        for i in 0..count {
+            let base = 6 + 16 * i;
+            let size = u32::from_le_bytes([
+                TRAY_ICO[base + 8],
+                TRAY_ICO[base + 9],
+                TRAY_ICO[base + 10],
+                TRAY_ICO[base + 11],
+            ]) as usize;
+            let off = u32::from_le_bytes([
+                TRAY_ICO[base + 12],
+                TRAY_ICO[base + 13],
+                TRAY_ICO[base + 14],
+                TRAY_ICO[base + 15],
+            ]) as usize;
+            assert!(off >= prev_end, "第 {i} 张图的偏移落在前面的数据里");
+            assert!(off + size <= TRAY_ICO.len(), "第 {i} 张图越界");
+            prev_end = off + size;
+            // 位深：32bpp 才带 alpha 通道，别的深度会糊成一团
+            let bpp = u16::from_le_bytes([TRAY_ICO[base + 6], TRAY_ICO[base + 7]]);
+            assert_eq!(bpp, 32, "第 {i} 张图位深应为 32");
+        }
+        // 第一条的偏移就是 make_icon() 取图的位置，必须紧跟在目录后面
+        let first_off = u32::from_le_bytes([
             TRAY_ICO[18],
             TRAY_ICO[19],
             TRAY_ICO[20],
             TRAY_ICO[21],
-        ]);
-        assert_eq!(off, 22);
+        ]) as usize;
+        assert_eq!(first_off, 6 + 16 * count);
     }
 
     #[test]

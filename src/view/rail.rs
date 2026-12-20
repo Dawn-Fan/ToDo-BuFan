@@ -4,6 +4,8 @@
 //! 甘特图和统计很容易被点错，光靠悬停又看不见（需求 4）。文字之外再叠一层
 //! `Tooltip` 说明每个视图用来干什么，文字讲「是什么」，悬停讲「做什么」。
 
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
@@ -12,6 +14,10 @@ use gpui_kit::*;
 use super::palette::Palette;
 use crate::views::MainView;
 use crate::{Nav, SmartList, TodoApp, ViewMode, due_label, logic, truncate};
+
+/// 左上角 logo。与托盘 / 文件图标同源（都从 assets/logo-src.jpg 派生），
+/// 所以三处看到的是同一个品牌形象。
+static LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
 
 /// 图标栏整体宽度。56px 放不下「甘特图」三个字，72px 是留给 10px 小字的最小可用值。
 /// 日档推算时间轴可用宽度时要用同一个数，所以常量放在 `gantt` 里共用。
@@ -230,26 +236,21 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .border_color(pal.separator)
         // 顶部头像
         .child(
-            div()
-                .id("rail_avatar")
-                .size(px(34.0))
-                .rounded_full()
-                .mb(px(8.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(pal.brand)
-                .tooltip(move |window, cx| {
-                    Tooltip::new("Todo不烦 · 数据只存在本机").build(window, cx)
-                })
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0xFFFFFF))
-                        .child("滴"),
-                ),
+            // 左上角 logo 用应用图标本体，而不是一个字母。
+            // 之前这里写着「滴」——是改名时漏掉的旧品牌遗留，
+            // 与「避免与嘀嗒清单混淆」这个改名初衷直接冲突。
+            // 素材是用户提供的图（assets/logo.png），与托盘 / 文件图标同源。
+            img(ImageSource::Image(Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                LOGO_PNG.to_vec(),
+            ))))
+            .size(px(34.0))
+            .rounded_full()
+            .mb(px(8.0))
+            .flex_none()
+            .tooltip(move |window, cx| {
+                Tooltip::new("Todo不烦 · 数据只存在本机").build(window, cx)
+            }),
         );
 
     // 四个视图：顺序由 MainView::ALL 决定，图标栏不再单独排一遍

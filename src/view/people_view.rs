@@ -62,8 +62,8 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .child(format!("{}", persons.len())),
         )
         .child(div().flex_1())
-        .child(head_btn(("pv_add", 0usize), "＋ 新增人员", pal.brand, pal.panel_bg, cx, |this, _w, cx| {
-            this.add_person_row(cx);
+        .child(head_btn(("pv_add", 0usize), "＋ 新增人员", pal.brand, pal.panel_bg, cx, |this, w, cx| {
+            this.add_person_row(w, cx);
         }))
         .child(head_btn(("pv_fields", 1usize), "字段管理", pal.text_secondary, pal.chip_bg, cx, |_this, _w, cx| {
             _this.toggle_field_dialog(cx);

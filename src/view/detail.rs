@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use chrono::{Datelike, Timelike, TimeZone};
+use chrono::{Datelike, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
@@ -13,7 +13,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::palette::{Palette, R_CARD, R_CHIP};
+use super::palette::{Palette, R_CARD, R_CHIP, R_CTRL};
 use super::widgets::{circle_checkbox, icon_button, progress_bar, tag_chip};
 use crate::model::Priority;
 use crate::{AttachTarget, PopTarget, TodoApp, due_label, gantt, truncate};
@@ -596,50 +596,6 @@ fn action_btn(
         .child(label)
 }
 
-/// 快捷时间按钮：把截止时间设为「今天/明天/下周」的 18:00，开始时间提前一小时。
-fn quick_time_btn(
-    id: &'static str,
-    label: &'static str,
-    todo_id: u64,
-    pal: &Palette,
-    cx: &mut Context<TodoApp>,
-    days_ahead: i64,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_1()
-        .h(px(26.0))
-        .px(px(10.0))
-        .rounded(px(R_CHIP))
-        .border_1()
-        .border_color(pal.border)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(|s| s.bg(pal.hover))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            let today = chrono::Local::now().date_naive();
-            let Some(date) = today.checked_add_signed(chrono::Duration::days(days_ahead)) else {
-                return;
-            };
-            let Some(naive) = date.and_hms_opt(18, 0, 0) else {
-                return;
-            };
-            let Some(dt) = chrono::Local.from_local_datetime(&naive).single() else {
-                return;
-            };
-            let due = dt.timestamp();
-            this.set_todo_time(todo_id, Some(due - 3600), Some(due), cx);
-        }))
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(pal.text_secondary)
-                .child(label),
-        )
-}
-
 pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
     let Some(todo) = app.selected.and_then(|id| app.data.todo_by_id(id)) else {
         return div()
@@ -1217,33 +1173,47 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     };
 
     // ── 快捷时间按钮 ──
-    // 这里保持 flex（不换行）是成立的：条目固定为「修改时间 / 今天 / 明天 / 下周 / 清除」
-    // 五个，数量不会增长，340px 面板里一行放得下。
-    // 对比负责人 / 所属清单 / 标签那几行——它们的条目数由用户数据决定、没有上限，
-    // 所以一律 flex_wrap + 最小宽度（见 BUG-02）。
-    // 判断标准是「条目数是否有上限」，不是「和旁边那行长得不一样」。
+    // 只留「修改时间」和「清除」两个动作（用户明确要求删掉今天/明天/下周：
+    // 那三个是快捷预设，但和上方的自然语言输入、月历浮层功能重叠，
+    // 五个按钮挤一行反而把真正要用的两个淹没了）。
+    //
+    // 外面套一个圆角容器，让两个动作读起来是一组「时间操作」，
+    // 而不是两颗散落的胶囊；「清除」是破坏性动作，用警示色描边区别于主操作。
+    // 这里保持 flex 不换行成立：条目固定两个，数量不会增长。
     let quick_row = div()
+        .w_full()
+        .p(px(8.0))
+        .rounded(px(R_CARD))
+        .bg(pal.input_bg)
+        .border_1()
+        .border_color(pal.border)
         .flex()
-        .gap(px(6.0))
+        .items_center()
+        .gap(px(10.0))
         .child(time_popover(app, id, *pal, cx))
-        .child(quick_time_btn("qt_today", "今天", id, pal, cx, 0))
-        .child(quick_time_btn("qt_tomorrow", "明天", id, pal, cx, 1))
-        .child(quick_time_btn("qt_nextweek", "下周", id, pal, cx, 7))
+        .child(div().flex_1())
         .child(
             div()
                 .id("qt_clear")
-                .h(px(26.0))
-                .px(px(10.0))
-                .rounded(px(R_CHIP))
+                .h(px(28.0))
+                .px(px(12.0))
+                .rounded(px(R_CTRL))
                 .border_1()
                 .border_color(pal.border)
                 .flex()
                 .items_center()
+                .gap(px(5.0))
                 .cursor_pointer()
-                .hover(|s| s.bg(pal.hover))
+                .hover(|s| s.bg(pal.danger_soft).border_color(pal.danger))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_todo_time(id, None, None, cx);
                 }))
+                .child(
+                    svg()
+                        .path(IconName::Trash.path())
+                        .size(px(13.0))
+                        .text_color(pal.text_tertiary),
+                )
                 .child(
                     div()
                         .text_size(px(12.0))

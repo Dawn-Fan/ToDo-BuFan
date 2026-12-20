@@ -878,13 +878,13 @@ impl TodoApp {
         cx.notify();
     }
 
-    /// 进入某格的就地编辑。姓名在这里就挡掉，不给「改了不生效」的机会。
+    /// 进入某格的就地编辑。
+    ///
+    /// 姓名也可以进来：提交时 `commit_cell_edit` 会走 `rename_person`，
+    /// 同步所有任务上的负责人并留交接记录——这个同步本来就有，
+    /// 之前在这里拦一道等于把「能同步的能力」也一起拦掉了，
+    /// 结果是新建的行连名字都填不了（用户实测到的缺陷）。
     pub fn begin_cell_edit(&mut self, pid: u64, key: String, window: &mut Window, cx: &mut Context<Self>) {
-        if key == people::K_NAME {
-            self.hint = Some(SharedString::from("姓名请用下方「改名」——改名会同步所有任务上的负责人"));
-            cx.notify();
-            return;
-        }
         let value = self
             .data
             .person_by_id(pid)
@@ -959,12 +959,13 @@ impl TodoApp {
         cx.notify();
     }
 
-    pub fn add_person_row(&mut self, cx: &mut Context<Self>) {
+    pub fn add_person_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.data.add_person("");
         self.selected_person = Some(id);
         self.persist();
-        self.hint = Some(SharedString::from("已新增一行，点行末 ✎ 逐项填写"));
-        cx.notify();
+        // 直接进姓名编辑：新建的第一件事就是给它起名，
+        // 让用户再去点一格是多余的一步。
+        self.begin_cell_edit(id, people::K_NAME.to_string(), window, cx);
     }
 
     pub fn ask_delete_person(&mut self, pid: u64, cx: &mut Context<Self>) {
@@ -2746,6 +2747,16 @@ impl Render for TodoApp {
                             .read(cx)
                             .focus_handle(cx)
                             .is_focused(window);
+                        let owner_focused = this
+                            .owner_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        let cell_focused = this
+                            .cell_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
                         let tag_focused =
                             this.tag_input.read(cx).focus_handle(cx).is_focused(window);
                         let jump_focused = this
@@ -2759,6 +2770,17 @@ impl Render for TodoApp {
                             this.time_input.read(cx).focus_handle(cx).is_focused(window);
                         if title_focused {
                             this.add_todo(window, cx);
+                        } else if owner_focused {
+                            // 指派负责人与标签同一种手感：回车即提交，不必再点「指派」。
+                            if let Some(id) = this.selected {
+                                this.apply_owner_input(id, window, cx);
+                            }
+                        } else if cell_focused {
+                            // 人员表格的就地编辑：回车 = ✓。
+                            // 原型里承诺的就是「Enter 保存」，这也是表格类交互的通用手感。
+                            if let Some((pid, key)) = this.editing_cell.clone() {
+                                this.commit_cell_edit(pid, key, window, cx);
+                            }
                         } else if dep_focused {
                             this.add_dep_by_title(window, cx);
                         } else if time_focused {
