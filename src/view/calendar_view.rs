@@ -10,7 +10,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::palette::Palette;
+use super::palette::{Palette, R_CHIP, R_CTRL};
 use crate::gantt::{self, Zoom};
 use crate::views::MainView;
 use crate::{TodoApp, ViewMode, truncate};
@@ -63,7 +63,7 @@ fn header(
                 .id("cal_today")
                 .h(px(26.0))
                 .px(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(R_CTRL))
                 .flex()
                 .items_center()
                 .cursor_pointer()
@@ -82,7 +82,7 @@ fn header(
                 .id("cal_gantt")
                 .h(px(26.0))
                 .px(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(R_CTRL))
                 .flex()
                 .items_center()
                 .cursor_pointer()
@@ -112,7 +112,7 @@ fn head_btn(
     div()
         .id(id)
         .size(px(26.0))
-        .rounded(px(6.0))
+        .rounded(px(R_CTRL))
         .flex()
         .items_center()
         .justify_center()
@@ -150,7 +150,7 @@ fn cell_task(
         .w_full()
         .h(px(TASK_H))
         .px(px(3.0))
-        .rounded(px(3.0))
+        .rounded(px(R_CHIP))
         .flex()
         .items_center()
         .gap(px(3.0))
@@ -282,7 +282,7 @@ fn day_cell(
                     d.child(
                         div()
                             .px(px(4.0))
-                            .rounded(px(6.0))
+                            .rounded(px(R_CHIP))
                             .flex_none()
                             .bg(pal.brand)
                             .text_size(px(8.5))

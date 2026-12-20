@@ -5,7 +5,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::palette::Palette;
+use super::palette::{Palette, R_CARD, R_HAIRLINE};
 use super::widgets::{empty_state, progress_bar};
 use crate::model::Priority;
 use crate::{Group, TodoApp, group_of, truncate};
@@ -24,7 +24,7 @@ fn stat_card(
         .flex_1()
         .min_w(px(150.0))
         .p(px(16.0))
-        .rounded(px(10.0))
+        .rounded(px(R_CARD))
         .bg(pal.panel_bg)
         .border_1()
         .border_color(pal.border)
@@ -84,14 +84,14 @@ fn bar_cells(
         div()
             .flex_1()
             .h(px(8.0))
-            .rounded(px(4.0))
+            .rounded(px(R_HAIRLINE))
             .bg(pal.chip_bg)
             .overflow_hidden()
             .child(
                 div()
                     .h_full()
                     .w(px((260.0 * ratio).max(if value > 0 { 6.0 } else { 0.0 })))
-                    .rounded(px(4.0))
+                    .rounded(px(R_HAIRLINE))
                     .bg(color),
             )
             .into_any_element(),
@@ -248,7 +248,7 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
     let rate_block = div()
         .w_full()
         .p(px(16.0))
-        .rounded(px(10.0))
+        .rounded(px(R_CARD))
         .border_1()
         .border_color(pal.border)
         .flex()
@@ -284,7 +284,7 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
         .flex_1()
         .min_w(px(300.0))
         .p(px(16.0))
-        .rounded(px(10.0))
+        .rounded(px(R_CARD))
         .border_1()
         .border_color(pal.border)
         .flex()
@@ -322,7 +322,7 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
         .flex_1()
         .min_w(px(300.0))
         .p(px(16.0))
-        .rounded(px(10.0))
+        .rounded(px(R_CARD))
         .border_1()
         .border_color(pal.border)
         .flex()
@@ -355,7 +355,7 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
     let mut list_block = div()
         .w_full()
         .p(px(16.0))
-        .rounded(px(10.0))
+        .rounded(px(R_CARD))
         .border_1()
         .border_color(pal.border)
         .flex()
@@ -392,7 +392,7 @@ pub fn render(app: &TodoApp, pal: &Palette, _cx: &mut Context<TodoApp>) -> impl 
         let mut block = div()
             .w_full()
             .p(px(16.0))
-            .rounded(px(10.0))
+            .rounded(px(R_CARD))
             .border_1()
             .border_color(pal.border)
             .flex()

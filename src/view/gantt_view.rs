@@ -13,7 +13,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::palette::Palette;
+use super::palette::{Palette, R_CHIP, R_CTRL};
 use super::widgets::{circle_checkbox, empty_state, hint_bar};
 use crate::deps::{link_bend_x, LinkPoint};
 use crate::gantt::{Bar, Timeline, Zoom, build_bars, drag_mode_at};
@@ -130,11 +130,11 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     div()
                         .w(px(190.0))
                         .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(pal.border)
-                        .bg(pal.input_bg)
+                    .px(px(8.0))
+                    .rounded(px(R_CTRL))
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.input_bg)
                         .flex()
                         .items_center()
                         .child(
@@ -166,9 +166,9 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     let level = z.to_u8();
                     div()
                         .id(("zoom", level as usize))
-                        .h(px(28.0))
-                        .px(px(12.0))
-                        .rounded(px(6.0))
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .rounded(px(R_CTRL))
                         .flex()
                         .items_center()
                         .cursor_pointer()
@@ -381,7 +381,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                     .top(px(HEAD_TOP - 9.0))
                     .h(px(18.0))
                     .px(px(5.0))
-                    .rounded(px(9.0))
+                    .rounded(px(R_CHIP))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -739,7 +739,7 @@ fn bar_element(
                 .top(px(7.0))
                 .w(px(w))
                 .h(px(ROW_HEIGHT - 14.0))
-                .rounded(px(5.0))
+                .rounded(px(R_CHIP))
                 .bg(track)
                 .overflow_hidden()
                 .cursor_pointer()
@@ -808,7 +808,7 @@ fn filter_chip(
         .id(id)
         .h(px(24.0))
         .px(px(9.0))
-        .rounded(px(12.0))
+        .rounded(px(R_CHIP))
         .flex()
         .items_center()
         .flex_none()
@@ -992,7 +992,7 @@ fn nav_button(
         .id(id)
         .h(px(28.0))
         .px(px(10.0))
-        .rounded(px(6.0))
+        .rounded(px(R_CTRL))
         .flex()
         .items_center()
         .justify_center()

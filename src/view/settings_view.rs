@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::*;
 
-use super::palette::Palette;
+use super::palette::{Palette, R_CARD, R_CTRL, R_ROW};
 use crate::model::Settings;
 use crate::{SettingKey, TodoApp};
 
@@ -26,7 +26,7 @@ fn action_row(
         .w_full()
         .px(px(10.0))
         .py(px(8.0))
-        .rounded(px(8.0))
+        .rounded(px(R_ROW))
         .border_1()
         .border_color(pal.border)
         .cursor_pointer()
@@ -80,7 +80,7 @@ fn setting_row(
         .w_full()
         .py(px(9.0))
         .px(px(10.0))
-        .rounded(px(8.0))
+        .rounded(px(R_ROW))
         .flex()
         .items_center()
         .justify_between()
@@ -136,7 +136,7 @@ fn mini_btn(
     div()
         .id(id)
         .size(px(24.0))
-        .rounded(px(6.0))
+        .rounded(px(R_CTRL))
         .flex()
         .items_center()
         .justify_center()
@@ -213,7 +213,7 @@ fn apply_btn(pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
         .id("set_apply_trash")
         .h(px(24.0))
         .px(px(9.0))
-        .rounded(px(6.0))
+        .rounded(px(R_CTRL))
         .flex()
         .items_center()
         .cursor_pointer()
@@ -377,10 +377,10 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     let usage = app.data_usage();
     body = body.child(
         div()
-            .w_full()
-            .p(px(10.0))
-            .rounded(px(8.0))
-            .border_1()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(R_CARD))
+                .border_1()
             .border_color(pal.border)
             .flex()
             .flex_col()
