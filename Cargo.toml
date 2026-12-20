@@ -1,6 +1,6 @@
 [package]
 name = "todo-bufan"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "A four-pane todo app built with Rust, GPUI and Apple HIG components"
 
