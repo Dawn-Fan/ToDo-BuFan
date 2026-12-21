@@ -1,10 +1,28 @@
 # Todo不烦（ToDo-BuFan）
 
-> **下载 Windows 版**：[Releases](https://github.com/Dawn-Fan/ToDo-BuFan/releases) —
-> 解压后双击 `todo-bufan.exe` 即可，不需要安装、不需要管理员权限。
-> 程序未做代码签名，首次运行若被 SmartScreen 拦截，点「更多信息」→「仍要运行」。
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
+![Offline](https://img.shields.io/badge/100%25-offline-green)
 
-用 Rust + GPUI 构建的四栏待办应用。包名 / 二进制名 / 工程目录统一为 `todo-bufan`，应用显示名为 **Todo不烦**。
+一个**纯本地、离线**的四栏待办 / 任务管理桌面应用，用 Rust + GPUI 构建。
+数据只存在你自己的电脑上——**不联网、不上传、不需要账号、无遥测**。
+（包名 / 二进制名 / 工程目录统一为 `todo-bufan`，应用显示名为 **Todo不烦**。）
+
+## 📥 下载与安装（三步）
+
+1. 到 **[Releases](https://github.com/Dawn-Fan/ToDo-BuFan/releases/latest)** 下载 `todo-bufan-vX.Y.Z-windows-x64.zip`；
+2. 解压到任意目录（**免安装、免管理员权限**，绿色单文件）；
+3. 双击 `todo-bufan.exe` 运行。
+
+> ⚠️ 程序**未做代码签名**。首次运行若 Windows SmartScreen 提示「已保护你的电脑」，
+> 点「更多信息」→「仍要运行」即可。下载后可对照 Release 页标注的 **SHA-256** 校验完整性。
+> 少数杀毒软件可能对未签名的 Rust 单文件程序误报，属常见误报——源码全部在本仓库，可自行审阅或自行编译。
+
+## 🔒 隐私
+
+- 所有数据（任务、人员台账、附件）都保存在**你自己的机器**上（`%APPDATA%\todo-bufan\`），程序**不联网、不上传、无遥测、无 API Key**；自然语言时间解析也全在本地用正则完成。
+- 人员档案里的身份证、桌面密码等敏感字段**默认打码**，且**导出 CSV 时永不包含**这些字段（不是默认不勾，是根本没有这个选项）。
+- 诚实提醒：敏感字段在本机 JSON 里是**明文存储**——能防误分享，防不了直接翻你硬盘的人，请保管好你的设备。
 
 ## 界面结构
 
@@ -465,3 +483,18 @@ testkit/           纯逻辑测试工程（独立 workspace，不依赖 GPUI）
 ```bash
 git config core.hooksPath .githooks
 ```
+
+## 许可证
+
+Copyright © 2026 Dawn-Fan（Todo不烦 / ToDo-BuFan）
+
+本项目以 **GNU 通用公共许可证第 3 版（GPL-3.0，或任何后续版本）** 发布，全文见 [LICENSE](LICENSE)。
+
+用大白话说：
+
+- ✅ 你可以**自由使用、研究、修改、分发**这个程序（含商用）；
+- ⚠️ 但只要你**分发**它或基于它的修改版（包括打包进你自己的软件分发），就必须**同样以 GPL-3.0 开源**你的改动，并保留版权声明；
+- ℹ️ 本程序按「现状」提供，**不提供任何担保**；数据与使用风险由使用者自行承担。
+
+> 选 GPL-3.0 的初衷：这是个人项目，希望它永远对所有人免费、开源，任何人在此之上的改进也回馈社区。
+> 如果你有闭源集成 / 商用授权等特殊需求，欢迎开 issue 或联系作者单独协商。
