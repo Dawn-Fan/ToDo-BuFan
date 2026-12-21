@@ -19,9 +19,15 @@ use std::path::{Path, PathBuf};
 use crate::model::data_dir;
 
 /// `explorer.exe /select,"<path>"` 的参数串。单独抽出来便于测试。
-/// 注意 explorer 要求 `/select,` 和路径连在一起、路径整体加引号，这是可靠的写法。
+/// 注意 explorer 要求 `/select,` 和路径连在一起、路径整体加引号。
+///
+/// **必须把 `/` 归一成 `\`**：附件的 `rel` 形如 `1/名字`，`files_root().join(rel)` 在
+/// Windows 上会得到 `…\files\1/名字` 这种混合分隔符；普通文件 API 容忍 `/`，但 explorer
+/// 的 `/select` 解析器不认，会直接忽略参数、退化成打开默认位置（桌面）——这正是"定位却
+/// 跳到桌面"的原因。
 pub fn select_arg(path: &Path) -> String {
-    format!("/select,\"{}\"", path.display())
+    let normalized = path.display().to_string().replace('/', "\\");
+    format!("/select,\"{normalized}\"")
 }
 
 /// Windows 下用 ShellExecuteW 打开 / 定位文件，走裸 `extern` 声明（与 tray.rs 一致，
@@ -652,5 +658,14 @@ mod tests {
         let arg = select_arg(std::path::Path::new(r"D:\项目\需求说明书 v2.pdf"));
         assert!(arg.starts_with("/select,\""));
         assert!(arg.contains("需求说明书 v2.pdf"));
+    }
+
+    #[test]
+    fn select_arg_normalizes_forward_slashes() {
+        // 附件 rel 用 "/"，join 后是混合分隔符；explorer /select 不认 "/"，必须归一成 "\"
+        let arg = select_arg(std::path::Path::new(r"C:\data\files\1/我的 报告.txt"));
+        assert_eq!(arg, r#"/select,"C:\data\files\1\我的 报告.txt""#);
+        // 路径部分不应再出现 "1/我的" 这种正斜杠（"/select," 前缀自带的斜杠不算）
+        assert!(!arg.contains(r"1/我的"), "路径分隔符应已归一为反斜杠");
     }
 }

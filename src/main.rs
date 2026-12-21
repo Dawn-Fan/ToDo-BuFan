@@ -2514,12 +2514,19 @@ impl TodoApp {
                 self.hint = Some(SharedString::from(format!("无法打开所在位置：{e}")));
             }
         } else {
+            // 文件确实不在了：打开它本应在的那个 ID 目录（而不是笼统的 files 根），
+            // 让用户能就地核对到底是没同步过来、还是数据目录变了。
+            let parent = path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(files::files_root);
+            let open_dir = if parent.exists() { parent } else { files::files_root() };
             self.hint = Some(SharedString::from(format!(
-                "「{}」已不在磁盘上，已打开附件根目录供你核对。应在：{}",
+                "「{}」已不在磁盘上，已打开它本应在的目录供你核对。应在：{}",
                 att.name,
                 path.display()
             )));
-            let _ = files::open_with_system(&files::files_root());
+            let _ = files::open_with_system(&open_dir);
         }
         cx.notify();
     }

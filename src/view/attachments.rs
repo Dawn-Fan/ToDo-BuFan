@@ -259,28 +259,6 @@ fn attachment_row(
                         .text_color(if missing { pal.danger } else { pal.text_quaternary })
                         .child(size_text),
                 )
-                // 打开
-                .child(
-                    div()
-                        .id(("att_open", att_id))
-                        .size(px(22.0))
-                        .rounded(px(5.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(pal.chip_bg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_attachment(att_id, cx);
-                        }))
-                        .child(
-                            svg()
-                                .path(IconName::ExternalLink.path())
-                                .size(px(12.0))
-                                .text_color(pal.text_tertiary),
-                        ),
-                )
                 // 在资源管理器中定位（打开所在文件夹并选中）
                 .child(
                     div()
