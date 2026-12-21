@@ -1107,3 +1107,11 @@ git config core.hooksPath .githooks
 37. 涉及交互的改动，**交付前必须按 CONTRIBUTING 走「真实界面模拟点击」验收**，别只凭 `cargo test`
     绿灯就报修好——这次「定位跳桌面」正是单测全过、但没在真界面点过，才漏到用户机上。
     验证链：命令行直接跑一次确认机制 → 再用 app 模拟点击确认端到端 → 看 `files.log` 留痕。
+38. **滚动条加宽/圆角/暖色 = vendored fork `gpui-component`**（`vendor/gpui-component`，0.7.3）。
+    桌面端 thumb 宽度是 `gpui_base::ScrollbarStyles::default()` 的常量、**没走 gpui-component 主题**
+    （投影里只在 `is_mobile()` 分支设 width/inset），所以 app 侧调不动，只能 fork。改动**唯一一处**在
+    `vendor/gpui-component/src/theme/mod.rs` 的 `to_base_theme()` 滚动条投影：给 thumb / thumb_hover /
+    thumb_active 三态显式加 `.width(10/12).inset(3).radius(RADIUS_FULL)` + 按 `is_dark()` 分冷暖色。
+    `Cargo.toml` 用 `[patch.crates-io] gpui-component = { path = "vendor/gpui-component" }` 生效。
+    ⚠️ **升级 gpui-component 时**：需把新 crate 源码重新拷进 `vendor/` 并把这段投影改动重打一遍；
+    用 `git diff` 对照上游可定位。别只改 Cargo.toml 版本号——那会静默丢掉滚动条定制。

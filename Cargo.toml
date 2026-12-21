@@ -37,3 +37,9 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# 滚动条加宽/圆角/暖色（P1）：gpui-component 桌面端 thumb 宽度是硬编码常量、没走主题，
+# 只能 vendored fork 改。vendor/gpui-component 是 gpui-component 0.7.3 的本地副本，
+# 唯一改动在 src/theme/mod.rs 的滚动条投影。升级该库时需把改动重新打到新版本上。
+[patch.crates-io]
+gpui-component = { path = "vendor/gpui-component" }
