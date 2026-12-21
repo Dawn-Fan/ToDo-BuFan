@@ -2856,7 +2856,13 @@ impl Render for TodoApp {
             .flex()
             .flex_col()
             .font_family(view::palette::UI_FONT)
-            .bg(pal.window_bg)
+            // AURA 粉彩渐变底：上层 rail/侧栏/详情是半透明，透出这层渐变 → 玻璃感。
+            // linear_gradient 只接两个色标，取淡紫→淡桃两端。
+            .bg(linear_gradient(
+                135.,
+                linear_color_stop(pal.grad_top, 0.0),
+                linear_color_stop(pal.grad_bottom, 1.0),
+            ))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {

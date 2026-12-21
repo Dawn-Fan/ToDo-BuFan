@@ -25,8 +25,6 @@ pub const UI_FONT: &str = "Microsoft YaHei UI";
 /// 浅色 / 深色调色板。
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
-    /// 窗口底色
-    pub window_bg: Hsla,
     /// 图标栏底色（最左窄栏）
     pub rail_bg: Hsla,
     /// 侧边栏底色
@@ -69,69 +67,73 @@ pub struct Palette {
     pub grid: Hsla,
     /// 甘特图周末底色
     pub weekend: Hsla,
+    /// 窗口渐变底色（AURA 粉彩）——上 / 下两个停靠色，供根容器 `linear_gradient` 用。
+    pub grad_top: Hsla,
+    pub grad_bottom: Hsla,
 }
 
 impl Palette {
-    /// 方案 C「轻盈暖色」浅色板。
-    ///
-    /// 设计意图：底色带一点暖（不是纯灰白），面板保持纯白，靠**色差**而不是投影
-    /// 拉开层次——GPUI 没有 CSS 的 box-shadow，投影只能这样近似。
-    /// 分隔线也走暖调，避免冷灰线压在暖底上显得脏。
+    /// AURA 风格浅色板：粉彩渐变底 + 半透明玻璃面板（GPUI 无背景模糊，靠"半透明叠在渐变上"近似通透感）。
+    /// 正文/主面板保持高对比（近不透明），只在 rail / 侧栏 / 详情这类"外壳"用较低不透明度透出渐变。
     pub fn light() -> Self {
         Self {
-            window_bg: rgba(0xFAF6F1FF).into(),
-            rail_bg: rgba(0xF5EFE7FF).into(),
-            sidebar_bg: rgba(0xFDFBF8FF).into(),
+            // 外壳半透明白，让根背景的粉彩渐变透出来 → 玻璃感
+            rail_bg: rgba(0xFFFFFF9E).into(),
+            sidebar_bg: rgba(0xFFFFFF8C).into(),
+            // 主内容区近不透明，保证密集列表可读
             panel_bg: rgba(0xFFFFFFFF).into(),
-            detail_bg: rgba(0xFDFBF8FF).into(),
-            text: rgba(0x2B2724FF).into(),
-            text_secondary: rgba(0x5C554EFF).into(),
-            text_tertiary: rgba(0x948B82FF).into(),
-            // 四级色只用于禁用态与装饰图标，不承载正文。原来的 0xBCB4AC 在白底上
-            // 对比度只有 2.05，占位符几乎看不见；提到 2.58 是「明显更弱但仍可辨」的下限。
-            text_quaternary: rgba(0xA8A099FF).into(),
-            separator: rgba(0xF0E9E1FF).into(),
-            border: rgba(0xEFE7DEFF).into(),
-            // 悬停用暖褐的低透明度，压白底和压暖底都能看见，不像纯黑 5% 那样发灰
-            hover: rgba(0x8A6D4A14).into(),
-            selected: rgba(BRAND * 0x100 + 0x1A).into(),
-            chip_bg: rgba(0xF7F2ECFF).into(),
-            input_bg: rgba(0xF9F5F0FF).into(),
+            detail_bg: rgba(0xFFFFFFF2).into(),
+            text: rgba(0x2A2C3EFF).into(),
+            text_secondary: rgba(0x565A78FF).into(),
+            text_tertiary: rgba(0x8A8FA8FF).into(),
+            text_quaternary: rgba(0xA9AEC4FF).into(),
+            separator: rgba(0xE7E3F2FF).into(),
+            border: rgba(0xE4E0F0FF).into(),
+            // 悬停/选中偏冷蓝紫，贴合渐变
+            hover: rgba(0x6B78FF14).into(),
+            selected: rgba(0x6B78FF2E).into(),
+            chip_bg: rgba(0xEDEFFAFF).into(),
+            input_bg: rgba(0xF4F5FDFF).into(),
             brand: rgb(BRAND).into(),
-            brand_soft: rgba(BRAND * 0x100 + 0x1F).into(),
+            brand_soft: rgba(0x6B78FF26).into(),
             danger: rgb(DANGER).into(),
             danger_soft: rgba(DANGER * 0x100 + 0x1A).into(),
             success: rgb(SUCCESS).into(),
-            grid: rgba(0xF2ECE4FF).into(),
-            weekend: rgba(0xF7F2ECFF).into(),
+            grid: rgba(0xEDE9F5FF).into(),
+            weekend: rgba(0xF1EDF8FF).into(),
+            // 淡紫 → 淡桃（linear_gradient 只接两个色标）
+            grad_top: rgba(0xEEF1FBFF).into(),
+            grad_bottom: rgba(0xFDEEE6FF).into(),
         }
     }
 
-    /// 深色同样转暖。只换浅色不换深色会让两套主题像两个产品。
+    /// 深色同样转 AURA：靛 → 紫渐变底，外壳半透明，正文高对比。
     pub fn dark() -> Self {
         Self {
-            window_bg: rgba(0x1E1B19FF).into(),
-            rail_bg: rgba(0x181614FF).into(),
-            sidebar_bg: rgba(0x221F1DFF).into(),
-            panel_bg: rgba(0x262322FF).into(),
-            detail_bg: rgba(0x221F1DFF).into(),
-            text: rgba(0xF0EBE5FF).into(),
-            text_secondary: rgba(0xB5ACA3FF).into(),
-            text_tertiary: rgba(0x8A817AFF).into(),
-            text_quaternary: rgba(0x5A544EFF).into(),
-            separator: rgba(0x35302CFF).into(),
-            border: rgba(0x35302CFF).into(),
-            hover: rgba(0xFFFFFF12).into(),
-            selected: rgba(BRAND * 0x100 + 0x33).into(),
-            chip_bg: rgba(0x322D29FF).into(),
-            input_bg: rgba(0x2D2926FF).into(),
+            rail_bg: rgba(0x262A4880).into(),
+            sidebar_bg: rgba(0x24274473).into(),
+            panel_bg: rgba(0x22243CFF).into(),
+            detail_bg: rgba(0x242744E6).into(),
+            text: rgba(0xECEEF8FF).into(),
+            text_secondary: rgba(0xB8BCD6FF).into(),
+            text_tertiary: rgba(0x8C90AEFF).into(),
+            text_quaternary: rgba(0x5C6080FF).into(),
+            separator: rgba(0x343856FF).into(),
+            border: rgba(0x343856FF).into(),
+            hover: rgba(0x8A96FF1F).into(),
+            selected: rgba(0x8A96FF3D).into(),
+            chip_bg: rgba(0x2E3252FF).into(),
+            input_bg: rgba(0x2A2D4AFF).into(),
             brand: rgb(BRAND).into(),
-            brand_soft: rgba(BRAND * 0x100 + 0x33).into(),
+            brand_soft: rgba(0x8A96FF3D).into(),
             danger: rgb(DANGER).into(),
             danger_soft: rgba(DANGER * 0x100 + 0x2E).into(),
             success: rgb(SUCCESS).into(),
-            grid: rgba(0x322D29FF).into(),
-            weekend: rgba(0x2A2724FF).into(),
+            grid: rgba(0x2E3252FF).into(),
+            weekend: rgba(0x282B46FF).into(),
+            // 深靛 → 暗梅
+            grad_top: rgba(0x141629FF).into(),
+            grad_bottom: rgba(0x251A2CFF).into(),
         }
     }
 }

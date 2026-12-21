@@ -52,13 +52,13 @@ pub const TAG_COLORS: [u32; 6] = [0x1E7BFF, 0x1FA97A, 0xE0942F, 0xE4573D, 0x8B5C
 // 新代码请引用常量，不要再写裸数字。
 
 /// 面板、卡片、主行动按钮
-pub const R_CARD: f32 = 14.0;
+pub const R_CARD: f32 = 18.0;
 /// 输入框、次级按钮、图标按钮
-pub const R_CTRL: f32 = 10.0;
+pub const R_CTRL: f32 = 13.0;
 /// 列表行、侧边栏导航行
-pub const R_ROW: f32 = 10.0;
+pub const R_ROW: f32 = 13.0;
 /// 标签、芯片、小徽标
-pub const R_CHIP: f32 = 8.0;
+pub const R_CHIP: f32 = 10.0;
 /// 细条：优先级旗子、进度条。这类不该用大圆角，2 是上限。
 pub const R_HAIRLINE: f32 = 2.0;
 
