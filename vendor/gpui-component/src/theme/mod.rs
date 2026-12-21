@@ -423,9 +423,9 @@ impl Theme {
                         .thumb(|style| {
                             style
                                 .bg(if self.mode.is_dark() {
-                                    Hsla { h: 30.0, s: 0.22, l: 0.42, a: 1.0 }
+                                    Hsla { h: 210.0, s: 0.32, l: 0.46, a: 1.0 }
                                 } else {
-                                    Hsla { h: 28.0, s: 0.42, l: 0.62, a: 1.0 }
+                                    Hsla { h: 208.0, s: 0.58, l: 0.68, a: 1.0 }
                                 })
                                 .width(px(10.))
                                 .inset(px(3.))
@@ -440,9 +440,9 @@ impl Theme {
                         .thumb_hover(|style| {
                             style
                                 .bg(if self.mode.is_dark() {
-                                    Hsla { h: 30.0, s: 0.26, l: 0.50, a: 1.0 }
+                                    Hsla { h: 210.0, s: 0.36, l: 0.54, a: 1.0 }
                                 } else {
-                                    Hsla { h: 27.0, s: 0.45, l: 0.54, a: 1.0 }
+                                    Hsla { h: 210.0, s: 0.62, l: 0.60, a: 1.0 }
                                 })
                                 .width(px(12.))
                                 .inset(px(3.))
@@ -456,9 +456,9 @@ impl Theme {
                         .thumb_active(|style| {
                             style
                                 .bg(if self.mode.is_dark() {
-                                    Hsla { h: 25.0, s: 0.60, l: 0.52, a: 1.0 }
+                                    Hsla { h: 210.0, s: 0.60, l: 0.58, a: 1.0 }
                                 } else {
-                                    Hsla { h: 25.0, s: 0.66, l: 0.46, a: 1.0 }
+                                    Hsla { h: 212.0, s: 0.68, l: 0.50, a: 1.0 }
                                 })
                                 .width(px(12.))
                                 .inset(px(3.))
