@@ -1007,58 +1007,53 @@ fn list_filter_label(app: &TodoApp) -> Option<String> {
 /// 否则从侧边栏点完清单再切过来，用户只会看到条形变少而不知道原因。
 fn filter_bar(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl IntoElement {
     let f = &app.gantt_filter;
-    let mut row = div()
-        .h(px(40.0))
-        .flex_none()
-        .px(px(20.0))
+    // 组间的一条分隔竖线。
+    let divider = || {
+        div()
+            .w(px(1.0))
+            .h(px(16.0))
+            .flex_none()
+            .bg(pal.separator)
+    };
+
+    // 状态组
+    let status = div()
         .flex()
         .items_center()
         .gap(px(6.0))
-        .overflow_x_scrollbar()
-        .border_b_1()
-        .border_color(pal.separator)
-        .child(group_label("筛选", pal))
+        .child(group_label("状态", pal))
         .child(filter_chip(("hide_done", 0), "隐藏已完成".into(), f.hide_completed, pal, cx, |this, cx| {
             this.gantt_toggle_hide_completed(cx);
         }))
         .child(filter_chip(("only_overdue", 0), "只看逾期".into(), f.only_overdue, pal, cx, |this, cx| {
             this.gantt_toggle_only_overdue(cx);
-        }))
-        .child(
-            div()
-                .w(px(1.0))
-                .h(px(16.0))
-                .mx(px(4.0))
-                .flex_none()
-                .bg(pal.separator),
-        )
-        .child(group_label("优先级", pal));
+        }));
 
-    // 四档优先级
+    // 优先级组
     let prios = [
         ("高", crate::model::Priority::High),
         ("中", crate::model::Priority::Medium),
         ("低", crate::model::Priority::Low),
         ("无", crate::model::Priority::None),
     ];
+    let mut prio = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(group_label("优先级", pal));
     for (i, (label, p)) in prios.into_iter().enumerate() {
         let active = f.accepts_priority(p);
-        row = row.child(filter_chip(("prio", i), label.into(), active, pal, cx, move |this, cx| {
+        prio = prio.child(filter_chip(("prio", i), label.into(), active, pal, cx, move |this, cx| {
             this.gantt_toggle_priority(p, cx);
         }));
     }
 
-    // 清单筛选由侧边栏驱动，这里只回显当前清单并给一个取消入口
-    if let Some(name) = list_filter_label(app) {
-        row = row
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .mx(px(4.0))
-                    .flex_none()
-                    .bg(pal.separator),
-            )
+    // 清单回显组（侧边栏驱动，这里只回显当前清单 + 一键取消）
+    let list_group = list_filter_label(app).map(|name| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
             .child(group_label("清单", pal))
             .child(filter_chip(
                 ("list_clear", 0),
@@ -1069,24 +1064,22 @@ fn filter_bar(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 |this, cx| {
                     this.set_nav(Nav::Smart(SmartList::All), cx);
                 },
-            ));
-    }
+            ))
+    });
 
-    if !app.data.tags.is_empty() {
-        row = row
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .mx(px(4.0))
-                    .flex_none()
-                    .bg(pal.separator),
-            )
+    // 标签组
+    let tags_group = if app.data.tags.is_empty() {
+        None
+    } else {
+        let mut g = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
             .child(group_label("标签", pal));
         for (i, tag) in app.data.tags.iter().enumerate() {
             let active = f.tags.contains(&tag.name);
             let name = tag.name.clone();
-            row = row.child(filter_chip(
+            g = g.child(filter_chip(
                 ("tag", i),
                 name.clone(),
                 active,
@@ -1098,17 +1091,27 @@ fn filter_bar(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 },
             ));
         }
-    }
+        Some(g)
+    };
 
-    row = row
-        .child(
-            div()
-                .w(px(1.0))
-                .h(px(16.0))
-                .mx(px(4.0))
-                .flex_none()
-                .bg(pal.separator),
-        )
+    // 外层：可换行的筛选行——不再固定 40px 高、不再横向滚动。
+    // 视图/缩放/导航在上面的 toolbar 行；这里只放筛选，按组分块、放不下自动换行。
+    div()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(20.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(pal.separator)
+        .child(status)
+        .child(divider())
+        .child(prio)
+        .when_some(list_group, |d, g| d.child(divider()).child(g))
+        .when_some(tags_group, |d, g| d.child(divider()).child(g))
+        .child(divider())
         .child(filter_chip(("reset", 0), "重置".into(), false, pal, cx, |this, cx| {
             this.gantt_reset_filter(cx);
         }))
@@ -1117,11 +1120,8 @@ fn filter_bar(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .text_size(px(11.5))
                 .text_color(pal.text_tertiary)
                 .flex_none()
-                .ml(px(4.0))
                 .child(f.summary()),
-        );
-
-    row
+        )
 }
 
 /// 工具栏上的小按钮。
