@@ -365,9 +365,11 @@ pub fn format_size(bytes: u64) -> String {
 /// - macOS: `open`；Linux: `xdg-open`。
 pub fn open_with_system(path: &Path) -> io::Result<()> {
     if cfg!(target_os = "windows") {
-        shellexec::exec("open", path.as_os_str(), None).map_err(|c| {
+        let r = shellexec::exec("open", path.as_os_str(), None).map_err(|c| {
             io::Error::other(format!("打开失败：{}（错误码 {c}）", shellexec::err_text(c)))
-        })
+        });
+        log_io("open", path, &r);
+        r
     } else if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(path).spawn()?;
         Ok(())
@@ -379,15 +381,20 @@ pub fn open_with_system(path: &Path) -> io::Result<()> {
 
 /// 在资源管理器里打开附件**所在的文件夹并选中它**。
 ///
-/// Windows 用 `explorer.exe /select,"<path>"`（这个形式可靠）；macOS 用 `open -R`；
-/// Linux 没有通用 select，退化为打开父目录。
+/// Windows 用 `explorer.exe /select,"<完整路径>"`，且**必须用 `raw_arg` 原样拼接**——
+/// explorer 不走标准的 CommandLineToArgvW 解析，参数经过 `ShellExecuteW` 或 Rust 默认的
+/// 引号转义都会被改坏（这正是"点了不选中"的原因）。macOS 用 `open -R`；Linux 无通用
+/// select，退化为打开父目录。
 pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
     if cfg!(target_os = "windows") {
-        let arg = select_arg(path);
-        shellexec::exec("open", std::ffi::OsStr::new("explorer.exe"), Some(std::ffi::OsStr::new(&arg)))
-            .map_err(|c| {
-                io::Error::other(format!("无法打开资源管理器：{}（错误码 {c}）", shellexec::err_text(c)))
-            })
+        use std::os::windows::process::CommandExt;
+        // explorer 退出码恒为非 0（即便成功），所以 spawn 后不看 status。
+        let r = std::process::Command::new("explorer.exe")
+            .raw_arg(select_arg(path))
+            .spawn()
+            .map(|_| ());
+        log_io("reveal", path, &r);
+        r
     } else if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg("-R").arg(path).spawn()?;
         Ok(())
@@ -396,6 +403,25 @@ pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
             .arg(path.parent().unwrap_or(path))
             .spawn()?;
         Ok(())
+    }
+}
+
+/// 把一次打开 / 定位的动作、路径与成败写进数据目录下的 `files.log`，失败原因也留痕，
+/// 方便在"用户机才复现、这边一切正常"时定位——UI 提示条会一闪而过，日志不会。
+#[cfg(target_os = "windows")]
+fn log_io(tag: &str, path: &Path, result: &io::Result<()>) {
+    use std::io::Write;
+    let detail = match result {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("err: {e}"),
+    };
+    let line = format!("{tag} {} => {detail}\n", path.display());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir().join("files.log"))
+    {
+        let _ = f.write_all(line.as_bytes());
     }
 }
 

@@ -468,16 +468,6 @@ pub enum LoadLevel {
     Heavy,
 }
 
-impl LoadLevel {
-    pub fn title(self) -> &'static str {
-        match self {
-            LoadLevel::Idle => "空闲",
-            LoadLevel::Normal => "正常",
-            LoadLevel::Heavy => "过载",
-        }
-    }
-}
-
 /// 在办数达到此值即算「过载」。给单人一个合理上限，超了就该分担。
 pub const HEAVY_THRESHOLD: usize = 6;
 
