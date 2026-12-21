@@ -419,6 +419,13 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                         if usage.capped { "（数量已达统计上限）" } else { "" }
                     )),
             )
+            // 云桌面上最常被问"我导入的附件到底存哪了"——把附件根目录直接摊开显示
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_quaternary)
+                    .child(format!("附件目录：{}", crate::files::files_root().display())),
+            )
             .child(
                 div()
                     .text_size(px(11.0))

@@ -18,6 +18,78 @@ use std::path::{Path, PathBuf};
 
 use crate::model::data_dir;
 
+/// `explorer.exe /select,"<path>"` 的参数串。单独抽出来便于测试。
+/// 注意 explorer 要求 `/select,` 和路径连在一起、路径整体加引号，这是可靠的写法。
+pub fn select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
+/// Windows 下用 ShellExecuteW 打开 / 定位文件，走裸 `extern` 声明（与 tray.rs 一致，
+/// 不引入 `windows` crate，避免依赖树里三个不同大版本打架）。
+#[cfg(target_os = "windows")]
+mod shellexec {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn to_wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// 调 ShellExecuteW。返回值 > 32 视为成功，否则返回系统错误码。
+    pub fn exec(operation: &str, file: &OsStr, parameters: Option<&OsStr>) -> Result<(), u32> {
+        let op = to_wide(OsStr::new(operation));
+        let f = to_wide(file);
+        let params = parameters.map(to_wide);
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                f.as_ptr(),
+                params
+                    .as_ref()
+                    .map(|p| p.as_ptr())
+                    .unwrap_or(std::ptr::null()),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if ret > 32 {
+            Ok(())
+        } else {
+            Err(ret as u32)
+        }
+    }
+
+    pub fn err_text(code: u32) -> &'static str {
+        match code {
+            2 => "文件不存在",
+            3 => "路径不存在",
+            5 => "拒绝访问",
+            22 => "没有为该类型设置默认打开程序",
+            26 => "文件正被其他程序占用",
+            27 => "操作超时",
+            28 => "与目标程序通信失败",
+            29 => "目标程序拒绝了请求",
+            30 => "文件被锁定",
+            31 => "未安装能打开该类型的程序",
+            32 => "该操作未在系统中注册",
+            _ => "系统调用失败",
+        }
+    }
+}
+
 /// 附件类型。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AttachmentKind {
@@ -178,6 +250,23 @@ pub fn import(src: &Path, id: u64, now: i64) -> io::Result<Attachment> {
 
     let size = copy_into(src, &dst)?;
 
+    // copy_into 返回成功，不代表云桌面 / 网络盘的写入真的落住了（配额满、离线文件夹
+    // 未同步都可能"假成功"）。复制后必须能在磁盘上找到副本；单文件再核对字节数，
+    // 挡掉写了一半的情况——否则用户要点开时才发现"找不到"，为时已晚。
+    let dst_meta = fs::metadata(&dst)
+        .map_err(|_| io::Error::other(format!("导入后在磁盘上找不到副本：{}", dst.display())))?;
+    if meta.is_file() && dst_meta.len() != meta.len() {
+        let _ = fs::remove_file(&dst);
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            format!(
+                "副本不完整（磁盘满或云盘拒绝写入？）：应为 {} 字节，实际 {} 字节",
+                meta.len(),
+                dst_meta.len()
+            ),
+        ));
+    }
+
     Ok(Attachment {
         id,
         name: safe_name,
@@ -268,21 +357,46 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-/// 用系统默认程序打开路径。
+/// 用系统默认程序打开路径（文件→关联程序，目录→资源管理器）。
 ///
-/// - Windows: `explorer.exe <path>`（对文件会用关联程序打开，对目录会开资源管理器）
-/// - macOS: `open <path>`
-/// - Linux: `xdg-open <path>`
+/// - Windows: `ShellExecuteW("open", path)`。**不用** `explorer.exe <文件>`——那是文件夹
+///   查看器的用法，打开具体文件极不可靠（带空格 / 中文路径或 explorer 复用窗口时经常
+///   打不开或乱跳），正是"点附件没反应"的根因。
+/// - macOS: `open`；Linux: `xdg-open`。
 pub fn open_with_system(path: &Path) -> io::Result<()> {
-    let program = if cfg!(target_os = "windows") {
-        "explorer.exe"
+    if cfg!(target_os = "windows") {
+        shellexec::exec("open", path.as_os_str(), None).map_err(|c| {
+            io::Error::other(format!("打开失败：{}（错误码 {c}）", shellexec::err_text(c)))
+        })
     } else if cfg!(target_os = "macos") {
-        "open"
+        std::process::Command::new("open").arg(path).spawn()?;
+        Ok(())
     } else {
-        "xdg-open"
-    };
-    std::process::Command::new(program).arg(path).spawn()?;
-    Ok(())
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+        Ok(())
+    }
+}
+
+/// 在资源管理器里打开附件**所在的文件夹并选中它**。
+///
+/// Windows 用 `explorer.exe /select,"<path>"`（这个形式可靠）；macOS 用 `open -R`；
+/// Linux 没有通用 select，退化为打开父目录。
+pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
+    if cfg!(target_os = "windows") {
+        let arg = select_arg(path);
+        shellexec::exec("open", std::ffi::OsStr::new("explorer.exe"), Some(std::ffi::OsStr::new(&arg)))
+            .map_err(|c| {
+                io::Error::other(format!("无法打开资源管理器：{}（错误码 {c}）", shellexec::err_text(c)))
+            })
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg("-R").arg(path).spawn()?;
+        Ok(())
+    } else {
+        std::process::Command::new("xdg-open")
+            .arg(path.parent().unwrap_or(path))
+            .spawn()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -498,5 +612,19 @@ mod tests {
     fn list_children_of_missing_dir_is_empty() {
         let tmp = TempDir::new("listmissing");
         assert!(list_children_of(&tmp.path().join("nope")).is_empty());
+    }
+
+    #[test]
+    fn select_arg_quotes_full_path() {
+        // explorer 要求 /select,"整条路径"，逗号紧跟、整体加引号
+        let arg = select_arg(std::path::Path::new(r"C:\Users\me\My Files\报告.docx"));
+        assert_eq!(arg, r#"/select,"C:\Users\me\My Files\报告.docx""#);
+    }
+
+    #[test]
+    fn select_arg_keeps_non_ascii_intact() {
+        let arg = select_arg(std::path::Path::new(r"D:\项目\需求说明书 v2.pdf"));
+        assert!(arg.starts_with("/select,\""));
+        assert!(arg.contains("需求说明书 v2.pdf"));
     }
 }

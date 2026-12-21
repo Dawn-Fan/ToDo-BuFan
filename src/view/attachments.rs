@@ -161,6 +161,11 @@ fn attachment_row(
         IconName::FileText
     };
     let name = att.name.clone();
+    let path_display = att.path().display().to_string();
+    // 用 DateTime::from_timestamp（不需要把 TimeZone trait 引进来）
+    let added_date = chrono::DateTime::from_timestamp(att.added_at, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
     let size_text = if missing {
         "已丢失".to_string()
     } else if is_dir {
@@ -276,6 +281,28 @@ fn attachment_row(
                                 .text_color(pal.text_tertiary),
                         ),
                 )
+                // 在资源管理器中定位（打开所在文件夹并选中）
+                .child(
+                    div()
+                        .id(("att_reveal", att_id))
+                        .size(px(22.0))
+                        .rounded(px(5.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.chip_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reveal_attachment(att_id, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::Folder.path())
+                                .size(px(12.0))
+                                .text_color(pal.text_tertiary),
+                        ),
+                )
                 // 删除
                 .child(
                     div()
@@ -297,6 +324,39 @@ fn attachment_row(
                                 .size(px(12.0))
                                 .text_color(pal.danger),
                         ),
+                ),
+        )
+        // 完整落盘路径 + 导入日期：以前只在悬浮提示里，看不清附件到底存在哪；
+        // 现在常驻第二行，缺失时整行转红并显式写"找不到"。
+        .child(
+            div()
+                .w_full()
+                .pl(px(22.0))
+                .pb(px(4.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(10.5))
+                        .text_color(if missing { pal.danger } else { pal.text_quaternary })
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(format!(
+                            "{}{}",
+                            if missing { "找不到 · " } else { "" },
+                            path_display
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.5))
+                        .text_color(pal.text_quaternary)
+                        .child(format!("导入 {}", added_date)),
                 ),
         )
         // 展开的一层子项

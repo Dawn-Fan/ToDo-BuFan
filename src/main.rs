@@ -2489,14 +2489,37 @@ impl TodoApp {
         };
         if !att.exists() {
             self.hint = Some(SharedString::from(format!(
-                "「{}」已不在磁盘上",
-                att.name
+                "「{}」已不在磁盘上。应在：{}",
+                att.name,
+                att.path().display()
             )));
             cx.notify();
             return;
         }
         if let Err(e) = files::open_with_system(&att.path()) {
             self.hint = Some(SharedString::from(format!("打开失败：{e}")));
+        }
+        cx.notify();
+    }
+
+    /// 在资源管理器中定位附件（打开所在文件夹并选中它）。
+    /// 文件已丢失时退而打开附件根目录，并把"应在的完整路径"显示出来方便核对。
+    pub fn reveal_attachment(&mut self, att_id: u64, cx: &mut Context<Self>) {
+        let Some(att) = self.find_attachment(att_id) else {
+            return;
+        };
+        let path = att.path();
+        if path.exists() {
+            if let Err(e) = files::reveal_in_explorer(&path) {
+                self.hint = Some(SharedString::from(format!("无法打开所在位置：{e}")));
+            }
+        } else {
+            self.hint = Some(SharedString::from(format!(
+                "「{}」已不在磁盘上，已打开附件根目录供你核对。应在：{}",
+                att.name,
+                path.display()
+            )));
+            let _ = files::open_with_system(&files::files_root());
         }
         cx.notify();
     }
