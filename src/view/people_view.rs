@@ -124,6 +124,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .bg(if selected { pal.selected } else { rgba(0x0000_0000).into() })
             .hover(|s| s.bg(if selected { pal.selected } else { pal.hover }))
             .on_click(cx.listener(move |this, _, _w, cx| {
+                cx.stop_propagation();
                 this.select_person(Some(pid), cx);
             }))
             .child(
@@ -263,23 +264,37 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
     // 两个轴挂在同一个容器上才不会出现「套一层内层滚动、普通滚轮永远滚不到横向」
     // 的问题——月视图当初就是被这样误判成「拖不动」的。
     let total_w = 34.0 + fields.iter().map(col_width).sum::<f32>() + 24.0;
+    // 外层是可点击的"画布"，内层才是滚动容器（on_click 不能挂在 overflow_scrollbar 的返回类型上）。
+    // 点内层空白 → 事件冒泡到外层 → 取消选中、收起右侧面板；行与单元格自带 stop_propagation。
     let table = div()
+        .id("pv_canvas")
         .flex_1()
         .min_w(px(0.0))
-        .min_h(px(0.0))
-        .overflow_scrollbar()
+        .flex()
+        .on_click(cx.listener(|this, _ev, _w, cx| {
+            if this.selected_person.is_some() {
+                this.select_person(None, cx);
+            }
+        }))
         .child(
             div()
-                .w(px(total_w))
-                .flex()
-                .flex_col()
-                .child(head_row)
-                .child(body),
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_scrollbar()
+                .child(
+                    div()
+                        .w(px(total_w))
+                        .flex()
+                        .flex_col()
+                        .child(head_row)
+                        .child(body),
+                ),
         );
 
-    // ── 右侧：选中的人 ──
+    // ── 右侧：选中的人（未选中时整块不渲染，见下方 main_row 拼接）──
     // 两个分支返回不同类型（一个带滚动容器），所以统一成 AnyElement。
-    let side: AnyElement = match app.selected_person.and_then(|id| app.data.person_by_id(id)) {
+    let side: Option<AnyElement> = match app.selected_person.and_then(|id| app.data.person_by_id(id)) {
         Some(p) => {
             let pid = p.id;
             let open = app.data.open_count_of_owner(&p.name);
@@ -371,21 +386,22 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                         .child("再点一次「删除档案」确认删除。任务上已派给的记录不会因此改变。"),
                 );
             }
-            panel.into_any_element()
+            Some(panel.into_any_element())
         }
-        None => div()
-            .w(px(300.0))
-            .h_full()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(pal.detail_bg)
-            .border_l_1()
-            .border_color(pal.separator)
-            .child(empty_state(IconName::UserRound, "选一个人看档案", pal))
-            .into_any_element(),
+        // 未选中人：不返回空态占位栏。
+        None => None,
     };
+
+    // 主行：表格（flex_1）+ 右侧面板（仅选中人时拼上）。未选中时表格拿满整行宽度。
+    let mut main_row = div()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex()
+        .flex_row()
+        .child(table);
+    if let Some(s) = side {
+        main_row = main_row.child(s);
+    }
 
     let mut root = div()
         .flex_1()
@@ -394,7 +410,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .flex_col()
         .bg(pal.panel_bg)
         .child(toolbar)
-        .child(div().flex_1().min_h(px(0.0)).flex().flex_row().child(table).child(side));
+        .child(main_row);
 
     if app.show_field_dialog {
         root = root.child(field_dialog(app, fields, pal, cx));

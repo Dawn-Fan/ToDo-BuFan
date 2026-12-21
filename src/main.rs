@@ -3018,7 +3018,8 @@ impl Render for TodoApp {
                     .flex()
                     .flex_row()
                     .child(view::rail::render(self, &pal, cx))
-                    .when(!self.sidebar_collapsed, |d| {
+                    // 人员页是全局台账，与"看哪个清单"无关；这里收掉左侧清单列，宽表格才能拿满整行。
+                    .when(!self.sidebar_collapsed && self.view_mode != ViewMode::People, |d| {
                         d.child(view::sidebar::render(self, &pal, cx))
                     })
                     .child(view::main_area::render(self, &pal, cx))

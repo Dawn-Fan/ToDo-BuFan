@@ -23,7 +23,7 @@ root (flex_col)
 ├─ digest 横幅          每日摘要（仅当天首次，全宽一条：逾期/等我验收/阻塞 + 查看提醒 / ×）
 ├─ 主行 (flex_row)
 │  ├─ rail             图标栏：视图切换、侧栏开关、主题、设置齿轮、铃铛   → view/rail.rs
-│  ├─ sidebar          清单导航（可折叠，sidebar_collapsed 控制）         → view/sidebar.rs
+│  ├─ sidebar          清单导航（可折叠；**人员视图下不显示**，见 §3 人员） → view/sidebar.rs
 │  ├─ main_area        主内容区，按当前视图渲染                          → view/main_area.rs
 │  ├─ settings 面板     右侧栏（show_settings 时）                        → view/settings_view.rs
 │  └─ detail 面板       右侧栏（未开设置 且 当前是「任务」视图 时）        → view/detail.rs
@@ -69,7 +69,11 @@ root (flex_col)
 概览卡片 → 总体完成率 → 时间分布 → 优先级构成 → 清单负载 → 按负责人负荷条 → **团队负荷看板**（每人一卡：在办/逾期/等我验收/阻塞 + 空闲/正常/过载）。
 
 ### 人员（`view/people_view.rs`）
-台账表格：列可自定义、单元格就地编辑（回车=保存）、身份证/密码等敏感列默认打码。
+台账表格：列可自定义、单元格就地编辑（✓ 保存 / ✗ 取消，不绑回车）、身份证/密码等敏感列默认打码。
+**布局要点**（改版后）：
+- 进入人员视图时 `main.rs` 收掉左侧「清单」列（`self.view_mode != ViewMode::People`），表格拿满整行宽度。
+- 右侧「人物面板」由 `people_view.rs` 内部渲染，且**只在选中某人时才拼上**（`side: Option<AnyElement>`，`selected_person` 为 `None` 时整块不渲染）。
+- 表格外层是可点击的 `pv_canvas`，点空白 → `select_person(None)` 收起面板；行 / 单元格点击各自 `stop_propagation`，不会误触发收起。
 
 ### 设置（`view/settings_view.rs`）
 14 行可调项（分组：外观 / 启动 / 提醒 / 界面密度 / 数据）+ 数据位置区（当前目录、**附件目录**、更改保存位置、打开数据文件夹、导出 / 恢复）。
