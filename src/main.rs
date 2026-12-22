@@ -41,7 +41,7 @@ use gpui_kit::*;
 use gpui_apple_hig::{MacAccentColor, apply_apple_theme};
 use cli::{LaunchArgs, NavArg};
 use files::Attachment;
-use model::{AppData, INBOX_LIST_ID, Priority, Subtask, TaskList, Todo, load_data, save_data};
+use model::{AppData, INBOX_LIST_ID, Priority, Requirement, Subtask, TaskList, Todo, load_data, save_data};
 use nl_time::parse_natural;
 
 pub use logic::{Group, SmartList, due_label, group_of, start_of_day, truncate};
@@ -245,6 +245,17 @@ pub struct TodoApp {
     pub new_stage_color: u32,
     /// 二次确认待删的阶段 ID（删除不可逆，先把其任务退回未归类）。
     pub pending_stage_delete: Option<u64>,
+    // ── 流水线看板 · 需求（B 方案）──────────────────────
+    /// 看板右侧详情面板当前选中的需求。
+    pub selected_requirement: Option<u64>,
+    /// ＋新需求 标题输入框。
+    pub new_req_input: Entity<InputState>,
+    /// 需求详情里「＋开发任务」输入框。
+    pub dev_task_input: Entity<InputState>,
+    /// 需求字段就地编辑输入框（title/owner/source/due 共用一个）。
+    pub req_field_input: Entity<InputState>,
+    /// 正在编辑的需求字段：(需求 ID, 字段名)。
+    pub editing_req_field: Option<(u64, &'static str)>,
     pub scrollbar_mode: u8,
     /// 关闭行为的镜像。关闭钩子的闭包在实体建好之前就要注册，
     /// 里面读不到 `self.data.settings`，所以用共享 Cell 传值。
@@ -431,6 +442,12 @@ impl TodoApp {
         let stage_name_input = cx.new(|cx| InputState::new(window, cx));
         let new_stage_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("新阶段名，例如：灰度中"));
+        // 流水线需求：新建需求 / 加开发任务 / 就地改字段各用一个输入实体。
+        let new_req_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("新需求标题，回车创建"));
+        let dev_task_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("开发任务标题，回车添加"));
+        let req_field_input = cx.new(|cx| InputState::new(window, cx));
 
         // 启动参数里的导航项可能已经不存在（比如清单被删了），降级到「所有」并给出提示
         let mut hint: Option<SharedString> = None;
@@ -573,6 +590,11 @@ impl TodoApp {
             show_new_stage: false,
             new_stage_color: view::palette::LIST_COLORS[0],
             pending_stage_delete: None,
+            selected_requirement: None,
+            new_req_input,
+            dev_task_input,
+            req_field_input,
+            editing_req_field: None,
             now: Local::now().timestamp(),
         };
         // 托盘线程只能通过原子标志说话，主线程这边用短周期定时器轮询。
@@ -1740,36 +1762,196 @@ impl TodoApp {
         cx.notify();
     }
 
-    // ── 流水线看板处理（v10）─────────────────────────────
-    // 第一期用「卡片 ◀▶ 相邻移列」改阶段：gpui_kit 0.3.9 无原生拖拽，指针拖拽作 fast-follow。
+    // ── 流水线看板处理（v11 · B 方案：阶段挂在需求上）─────
+    // 第一期用「卡片 ◀▶ 相邻移列」改阶段：gpui_kit 无原生拖拽，指针拖拽作 fast-follow。
 
-    /// 看板要显示的任务：全部未删除、尊重负责人范围过滤；**不**按智能清单过滤——
+    /// 看板要显示的需求：全部未删除、尊重负责人范围过滤；**不**按智能清单过滤——
     /// 交付看板看的是全流程，跟着「已过期」这类导航过滤会漏掉别的阶段。
-    pub fn pipeline_todos(&self) -> Vec<&Todo> {
+    pub fn pipeline_requirements(&self) -> Vec<&Requirement> {
         self.data
-            .todos
+            .requirements
             .iter()
-            .filter(|t| !t.is_deleted())
-            .filter(|t| self.gantt_filter.accepts_owner(&t.owner))
+            .filter(|r| !r.is_deleted())
+            .filter(|r| self.gantt_filter.accepts_owner(&r.owner))
             .collect()
     }
 
-    /// 卡片 ◀▶：沿阶段顺序相邻移动，成功则留痕 + 落盘。
-    pub fn board_move_stage(&mut self, todo_id: u64, dir: i64, cx: &mut Context<Self>) {
+    /// 需求卡片 ◀▶：沿阶段顺序相邻移动，成功则留痕 + 落盘。
+    pub fn board_move_req_stage(&mut self, req_id: u64, dir: i64, cx: &mut Context<Self>) {
         let now = Local::now().timestamp();
-        if self.data.move_stage_of_todo(todo_id, dir, now) {
+        if self.data.move_requirement_stage(req_id, dir, now) {
             self.persist();
             cx.notify();
         }
     }
 
-    /// 直接设到某个阶段（详情下拉 / 将来拖拽落点都用它）。
-    pub fn board_set_stage(&mut self, todo_id: u64, stage: Option<u64>, cx: &mut Context<Self>) {
+    /// 直接设需求阶段（详情下拉 / 将来拖拽落点都用它）。
+    pub fn board_set_req_stage(&mut self, req_id: u64, stage: Option<u64>, cx: &mut Context<Self>) {
         let now = Local::now().timestamp();
-        if self.data.set_stage(todo_id, stage, now) {
+        if self.data.set_requirement_stage(req_id, stage, now) {
             self.persist();
             cx.notify();
         }
+    }
+
+    /// 选中需求（看板右侧详情面板）。
+    pub fn select_requirement(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.selected_requirement = Some(id);
+        self.show_settings = false;
+        cx.notify();
+    }
+
+    pub fn close_requirement_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_requirement = None;
+        self.editing_req_field = None;
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 新建需求：标题来自输入框，归属当前导航清单，默认未归类。
+    pub fn create_requirement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.new_req_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let list_id = match &self.nav {
+            Nav::List(id) => *id,
+            _ => INBOX_LIST_ID,
+        };
+        let id = self.data.add_requirement(&title, list_id, Priority::None);
+        self.data.normalize();
+        self.persist();
+        self.new_req_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.selected_requirement = Some(id);
+        self.hint = Some(SharedString::from(format!("已创建需求「{title}」")));
+        cx.notify();
+    }
+
+    /// 删除选中需求：其下开发任务解除关联（任务保留）。
+    pub fn delete_selected_requirement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_requirement else {
+            return;
+        };
+        let title = self
+            .data
+            .req_by_id(id)
+            .map(|r| r.title.clone())
+            .unwrap_or_default();
+        let unlinked = self.data.remove_requirement(id);
+        self.selected_requirement = None;
+        self.persist();
+        self.hint = Some(SharedString::from(format!(
+            "已删除需求「{title}」，{unlinked} 个开发任务解除关联"
+        )));
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 给选中需求加一个开发任务（标题来自输入框）。
+    pub fn add_dev_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rid) = self.selected_requirement else {
+            return;
+        };
+        let title = self.dev_task_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let list_id = self
+            .data
+            .req_by_id(rid)
+            .map(|r| r.list_id)
+            .unwrap_or(INBOX_LIST_ID);
+        let id = self.data.next_id;
+        self.data.next_id += 1;
+        let mut todo = Todo::new(id, title, list_id, None, Priority::None);
+        todo.requirement_id = Some(rid);
+        self.data.todos.push(todo);
+        self.data.normalize();
+        self.persist();
+        self.dev_task_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// 把某个已有任务挂到需求 / 摘出（任务详情「归属需求」用）。
+    pub fn set_task_requirement(&mut self, todo_id: u64, req: Option<u64>, cx: &mut Context<Self>) {
+        if let Some(t) = self.data.todo_by_id_mut(todo_id) {
+            t.requirement_id = req;
+        }
+        self.data.normalize();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 进入需求字段就地编辑（field = title/owner/source/due）。
+    pub fn start_edit_req_field(&mut self, field: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rid) = self.selected_requirement else {
+            return;
+        };
+        let cur = match field {
+            "owner" => self.data.req_by_id(rid).map(|r| r.owner.clone()).unwrap_or_default(),
+            "source" => self.data.req_by_id(rid).map(|r| r.source.clone()).unwrap_or_default(),
+            "due" => self
+                .data
+                .req_by_id(rid)
+                .and_then(|r| r.due_at)
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_default(),
+            _ => self.data.req_by_id(rid).map(|r| r.title.clone()).unwrap_or_default(),
+        };
+        self.editing_req_field = Some((rid, field));
+        self.req_field_input
+            .update(cx, |s, cx| s.set_value(cur, window, cx));
+        cx.notify();
+    }
+
+    /// 提交需求字段编辑。
+    pub fn commit_edit_req_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((rid, field)) = self.editing_req_field else {
+            return;
+        };
+        let val = self.req_field_input.read(cx).value().trim().to_string();
+        match field {
+            "title" => {
+                if !val.is_empty() {
+                    if let Some(r) = self.data.req_by_id_mut(rid) {
+                        r.title = val;
+                    }
+                }
+            }
+            "owner" => {
+                if let Some(r) = self.data.req_by_id_mut(rid) {
+                    r.owner = val.clone();
+                }
+                if !val.is_empty() {
+                    self.data.note_owner(&val);
+                }
+            }
+            "source" => {
+                if let Some(r) = self.data.req_by_id_mut(rid) {
+                    r.source = val;
+                }
+            }
+            "due" => {
+                let parsed = model::parse_due(&val);
+                if let Some(r) = self.data.req_by_id_mut(rid) {
+                    r.due_at = parsed;
+                }
+            }
+            _ => {}
+        }
+        self.editing_req_field = None;
+        self.persist();
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_edit_req_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_req_field = None;
+        self.blur_inputs(window, cx);
+        cx.notify();
     }
 
     /// 展开 / 收起阶段管理面板（内联，不是弹窗）。收起时清掉编辑与删除待命。

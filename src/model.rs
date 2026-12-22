@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use crate::files::Attachment;
 
 /// 当前数据格式版本号。
-pub const DATA_VERSION: u32 = 10;
+pub const DATA_VERSION: u32 = 11;
 
 /// 回收站条目保留天数，超期自动永久删除。
 pub const TRASH_KEEP_DAYS: i64 = 30;
@@ -261,6 +261,66 @@ pub fn default_stages() -> Vec<StageDef> {
     .collect()
 }
 
+/// 需求（B 方案）：流水线看板的一等实体。阶段挂在需求上，
+/// 需求下面挂多个开发任务（`Todo` 用 `requirement_id` 指向这里）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Requirement {
+    pub id: u64,
+    pub title: String,
+    /// 需求描述 / 验收标准
+    #[serde(default)]
+    pub notes: String,
+    /// 来源：业务 / 监管 / 技术债 / 内部（自由文本，不枚举死）
+    #[serde(default)]
+    pub source: String,
+    /// 负责人（复用花名册口径）
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub priority: Priority,
+    /// 期望上线时间
+    #[serde(default)]
+    pub due_at: Option<i64>,
+    /// 归属清单（项目 / 产品线）
+    #[serde(default = "default_list_id")]
+    pub list_id: u64,
+    /// 流水线阶段；`None` = 未归类
+    #[serde(default)]
+    pub stage_id: Option<u64>,
+    /// 阶段流转留痕（名字快照）
+    #[serde(default)]
+    pub stage_log: Vec<StageEvent>,
+    pub created_at: i64,
+    /// 软删除（回收站）
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+impl Requirement {
+    pub fn new(id: u64, title: String, list_id: u64, priority: Priority, created_at: i64) -> Self {
+        Self {
+            id,
+            title,
+            notes: String::new(),
+            source: String::new(),
+            owner: String::new(),
+            priority,
+            due_at: None,
+            list_id,
+            stage_id: None,
+            stage_log: Vec::new(),
+            created_at,
+            deleted_at: None,
+        }
+    }
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_at.is_some()
+    }
+    pub fn is_overdue(&self) -> bool {
+        !self.is_deleted() && self.due_at.is_some() && self.due_at.unwrap() < Local::now().timestamp()
+    }
+}
+
 /// 单条待办事项。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Todo {
@@ -321,12 +381,9 @@ pub struct Todo {
     /// 并由 `trash_is_invisible_everywhere` 那条测试兜着。
     #[serde(default)]
     pub deleted_at: Option<i64>,
-    /// 流水线阶段 ID；`None` = 未归类。与 `completed` 是两个独立维度。
+    /// 所属需求 ID（B 方案：开发任务复用 Todo）。`None` = 独立任务。
     #[serde(default)]
-    pub stage_id: Option<u64>,
-    /// 阶段流转留痕（仿 `hand_log`：日志即状态的历史，状态本身另存 `stage_id`）。
-    #[serde(default)]
-    pub stage_log: Vec<StageEvent>,
+    pub requirement_id: Option<u64>,
 }
 
 fn default_list_id() -> u64 {
@@ -359,8 +416,7 @@ impl Todo {
             owner: String::new(),
             hand_log: Vec::new(),
             deleted_at: None,
-            stage_id: None,
-            stage_log: Vec::new(),
+            requirement_id: None,
         }
     }
 
@@ -595,6 +651,12 @@ pub struct AppData {
     /// 阶段 ID 计数器
     #[serde(default)]
     pub next_stage_id: u64,
+    /// 需求列表（B 方案：流水线看板的一等实体）。老文件没有 → 空。
+    #[serde(default)]
+    pub requirements: Vec<Requirement>,
+    /// 需求 ID 计数器
+    #[serde(default)]
+    pub next_requirement_id: u64,
     /// 用户设置。老文件里没有就是全默认值，不需要迁移代码。
     #[serde(default)]
     pub settings: Settings,
@@ -646,6 +708,8 @@ impl Default for AppData {
             next_attachment_id: 1,
             stages: default_stages(),
             next_stage_id: 7,
+            requirements: Vec::new(),
+            next_requirement_id: 1,
             settings: Settings::default(),
         }
     }
@@ -766,17 +830,36 @@ impl AppData {
                 }
             });
         }
-        // 指向不存在阶段的 stage_id 回落未归类，避免看板出现幽灵列 / 任务凭空消失。
+        // 指向不存在阶段的 stage_id 回落未归类，避免看板出现幽灵列 / 需求凭空消失。
         let valid_stages: Vec<u64> = self.stages.iter().map(|s| s.id).collect();
-        for t in &mut self.todos {
-            if let Some(sid) = t.stage_id {
+        let max_stage = self.stages.iter().map(|s| s.id).max().unwrap_or(0);
+        self.next_stage_id = self.next_stage_id.max(max_stage + 1);
+
+        // 需求（B 方案）：created_at 兜底、list_id 合法化、悬空 stage_id 回落未归类。
+        for r in &mut self.requirements {
+            if r.created_at == 0 {
+                r.created_at = Local::now().timestamp();
+            }
+            if !valid.contains(&r.list_id) {
+                r.list_id = INBOX_LIST_ID;
+            }
+            if let Some(sid) = r.stage_id {
                 if !valid_stages.contains(&sid) {
-                    t.stage_id = None;
+                    r.stage_id = None;
                 }
             }
         }
-        let max_stage = self.stages.iter().map(|s| s.id).max().unwrap_or(0);
-        self.next_stage_id = self.next_stage_id.max(max_stage + 1);
+        let max_req = self.requirements.iter().map(|r| r.id).max().unwrap_or(0);
+        self.next_requirement_id = self.next_requirement_id.max(max_req + 1);
+        // 指向已删 / 不存在需求的 requirement_id 回落 None（独立任务）。
+        let valid_reqs: Vec<u64> = self.requirements.iter().map(|r| r.id).collect();
+        for t in &mut self.todos {
+            if let Some(rid) = t.requirement_id {
+                if !valid_reqs.contains(&rid) {
+                    t.requirement_id = None;
+                }
+            }
+        }
 
         self.version = DATA_VERSION;
     }
@@ -1288,11 +1371,11 @@ impl AppData {
         self.stage_by_id(id).map(|s| s.name.clone())
     }
 
-    /// 某阶段未完成任务数（看板列头计数，口径同侧边栏：不含回收站与已完成）。
+    /// 某阶段的需求数（看板列头计数：不含回收站）。
     pub fn open_count_in_stage(&self, stage_id: Option<u64>) -> usize {
-        self.todos
+        self.requirements
             .iter()
-            .filter(|t| !t.is_deleted() && !t.completed && t.stage_id == stage_id)
+            .filter(|r| !r.is_deleted() && r.stage_id == stage_id)
             .count()
     }
 
@@ -1357,8 +1440,8 @@ impl AppData {
         true
     }
 
-    /// 删除阶段：其任务的 `stage_id` 回落 `None`（退回未归类），历史留痕保留。
-    /// 返回受影响（被退回）的任务数。
+    /// 删除阶段：其需求的 `stage_id` 回落 `None`（退回未归类），历史留痕保留。
+    /// 返回受影响（被退回）的需求数。
     pub fn remove_stage(&mut self, id: u64) -> usize {
         let before = self.stages.len();
         self.stages.retain(|s| s.id != id);
@@ -1366,59 +1449,58 @@ impl AppData {
             return 0;
         }
         let mut moved = 0;
-        for t in &mut self.todos {
-            if t.stage_id == Some(id) {
-                t.stage_id = None;
+        for r in &mut self.requirements {
+            if r.stage_id == Some(id) {
+                r.stage_id = None;
                 moved += 1;
             }
         }
         moved
     }
 
-    /// 改任务阶段并追加一条流转留痕（时间 + 从→到名字）。
-    /// 与当前相同则不动、返回 false（避免刷无意义日志）。
-    pub fn set_stage(&mut self, todo_id: u64, stage: Option<u64>, now: i64) -> bool {
-        // 先取名字快照（只读借用），再改任务（可变借用），避免双重借用。
+    /// 改需求阶段并追加一条流转留痕（时间 + 从→到名字）。相同则不动、返回 false。
+    pub fn set_requirement_stage(&mut self, req_id: u64, stage: Option<u64>, now: i64) -> bool {
         let from_name = self
-            .todos
+            .requirements
             .iter()
-            .find(|t| t.id == todo_id)
-            .and_then(|t| t.stage_id)
+            .find(|r| r.id == req_id)
+            .and_then(|r| r.stage_id)
             .and_then(|sid| self.stage_name(sid));
         let to_name = stage.and_then(|sid| self.stage_name(sid));
-        let Some(t) = self.todos.iter_mut().find(|t| t.id == todo_id) else {
+        let Some(r) = self.requirements.iter_mut().find(|r| r.id == req_id) else {
             return false;
         };
-        if t.stage_id == stage {
+        if r.stage_id == stage {
             return false;
         }
-        t.stage_id = stage;
-        t.stage_log.push(StageEvent {
+        r.stage_id = stage;
+        r.stage_log.push(StageEvent {
             at: now,
             from: from_name,
             to: to_name,
         });
-        if t.stage_log.len() > STAGE_LOG_CAP {
-            let excess = t.stage_log.len() - STAGE_LOG_CAP;
-            t.stage_log.drain(..excess);
+        if r.stage_log.len() > STAGE_LOG_CAP {
+            let excess = r.stage_log.len() - STAGE_LOG_CAP;
+            r.stage_log.drain(..excess);
         }
         true
     }
 
-    /// 相邻阶段移动（看板 ◀▶）。返回是否变化。
-    ///
-    /// 列顺序 = 按 order 的阶段序；「未归类」视作最左虚拟列（index 0）。
-    /// 当前在某阶段 → ◀ 前一个阶段 / ▶ 后一个阶段（越界则向未归类 / 停住）；
-    /// 当前未归类 → ▶ 进第一个阶段，◀ 停在未归类。
-    pub fn move_stage_of_todo(&mut self, todo_id: u64, dir: i64, now: i64) -> bool {
+    /// 需求相邻阶段移动（看板 ◀▶）。未归类 = 最左虚拟列（index -1）。
+    pub fn move_requirement_stage(&mut self, req_id: u64, dir: i64, now: i64) -> bool {
         let ids: Vec<u64> = self.stages_sorted().into_iter().map(|s| s.id).collect();
         if ids.is_empty() {
             return false;
         }
-        let cur = match self.todos.iter().find(|t| t.id == todo_id).and_then(|t| t.stage_id) {
+        let cur = match self
+            .requirements
+            .iter()
+            .find(|r| r.id == req_id)
+            .and_then(|r| r.stage_id)
+        {
             Some(sid) => match ids.iter().position(|x| *x == sid) {
                 Some(p) => p as i64,
-                None => -1, // 悬空（理论上 normalize 已清）——当作未归类
+                None => -1,
             },
             None => -1,
         };
@@ -1428,9 +1510,79 @@ impl AppData {
         } else if (target as usize) < ids.len() {
             Some(ids[target as usize])
         } else {
-            return false; // 已是最后一列，向右不动
+            return false;
         };
-        self.set_stage(todo_id, new_stage, now)
+        self.set_requirement_stage(req_id, new_stage, now)
+    }
+
+    // ── 需求（B 方案）───────────────────────────────────
+
+    pub fn req_by_id(&self, id: u64) -> Option<&Requirement> {
+        self.requirements.iter().find(|r| r.id == id)
+    }
+
+    pub fn req_by_id_mut(&mut self, id: u64) -> Option<&mut Requirement> {
+        self.requirements.iter_mut().find(|r| r.id == id)
+    }
+
+    /// 新建需求，返回 ID。标题空白仍建（先建行再填，同人员台账习惯）。
+    pub fn add_requirement(&mut self, title: &str, list_id: u64, priority: Priority) -> u64 {
+        let id = self.next_requirement_id;
+        self.next_requirement_id += 1;
+        let now = Local::now().timestamp();
+        self.requirements
+            .push(Requirement::new(id, title.trim().to_string(), list_id, priority, now));
+        id
+    }
+
+    /// 删除需求：其下开发任务解除关联（`requirement_id → None`），任务本身保留。返回解除关联的任务数。
+    pub fn remove_requirement(&mut self, id: u64) -> usize {
+        let before = self.requirements.len();
+        self.requirements.retain(|r| r.id != id);
+        if self.requirements.len() == before {
+            return 0;
+        }
+        let mut unlinked = 0;
+        for t in &mut self.todos {
+            if t.requirement_id == Some(id) {
+                t.requirement_id = None;
+                unlinked += 1;
+            }
+        }
+        unlinked
+    }
+
+    /// 某需求下的开发任务（未删除）。
+    pub fn dev_tasks_of(&self, req_id: u64) -> Vec<&Todo> {
+        self.todos
+            .iter()
+            .filter(|t| !t.is_deleted() && t.requirement_id == Some(req_id))
+            .collect()
+    }
+
+    /// 需求进度：(已完成开发任务数, 总数)。
+    pub fn requirement_progress(&self, req_id: u64) -> (usize, usize) {
+        let mut done = 0usize;
+        let mut total = 0usize;
+        for t in self
+            .todos
+            .iter()
+            .filter(|t| !t.is_deleted() && t.requirement_id == Some(req_id))
+        {
+            total += 1;
+            if t.completed {
+                done += 1;
+            }
+        }
+        (done, total)
+    }
+
+    /// 某阶段的未删除需求（看板一列的卡片）。`None` = 未归类列。
+    pub fn requirements_in_stage(&self, stage_id: Option<u64>) -> Vec<&Requirement> {
+        self.requirements
+            .iter()
+            .filter(|r| !r.is_deleted() && r.stage_id == stage_id)
+            .collect()
     }
 }
 
@@ -1986,6 +2138,8 @@ pub fn parse_data_opt(text: &str) -> Option<AppData> {
             next_attachment_id: 1,
             stages: default_stages(),
             next_stage_id: 7,
+            requirements: Vec::new(),
+            next_requirement_id: 1,
             settings: Settings::default(),
         };
         data.normalize();
@@ -2915,10 +3069,11 @@ mod tests {
         assert_eq!(data.stages.len(), 6, "开箱预置 6 个阶段");
         assert_eq!(data.stages[0].name, "讨论中");
         assert_eq!(data.stages[5].name, "已投产");
-        // order 递增且 id 唯一
         let orders: Vec<i64> = data.stages.iter().map(|s| s.order).collect();
         assert!(orders.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(data.next_stage_id, 7);
+        assert!(data.requirements.is_empty(), "新建时没有需求");
+        assert_eq!(data.next_requirement_id, 1);
     }
 
     #[test]
@@ -2927,83 +3082,106 @@ mod tests {
         let json = r#"{"version":9,"lists":[],"tags":[],"todos":[{"id":1,"title":"老","list_id":1,"completed":false,"created_at":1}],"next_id":2,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1}"#;
         let data = parse_data(json);
         assert_eq!(data.stages.len(), 6, "升级应自动补出默认阶段");
-        assert_eq!(data.todos[0].stage_id, None, "老任务一律未归类");
+        assert!(data.requirements.is_empty(), "老文件没有需求");
+    }
+
+    #[test]
+    fn v10_todo_stage_fields_are_dropped_on_load() {
+        // A 方案曾在 Todo 上放 stage_id/stage_log；B 移除后，老 v10 文件里这两个字段
+        // 被 serde 忽略（不报错），需求从空开始。
+        let json = r#"{"version":10,"stages":[{"id":1,"name":"讨论中","color":1,"order":0}],"next_stage_id":2,"lists":[],"tags":[],"todos":[{"id":1,"title":"旧","list_id":1,"completed":false,"created_at":1,"stage_id":1,"stage_log":[{"at":1,"from":null,"to":"讨论中"}]}],"next_id":2,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1}"#;
+        let data = parse_data(json);
+        assert_eq!(data.todos.len(), 1, "任务照常读入");
+        assert_eq!(data.requirements.len(), 0, "Todo 上的阶段数据被丢弃，不自动生成需求");
     }
 
     #[test]
     fn user_deleted_all_stages_not_reseeded() {
         // 当前版本文件里 stages 显式为空 = 用户删光，不该把默认列塞回来。
-        let json = r#"{"version":10,"stages":[],"next_stage_id":9,"lists":[],"tags":[],"todos":[],"next_id":1,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1}"#;
+        let json = r#"{"version":11,"stages":[],"next_stage_id":9,"lists":[],"tags":[],"todos":[],"next_id":1,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1}"#;
         let data = parse_data(json);
-        assert!(data.stages.is_empty(), "v10 空阶段应尊重用户，不自动重建");
+        assert!(data.stages.is_empty(), "v11 空阶段应尊重用户，不自动重建");
         assert_eq!(data.next_stage_id, 9);
     }
 
     #[test]
-    fn invalid_stage_id_falls_back_to_unclassified() {
+    fn requirement_crud_and_progress() {
         let mut data = AppData::default();
-        let mut t = Todo::new(1, "悬空".into(), INBOX_LIST_ID, None, Priority::None);
-        t.stage_id = Some(999); // 指向不存在的阶段
-        data.todos.push(t);
-        data.normalize();
-        assert_eq!(data.todos[0].stage_id, None, "指向不存在阶段应回落未归类");
+        let rid = data.add_requirement("对账优化", INBOX_LIST_ID, Priority::High);
+        assert_eq!(data.requirements.len(), 1);
+        assert_eq!(data.requirements[0].title, "对账优化");
+        assert_eq!(data.requirements[0].stage_id, None, "新需求默认未归类");
+        for i in 1..=2u64 {
+            let mut t = Todo::new(100 + i, format!("任务{i}"), INBOX_LIST_ID, None, Priority::None);
+            t.requirement_id = Some(rid);
+            data.todos.push(t);
+        }
+        assert_eq!(data.requirement_progress(rid), (0, 2));
+        data.todos
+            .iter_mut()
+            .find(|t| t.requirement_id == Some(rid))
+            .unwrap()
+            .completed = true;
+        assert_eq!(data.requirement_progress(rid), (1, 2));
+        assert_eq!(data.dev_tasks_of(rid).len(), 2);
+
+        // 删需求：解除任务关联，但任务本身保留
+        let unlinked = data.remove_requirement(rid);
+        assert_eq!(unlinked, 2, "两个开发任务应解除关联");
+        assert!(data.requirements.is_empty());
+        assert!(data.todos.iter().all(|t| t.requirement_id.is_none()));
+        assert_eq!(data.todos.len(), 2, "任务不该被删");
     }
 
     #[test]
-    fn set_stage_records_named_transition() {
+    fn set_requirement_stage_records_named_transition() {
         let mut data = AppData::default();
-        data.todos.push(Todo::new(1, "甲".into(), INBOX_LIST_ID, None, Priority::None));
-        assert!(data.set_stage(1, Some(1), 100), "未归类→讨论中 应成功");
-        assert_eq!(data.todos[0].stage_id, Some(1));
-        assert_eq!(data.todos[0].stage_log.len(), 1);
-        let e = &data.todos[0].stage_log[0];
+        let rid = data.add_requirement("甲", INBOX_LIST_ID, Priority::None);
+        assert!(data.set_requirement_stage(rid, Some(1), 100), "未归类→讨论中");
+        assert_eq!(data.requirements[0].stage_id, Some(1));
+        let e = &data.requirements[0].stage_log[0];
         assert_eq!((e.at, e.from.as_deref(), e.to.as_deref()), (100, None, Some("讨论中")));
 
-        assert!(data.set_stage(1, Some(3), 200), "讨论中→开发中 应成功");
-        let e2 = data.todos[0].stage_log.last().unwrap();
+        assert!(data.set_requirement_stage(rid, Some(3), 200), "讨论中→开发中");
+        let e2 = data.requirements[0].stage_log.last().unwrap();
         assert_eq!((e2.from.as_deref(), e2.to.as_deref()), (Some("讨论中"), Some("开发中")));
     }
 
     #[test]
-    fn set_stage_noop_when_same() {
+    fn set_requirement_stage_noop_when_same() {
         let mut data = AppData::default();
-        data.todos.push(Todo::new(1, "甲".into(), INBOX_LIST_ID, None, Priority::None));
-        assert!(data.set_stage(1, Some(2), 100));
-        assert!(!data.set_stage(1, Some(2), 200), "相同阶段不记日志");
-        assert_eq!(data.todos[0].stage_log.len(), 1, "不应刷出第二条空转留痕");
+        let rid = data.add_requirement("甲", INBOX_LIST_ID, Priority::None);
+        assert!(data.set_requirement_stage(rid, Some(2), 100));
+        assert!(!data.set_requirement_stage(rid, Some(2), 200), "相同阶段不记日志");
+        assert_eq!(data.requirements[0].stage_log.len(), 1);
     }
 
     #[test]
-    fn move_stage_neighbors_in_order() {
+    fn move_requirement_stage_neighbors() {
         let mut data = AppData::default();
-        data.todos.push(Todo::new(1, "甲".into(), INBOX_LIST_ID, None, Priority::None));
-        // 未归类 ▶ 进第一个阶段
-        assert!(data.move_stage_of_todo(1, 1, 1));
-        assert_eq!(data.todos[0].stage_id, Some(1));
-        // ◀ 退回未归类
-        assert!(data.move_stage_of_todo(1, -1, 2));
-        assert_eq!(data.todos[0].stage_id, None);
-        // 未归类 ◀ 不动（已在最左）
-        assert!(!data.move_stage_of_todo(1, -1, 3));
-        // 走到最后一列再 ▶ 不动
+        let rid = data.add_requirement("甲", INBOX_LIST_ID, Priority::None);
+        assert!(data.move_requirement_stage(rid, 1, 1));
+        assert_eq!(data.requirements[0].stage_id, Some(1));
+        assert!(data.move_requirement_stage(rid, -1, 2));
+        assert_eq!(data.requirements[0].stage_id, None);
+        assert!(!data.move_requirement_stage(rid, -1, 3), "未归类 ◀ 不动");
         for _ in 0..6 {
-            data.move_stage_of_todo(1, 1, 4);
+            data.move_requirement_stage(rid, 1, 4);
         }
-        assert_eq!(data.todos[0].stage_id, Some(6), "最多停在最后一列");
-        assert!(!data.move_stage_of_todo(1, 1, 5), "最后一列向右无操作");
+        assert_eq!(data.requirements[0].stage_id, Some(6), "最多停在最后一列");
+        assert!(!data.move_requirement_stage(rid, 1, 5), "最后一列向右无操作");
     }
 
     #[test]
-    fn remove_stage_sends_tasks_to_unclassified() {
+    fn remove_stage_sends_requirements_to_unclassified() {
         let mut data = AppData::default();
-        let mut t = Todo::new(1, "甲".into(), INBOX_LIST_ID, None, Priority::None);
-        t.stage_id = Some(3);
-        data.todos.push(t);
+        let rid = data.add_requirement("甲", INBOX_LIST_ID, Priority::None);
+        data.req_by_id_mut(rid).unwrap().stage_id = Some(3); // 直接置，不产生留痕
         let moved = data.remove_stage(3);
-        assert_eq!(moved, 1, "该阶段 1 个任务应退回未归类");
-        assert_eq!(data.todos[0].stage_id, None);
+        assert_eq!(moved, 1, "该阶段 1 个需求应退回未归类");
+        assert_eq!(data.req_by_id(rid).unwrap().stage_id, None);
         assert!(!data.stages.iter().any(|s| s.id == 3));
-        assert_eq!(data.todos[0].stage_log.len(), 0, "删阶段不该伪造一条流转留痕");
+        assert_eq!(data.req_by_id(rid).unwrap().stage_log.len(), 0, "删阶段不该伪造流转留痕");
     }
 
     #[test]
@@ -3019,7 +3197,6 @@ mod tests {
         assert_eq!(data.stage_name(last_id).unwrap(), "归档");
         assert!(data.rename_stage(last_id, "讨论中").is_err(), "改成别人的名拒绝");
 
-        // 排序：把最后一个往上挪，order 序应变
         let before: Vec<u64> = data.stages_sorted().into_iter().map(|s| s.id).collect();
         assert!(data.move_stage_order(last_id, -1));
         let after: Vec<u64> = data.stages_sorted().into_iter().map(|s| s.id).collect();
@@ -3028,16 +3205,31 @@ mod tests {
     }
 
     #[test]
-    fn stage_is_independent_of_completion() {
-        // 「阶段≠完成」：完成任务不清阶段，卡片仍留在原列。
+    fn invalid_requirement_stage_id_falls_back() {
         let mut data = AppData::default();
-        let mut t = Todo::new(1, "甲".into(), INBOX_LIST_ID, None, Priority::None);
-        data.todos.push(t);
-        data.set_stage(1, Some(5), 100);
-        data.todos[0].completed = true;
+        let rid = data.add_requirement("甲", INBOX_LIST_ID, Priority::None);
+        data.req_by_id_mut(rid).unwrap().stage_id = Some(999);
         data.normalize();
-        assert_eq!(data.todos[0].stage_id, Some(5), "完成不该动阶段");
-        assert_eq!(data.open_count_in_stage(Some(5)), 0, "未完成计数不含已完成");
+        assert_eq!(data.req_by_id(rid).unwrap().stage_id, None, "悬空阶段回落未归类");
+    }
+
+    #[test]
+    fn invalid_requirement_id_on_todo_falls_back() {
+        let mut data = AppData::default();
+        let mut t = Todo::new(1, "孤儿".into(), INBOX_LIST_ID, None, Priority::None);
+        t.requirement_id = Some(999); // 指向不存在需求
+        data.todos.push(t);
+        data.normalize();
+        assert_eq!(data.todos[0].requirement_id, None, "悬空 requirement_id 回落独立任务");
+    }
+
+    #[test]
+    fn requirement_list_id_falls_back_to_inbox() {
+        let mut data = AppData::default();
+        let rid = data.add_requirement("甲", 999, Priority::None); // 不存在的清单
+        data.normalize();
+        assert_eq!(data.requirements[0].list_id, INBOX_LIST_ID, "无效清单回落收集箱");
+        assert_eq!(rid, 1);
     }
 
     #[test]

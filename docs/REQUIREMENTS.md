@@ -988,50 +988,58 @@ Attachment {
 
 ## 14. 流水线看板（需求交付看板）
 
-> 面向用户**自身工作流**：讨论需求 → 接收 → 开发 → 测试 → 投产。把需求按阶段可视化流转。
+> 面向用户**自身工作流**：讨论需求 → 接收 → 开发 → 测试 → 投产。把**需求**按阶段可视化流转。
 > 仍是单机本地，不引入协作 / 联网 / 多人，不违反 §12 边界。
+>
+> **方案演进**：先按 A（阶段挂在 `Todo` 上）实现并出了测试包，用户实测判定「不好用」，
+> 改判 **B（新建"需求"实体，需求下挂多个开发任务，阶段挂在需求上）**。本文档记录 B 为准；
+> A 的 `StageDef` 阶段机制（定义 / 增删改名排序 / 迁移 / 留痕）整体复用，仅把"阶段载体"从任务换成需求，
+> 并移除 `Todo.stage_id/stage_log`。
 
 ### 14.1 范围与关键决策（已与用户确认）
-- **决策 A**：阶段挂在**现有 `Todo`** 上（新增 `stage_id: Option<u64>`），本期**不新建"需求"实体**；"需求→开发任务"父子结构留后续再议。
-- **阶段可自定义**：新增 `StageDef { id, name, color, order }`；用户可增 / 改名 / 排序 / 删除；默认预置 6 个（讨论中 / 已接收 / 开发中 / 测试中 / 待投产 / 已投产）。
-- **阶段 ≠ 完成**：`completed` 与 `stage` 是两个独立维度，已完成的任务**仍留在原列**（卡片显示 ✓ 划掉）。
-- **未归类**：`stage_id = None` 的任务落最左「未归类」列（默认显示）；**新建任务默认未归类**。
-- **交互（本期）**：`gpui_kit` 0.3.9 **无原生拖拽 API**，跨列改阶段用**卡片 ◀▶ 箭头 + 详情面板阶段下拉**（确定、可测）；指针拖拽（跨列 + 列内排序）作为**紧接的 fast-follow**（需复刻甘特 overlay 式手工鼠标命中）。本期列内按「优先级→截止→创建」稳定排序。
+- **决策 B**：新建 `Requirement`（需求）一等实体；阶段挂在需求上（`Requirement.stage_id`）。
+- **开发任务复用 `Todo`**：`Todo` 新增 `requirement_id: Option<u64>` 指向所属需求；开发任务天然带负责人 / 截止 / 优先级 / 子任务 / 依赖，且仍照常出现在「任务」视图；独立任务（`requirement_id=None`）不受影响。
+- **需求也挂清单**：`Requirement.list_id`（清单当项目 / 产品线），侧边栏选某清单时看板 / 统计可按清单过滤需求。
+- **阶段可自定义**：沿用 `StageDef { id, name, color, order }`，默认预置 6 个（讨论中 / 已接收 / 开发中 / 测试中 / 待投产 / 已投产）。
+- **阶段 ≠ 完成**：需求完成与否由其开发任务进度体现，阶段是独立维度；`已投产` 不等于自动完成。
+- **移除 A 的 `Todo.stage_id/stage_log`**：阶段只在需求上。老 v10 文件里若有这两个字段，serde 默认忽略未知字段，安全丢弃（测试包阶段数据本就无真实内容）。
+- **未归类**：`stage_id = None` 的需求落最左「未归类」列；**新建需求默认未归类**。
+- **交互（本期）**：`gpui_kit` 无原生拖拽 → 需求卡片用 **◀▶ 相邻移列** + 需求详情**阶段下拉**跳任意阶段；指针拖拽作 fast-follow。
 
 ### 14.2 数据模型与迁移
-- `DATA_VERSION` 9 → **10**；`AppData` 新增 `stages: Vec<StageDef>` + `next_stage_id: u64`（均 `serde(default)`）。
-- `Todo` 新增 `stage_id: Option<u64>`（`serde(default)`）+ `stage_log: Vec<StageEvent>`（`serde(default)`）；`StageEvent { at: i64, from: Option<String>, to: Option<String> }` 记**名字快照**（阶段将来改名不影响历史可读）。留痕上限仿 `hand::LOG_CAP`。
-- `normalize()`：老文件 `stages` 为空 → 预置 6 个默认阶段；`stage_id` 指向不存在的阶段 → 回落 `None`（未归类）；`next_stage_id` 兜底 `max+1`。**幂等**。
+- `DATA_VERSION` 10 → **11**。
+- `AppData` 新增 `requirements: Vec<Requirement>` + `next_requirement_id: u64`（`serde(default)`）；保留 `stages` / `next_stage_id`。
+- `Requirement { id, title, notes, source, owner, priority, due_at, list_id, stage_id: Option<u64>, stage_log: Vec<StageEvent>, created_at, completed?, deleted_at }`。`StageEvent` 沿用（`from/to` 存阶段名快照）。
+- `Todo` 新增 `requirement_id: Option<u64>`（`serde(default)`）；**删除** `stage_id` / `stage_log`。
+- `normalize()`：`requirements` 的 `stage_id` 悬空 → 回落 `None`；`list_id` 不存在 → 回落收集箱；`requirement_id` 指向已删需求 → 回落 `None`；`next_requirement_id` 兜底 `max+1`。阶段预置逻辑不变（老库补 6 列）。**幂等**。
 
 ### 14.3 视图与导航
-- 新增 `MainView::Pipeline`：接入 `ALL`（5→6）、`key()`、`rail_label()`（「流水线」=3 字，满足 ≤3 约束）、`formal_name()`、`tip()`、`parse()`（别名 `pipeline/board/看板/流水线`，**不占用 `kanban`**，因测试钉 `parse("kanban")==None`）；`ready()==true`。
-- `view/rail.rs::icon_of` 加图标；`view/main_area.rs` 路由到 `view/pipeline_view::render(app, pal, cx)`。
-- `default_view` 钳位自动跟随 `ALL.len()`，无需改测试（已有测试用 `ALL.len()-1` 表达）。
+- 沿用 `MainView::Pipeline`（已接 `ALL`、`key/label/formal/tip/parse`、图标、路由）。看板**卡片从任务改为需求**。
+- 需求详情面板：展示需求字段 + 阶段下拉 + 其下开发任务清单（`Todo` 中 `requirement_id==本需求`）+「＋开发任务」。
+- 任务详情面板：新增「归属需求」选择（把某任务挂到需求 / 摘出）。
 
 ### 14.4 看板渲染
-- 顶部工具条：标题「流水线」＋过滤（清单 / 负责人 / 标签，复用现有 `owner_matches` 等）＋⚙阶段管理＋＋新需求。
-- 列 = 按 `order` 排列的阶段 + 最左「未归类」；列头 = 色点 + 名 + 计数（未完成任务数，口径同侧边栏）。
-- 卡片 = 该列可见任务：标题、优先级、标签、负责人、截止；已完成 ✓+划掉但留列。
-- 主题：浅 / 深 / AURA / 流畅模式全部复用 `Palette` + `card_shadow/panel_shadow`，不新造配色分支。
+- 顶部工具条：标题「流水线」＋「＋新需求」＋⚙阶段管理＋按负责人范围过滤（沿用 `gantt_filter`）。
+- 列 = 按 `order` 的阶段 + 最左「未归类」；列头 = 色点 + 名 + 该列需求数（未完成口径）。
+- **需求卡片**：标题 + **进度条（已完成开发任务 X/Y）** + 负责人 + 期望上线 + ◀▶；无开发任务时进度显示 0/0。
+- 主题：浅 / 深 / AURA / 流畅模式复用 `Palette` + `card_shadow/panel_shadow`。
 
 ### 14.5 改阶段与留痕
-- ◀▶ 移到相邻阶段，或详情面板下拉选任意阶段 → 追加 `stage_log`（`from→to`, `now`）+ `persist()` + `cx.notify()`。
-- 删除阶段 → 该阶段所有任务 `stage_id = None`（退回未归类），**历史留痕保留**。
+- ◀▶ 相邻移列，或需求详情下拉跳任意阶段 → 追加需求 `stage_log`（`from→to`, `now`）+ `persist()` + `cx.notify()`。
+- 删除阶段 → 该阶段所有需求 `stage_id = None`（退回未归类），历史留痕保留。
 
-### 14.6 阶段管理弹层（仿清单管理）
-- 列阶段（顺序 / 颜色 / 名）；✎ 改名、↑↓ 排序、🗑 删除（二次确认，仿 `pending_field_delete`）、＋添加（名称 + 颜色）。
-- `TodoApp` 新增 UI 态：`show_stage_manage`、`editing_stage`、`new_stage_input`、`stage_name_input`、`pending_stage_delete`、`new_stage_color`。
+### 14.6 阶段管理面板（沿用 A，已实现）
+- 列阶段：✎ 改名、↑↓ 排序、🗑 删除（二次确认）、＋添加（名称 + 颜色）。作用对象从任务改为需求。
 
 ### 14.7 验收（真界面模拟点击 + 截图核对结果态）
-- 迁移：老 `todos.json`（无 stages）打开即出 6 列，不报错、任务不丢。
-- 新任务默认未归类；点 ▶ → 进下一列，详情留痕一条；重启仍在该列（持久化生效）。
-- 下拉跳任意阶段生效并留痕；已完成任务留在原列显示 ✓。
-- 阶段管理：改名同步列头；＋一个新列出现；删一列 → 其任务回未归类、列消失；重启记忆。
-- 过滤：按负责人 / 清单 / 标签，列内卡片与计数正确。
-- 主题：浅 / 深 / AURA 协调；流畅模式去阴影仍可辨列。
+- 迁移：v10 文件（含 `Todo.stage_id`）打开不报错；任务 `stage_id` 被忽略；需求为空、6 列就位。
+- 建需求 → 落未归类；点 ▶ → 进下一列并留痕；重启仍在该列。
+- 需求详情「＋开发任务」建子任务；卡片进度条随子任务完成数变化（X/Y）。
+- 任务详情「归属需求」把已有任务挂到需求 → 该需求进度计入。
+- 阶段管理：改名同步列头；＋新列；删列 → 该列需求退回未归类、列消失；重启记忆。
 - 全单测绿 + 编译零警告。
 
 ### 14.8 明确不在本期
 - 指针拖拽（跨列 + 列内排序）→ fast-follow。
 - 缺陷对象、版本/迭代、投产检查清单、阶段停留超时预警 → 后续期。
-- 与行内 OA / 工单 / 缺陷系统对接 → 后续期。
+- 需求多对多挂任务（一个任务只归属一个需求）→ 后续期。
