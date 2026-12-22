@@ -15,7 +15,13 @@ Rust + GPUI 写的**单机**待办应用，四栏布局（图标栏 / 清单导�
 - 仓库：`https://github.com/Dawn-Fan/ToDo-BuFan`
 - 数据版本 `DATA_VERSION = 9`，v1~v8 的老文件靠 `serde(default)` 直接读，**没有迁移代码**
   （v8 加 `settings`，v9 加 `persons` / `person_fields`；`normalize()` 负责补齐默认列定义）
-- 四个视图：任务列表 / 日历 / 甘特图（日·周·月）/ 统计
+- 五个视图：任务列表 / 日历 / 甘特图（日·周·月）/ 统计 / 人员（人事与设备台账）
+
+### 当前状态与文档地图（接手先扫一眼）
+- 已发到 **v0.3.5**（GitHub Releases v0.3.0–v0.3.5，仓库已**公开**、License **GPL-3.0**）。
+- 最近几轮：附件打开/定位修复(v0.3.2)、人员页布局改版(v0.3.3)、滚动条加宽浅蓝(v0.3.4，**vendored fork `gpui-component`**)、甘特筛选条两行(v0.3.4)、AURA 蓝紫主题+C+柔影(v0.3.5)、甘特条形按标签色、**流畅模式开关**、改截止不再连带开始。
+- 需求与验收（含测试点）：`docs/REQUIREMENTS.md` §13；踩坑与决策：`docs/IMPLEMENTATION-NOTES.md` §35–42；页面框架地图：`docs/UI-STRUCTURE.md`（+ `ui-structure.png`）；发版流程：`docs/RELEASE-PROCESS.md`；界面验收规范：`CONTRIBUTING.md`「界面验收的边界」。
+- ⚠️ 滚动条宽度来自 vendored fork，升级 `gpui-component` 要重打投影改动（见 IMPLEMENTATION-NOTES §38）。
 
 ## 2. 先跑起来（这台机器特有的坑）
 

@@ -1115,3 +1115,15 @@ git config core.hooksPath .githooks
     `Cargo.toml` 用 `[patch.crates-io] gpui-component = { path = "vendor/gpui-component" }` 生效。
     ⚠️ **升级 gpui-component 时**：需把新 crate 源码重新拷进 `vendor/` 并把这段投影改动重打一遍；
     用 `git diff` 对照上游可定位。别只改 Cargo.toml 版本号——那会静默丢掉滚动条定制。
+39. **改截止不再连带开始**：`time_pop_pick_day` 与输入提交两处 Due 分支原先调 `shift_start_for_new_due`
+    把整段平移（本意保工期），用户判为缺陷 → 改为只写 `due`、`start` 原样保留；倒挂仍由
+    `normalize_time_pair` 兜底（把开始挪到截止前一天并提示）。`shift_start_for_new_due` 现仅测试引用。
+40. **AURA 主题**：根背景用 `linear_gradient`（GPUI 该函数**只接两个色标**，三段渐变要拆或取两端）；
+    半透明面板叠在渐变上近似玻璃，但 **GPUI 无 `backdrop-filter`**，做不了真磨砂（背景不会被糊）。
+    颜色/圆角/阴影 token 全在 `view/palette.rs`（`Palette.is_dark` / `Palette.smooth` 驱动）。
+41. **流畅模式**（`Settings.smooth_mode`）：GPUI 只要窗口脏了就**整窗重合成**，半透明层 + `box_shadow`
+    模糊是每帧最贵的部分，会同时拖慢 hover 与甘特拖拽。开关把面板 alpha 拉满 + `card_shadow/panel_shadow`
+    返回空 vec，只留便宜渐变。阴影 helper 统一收 `&Palette`，各视图别各写阴影参数（§4.20 漂移教训）。
+42. **甘特条形按标签色**：`Bar` 加 `tag_color: u32`，`build_bars` 里置 0，视图 `render` 里建
+    `id→tags` 与 `tag名→color` 两张表**线性**解析（勿在 bar 循环里 `filtered.iter().find` 造 O(n²)，
+    见甘特性能链）；无标签回落 `pal.brand`，completed 灰 / overdue 红优先于标签色。

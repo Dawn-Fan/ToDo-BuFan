@@ -11,7 +11,7 @@
 ## 0. 窗口与关键常量
 - 默认窗口 **1280×800**，最小 **1040×620**（`main.rs` 的 `main()` → `WindowOptions`）。
 - 图标栏宽度 = `gantt::RAIL_W`；右侧详情面板主体宽约 **248px**（`detail.rs`）。
-- 颜色 / 主题变量集中在 `view/palette.rs`（浅色 / 深色两套）。
+- 颜色 / 主题变量集中在 `view/palette.rs`（浅色 / 深色两套）。根背景是 `main.rs render()` 里的 `linear_gradient`（GPUI 只接两个色标）；`Palette.is_dark` / `Palette.smooth` 两个标志驱动配色与阴影——**流畅模式**（`Settings.smooth_mode`）开启时 `Palette::smooth()` 把面板改不透明、`card_shadow/panel_shadow` 返回空，省每帧合成。滚动条宽度来自 vendored `gpui-component`（见 IMPLEMENTATION-NOTES §38）。
 
 ## 1. 顶层框架（`main.rs` 的 `render()`）
 整棵树（自上而下、从左到右）：
@@ -63,7 +63,7 @@ root (flex_col)
 6×7 月历网格；每格列当天任务（≤3，多余折成「还有 N 项」）；今天有标记；底部「本月 N 个带日期 / M 天空着」摘要。
 
 ### 甘特图（`view/gantt_view.rs` + `gantt.rs` 布局计算）
-左任务树 + 右时间轴条形，共用同一纵向滚动容器；顶部缩放 / 导航 / 筛选行。条形拖拽的实时预览走 `view/drag_overlay.rs`。
+左任务树 + 右时间轴条形，共用同一纵向滚动容器；顶部**两行**：`toolbar`（缩放 / 导航 / 跳日期）+ `filter_bar`（筛选，按状态/优先级/清单/标签分块、`flex_wrap` 自动换行，不再是单行横向滚动）。条形颜色**跟随任务标签色**（`Bar.tag_color`，视图里按 `todo.tags→TagDef.color` 解析，无标签回落品牌蓝）。条形拖拽的实时预览走 `view/drag_overlay.rs`。
 
 ### 统计（`view/stats_view.rs`）
 概览卡片 → 总体完成率 → 时间分布 → 优先级构成 → 清单负载 → 按负责人负荷条 → **团队负荷看板**（每人一卡：在办/逾期/等我验收/阻塞 + 空闲/正常/过载）。
