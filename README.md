@@ -471,6 +471,7 @@ testkit/           纯逻辑测试工程（独立 workspace，不依赖 GPUI）
 | [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) | 与实现解耦的需求规格，可供其他项目参考还原 |
 | [docs/IMPLEMENTATION-NOTES.md](docs/IMPLEMENTATION-NOTES.md) | 本项目的技术选型、踩坑记录、复用检查表 |
 | [docs/UI-STRUCTURE.md](docs/UI-STRUCTURE.md) | **页面框架地图**：顶层骨架、逐视图分区、常见改动该动哪个文件 |
+| [docs/TEST-CASES.md](docs/TEST-CASES.md) | **测试用例 / QA 清单**：自动化覆盖、逐条手动验收、已知坑回归点 |
 | [docs/PLAN-views-and-time-editing.md](docs/PLAN-views-and-time-editing.md) | 视图 / 时间编辑那一轮的设计与实施记录 |
 | [docs/PLAN-delegation.md](docs/PLAN-delegation.md) | 委派 / 负责人：为什么做成台账、砍掉了什么、验收到哪一步 |
 | [docs/WINDOWS-SDK-RELEASE-BUILD.md](docs/WINDOWS-SDK-RELEASE-BUILD.md) | 装 Windows SDK 补标准 release 的人工步骤与 UAC 授权指引 |

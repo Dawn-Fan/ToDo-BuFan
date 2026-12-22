@@ -22,6 +22,7 @@ mod logic;
 mod model;
 mod nl_time;
 mod people;
+mod single_instance;
 mod theme;
 mod tray;
 mod view;
@@ -3067,6 +3068,8 @@ impl Render for TodoApp {
 }
 
 fn main() {
+    // 单实例：已有实例在跑就提示并退出，避免多开导致同一份 todos.json 被来回覆盖。
+    single_instance::ensure_single_instance();
     // 解析启动参数。解析失败不阻断启动：降级为默认行为并把原因显示在提示条里。
     let (args, parse_error) = match cli::parse(std::env::args().skip(1)) {
         Ok(args) => (args, None),
