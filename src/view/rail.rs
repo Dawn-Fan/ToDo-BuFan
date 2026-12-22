@@ -11,7 +11,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::palette::Palette;
+use super::palette::{card_shadow, Palette};
 use crate::views::MainView;
 use crate::{Nav, SmartList, TodoApp, ViewMode, due_label, logic, truncate};
 
@@ -70,6 +70,7 @@ fn rail_item(
         } else {
             rgba(0x00000000).into()
         })
+        .when(active, |d| d.shadow(card_shadow(pal.is_dark)))
         .hover(|s| s.bg(if active { pal.brand_soft } else { pal.hover }))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -131,6 +132,7 @@ fn rail_icon_button(
         } else {
             rgba(0x00000000).into()
         })
+        .when(active, |d| d.shadow(card_shadow(pal.is_dark)))
         .hover(|s| s.bg(if active { pal.brand_soft } else { pal.hover }))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {

@@ -9,7 +9,7 @@
 //! 而不是抄一份副本。这里只负责组装成 `Palette`，并把常量原样转发出去，
 //! 让 `use super::palette::BRAND` 这类既有写法继续可用。
 
-use gpui_kit::{Hsla, rgb, rgba};
+use gpui_kit::{base::box_shadow, rgba, rgb, BoxShadow, Hsla};
 
 // 只转发**当前有使用方**的常量。`PAD_PANEL` / `PAD_ROW` 定义在 theme 里但还没人用，
 // 先不转发——转发了会触发 unused import 警告，而零警告是本仓库的硬要求（NFR-03）。
@@ -25,6 +25,8 @@ pub const UI_FONT: &str = "Microsoft YaHei UI";
 /// 浅色 / 深色调色板。
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    /// 当前是否深色（供阴影/渐变等按明暗取参数用）。
+    pub is_dark: bool,
     /// 图标栏底色（最左窄栏）
     pub rail_bg: Hsla,
     /// 侧边栏底色
@@ -77,6 +79,7 @@ impl Palette {
     /// 正文/主面板保持高对比（近不透明），只在 rail / 侧栏 / 详情这类"外壳"用较低不透明度透出渐变。
     pub fn light() -> Self {
         Self {
+            is_dark: false,
             // 外壳半透明白，让根背景的粉彩渐变透出来 → 玻璃感
             rail_bg: rgba(0xFFFFFF9E).into(),
             sidebar_bg: rgba(0xFFFFFF8C).into(),
@@ -110,6 +113,7 @@ impl Palette {
     /// 深色同样转 AURA：靛 → 紫渐变底，外壳半透明，正文高对比。
     pub fn dark() -> Self {
         Self {
+            is_dark: true,
             rail_bg: rgba(0x262A4880).into(),
             sidebar_bg: rgba(0x24274473).into(),
             panel_bg: rgba(0x22243CFF).into(),
@@ -136,4 +140,25 @@ impl Palette {
             grad_bottom: rgba(0x251A2CFF).into(),
         }
     }
+}
+
+/// AURA 卡片柔影（明暗感知）——给"浮起"的卡片 / 行 / 胶囊用。
+/// 统一走这里，避免各视图各写一套阴影参数（§4.20 的漂移教训）。
+pub fn card_shadow(dark: bool) -> Vec<BoxShadow> {
+    let c = if dark {
+        rgba(0x00000059)
+    } else {
+        rgba(0x4A558026)
+    };
+    vec![box_shadow(0.0, 3.0, 12.0, -2.0, c.into())]
+}
+
+/// 更强的浮起影——详情面板 / 弹层 / 侧栏这类大容器。
+pub fn panel_shadow(dark: bool) -> Vec<BoxShadow> {
+    let c = if dark {
+        rgba(0x00000066)
+    } else {
+        rgba(0x4A558033)
+    };
+    vec![box_shadow(0.0, 8.0, 22.0, -6.0, c.into())]
 }

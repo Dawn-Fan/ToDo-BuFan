@@ -13,7 +13,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::palette::{Palette, R_CARD, R_CHIP, R_CTRL};
+use super::palette::{panel_shadow, Palette, R_CARD, R_CHIP, R_CTRL};
 use super::widgets::{circle_checkbox, icon_button, progress_bar, tag_chip};
 use crate::model::Priority;
 use crate::{AttachTarget, PopTarget, TodoApp, due_label, gantt, truncate};
@@ -608,6 +608,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             .justify_center()
             .gap(px(12.0))
             .bg(pal.detail_bg)
+            .shadow(panel_shadow(pal.is_dark))
             .border_l_1()
             .border_color(pal.separator)
             .child(
@@ -1315,6 +1316,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .flex()
         .flex_col()
         .bg(pal.detail_bg)
+        .shadow(panel_shadow(pal.is_dark))
         .border_l_1()
         .border_color(pal.separator)
         .child(header)

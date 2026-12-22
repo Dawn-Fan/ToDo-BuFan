@@ -9,7 +9,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::palette::{Palette, R_CARD, R_CHIP, R_CTRL, R_ROW, ROW_H};
+use super::palette::{card_shadow, Palette, R_CARD, R_CHIP, R_CTRL, R_ROW, ROW_H};
 use super::widgets::{
     circle_checkbox, empty_state, icon_button, meta_item, more_tag_chip, priority_bar, split_tags,
     tag_chip,
@@ -152,6 +152,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .h(px(ROW_H))
         .rounded(px(R_CTRL))
         .bg(pal.input_bg)
+        .shadow(card_shadow(pal.is_dark))
         .child(
             svg()
                 .path(IconName::Plus.path())

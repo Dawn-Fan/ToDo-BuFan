@@ -5,7 +5,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::palette::Palette;
+use super::palette::{card_shadow, Palette};
 use super::widgets::{empty_state, progress_bar};
 use crate::model::Priority;
 use crate::{Group, TodoApp, group_of, truncate};
@@ -26,6 +26,7 @@ fn stat_card(
         .p(px(16.0))
         .rounded(px(10.0))
         .bg(pal.panel_bg)
+        .shadow(card_shadow(pal.is_dark))
         .border_1()
         .border_color(pal.border)
         .flex()

@@ -14,7 +14,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::*;
 
-use super::palette::{Palette, R_CARD, R_CHIP, R_CTRL};
+use super::palette::{panel_shadow, Palette, R_CARD, R_CHIP, R_CTRL};
 use super::widgets::empty_state;
 use crate::people::{FieldKind, PersonField};
 use crate::TodoApp;
@@ -305,6 +305,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .flex()
                 .flex_col()
                 .bg(pal.detail_bg)
+                .shadow(panel_shadow(pal.is_dark))
                 .border_l_1()
                 .border_color(pal.separator)
                 .overflow_y_scrollbar()
