@@ -27,6 +27,8 @@ pub const UI_FONT: &str = "Microsoft YaHei UI";
 pub struct Palette {
     /// 当前是否深色（供阴影/渐变等按明暗取参数用）。
     pub is_dark: bool,
+    /// 流畅模式：true 时面板不透明、无阴影（省每帧合成/模糊成本）。
+    pub smooth: bool,
     /// 图标栏底色（最左窄栏）
     pub rail_bg: Hsla,
     /// 侧边栏底色
@@ -80,6 +82,7 @@ impl Palette {
     pub fn light() -> Self {
         Self {
             is_dark: false,
+            smooth: false,
             // 外壳半透明白，让根背景的粉彩渐变透出来 → 玻璃感
             rail_bg: rgba(0xFFFFFF9E).into(),
             sidebar_bg: rgba(0xFFFFFF8C).into(),
@@ -115,6 +118,7 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             is_dark: true,
+            smooth: false,
             rail_bg: rgba(0x262A4880).into(),
             sidebar_bg: rgba(0x24274473).into(),
             panel_bg: rgba(0x22243CCC).into(),
@@ -141,12 +145,29 @@ impl Palette {
             grad_bottom: rgba(0x331E38FF).into(),
         }
     }
+
+    /// 应用「流畅模式」：把外壳/面板改回不透明（去掉每帧半透明合成），
+    /// 阴影由 `card_shadow` / `panel_shadow` 读到 `smooth` 后自动返回空。渐变保留（便宜）。
+    pub fn smooth(mut self, on: bool) -> Self {
+        if on {
+            self.smooth = true;
+            self.rail_bg.a = 1.0;
+            self.sidebar_bg.a = 1.0;
+            self.panel_bg.a = 1.0;
+            self.detail_bg.a = 1.0;
+        }
+        self
+    }
 }
 
 /// AURA 卡片柔影（明暗感知）——给"浮起"的卡片 / 行 / 胶囊用。
 /// 统一走这里，避免各视图各写一套阴影参数（§4.20 的漂移教训）。
-pub fn card_shadow(dark: bool) -> Vec<BoxShadow> {
-    let c = if dark {
+/// 流畅模式（`pal.smooth`）下返回空 vec，直接省掉模糊阴影的合成成本。
+pub fn card_shadow(pal: &Palette) -> Vec<BoxShadow> {
+    if pal.smooth {
+        return Vec::new();
+    }
+    let c = if pal.is_dark {
         rgba(0x00000059)
     } else {
         rgba(0x4A558026)
@@ -154,9 +175,12 @@ pub fn card_shadow(dark: bool) -> Vec<BoxShadow> {
     vec![box_shadow(0.0, 3.0, 12.0, -2.0, c.into())]
 }
 
-/// 更强的浮起影——详情面板 / 弹层 / 侧栏这类大容器。
-pub fn panel_shadow(dark: bool) -> Vec<BoxShadow> {
-    let c = if dark {
+/// 更强的浮起影——详情面板 / 弹层 / 侧栏这类大容器。流畅模式下同样返回空。
+pub fn panel_shadow(pal: &Palette) -> Vec<BoxShadow> {
+    if pal.smooth {
+        return Vec::new();
+    }
+    let c = if pal.is_dark {
         rgba(0x00000066)
     } else {
         rgba(0x4A558033)

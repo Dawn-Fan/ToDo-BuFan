@@ -152,7 +152,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         .h(px(ROW_H))
         .rounded(px(R_CTRL))
         .bg(pal.input_bg)
-        .shadow(card_shadow(pal.is_dark))
+        .shadow(card_shadow(pal))
         .child(
             svg()
                 .path(IconName::Plus.path())

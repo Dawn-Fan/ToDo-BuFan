@@ -26,7 +26,7 @@ fn stat_card(
         .p(px(16.0))
         .rounded(px(10.0))
         .bg(pal.panel_bg)
-        .shadow(card_shadow(pal.is_dark))
+        .shadow(card_shadow(pal))
         .border_1()
         .border_color(pal.border)
         .flex()

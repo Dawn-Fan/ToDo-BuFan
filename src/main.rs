@@ -299,6 +299,7 @@ pub enum SettingKey {
     TagsPerRow,
     Autostart,
     CloseToTaskbar,
+    SmoothMode,
 }
 
 /// 把设置里存的视图编号还原成 `MainView`。越界值返回 `None`，
@@ -1926,8 +1927,17 @@ impl TodoApp {
             SettingKey::ScrollbarMode => s.scrollbar_mode = (s.scrollbar_mode + 1) % 3,
             SettingKey::DefaultView => s.default_view = (s.default_view + 1) % 4,
             SettingKey::DefaultZoom => s.default_zoom = (s.default_zoom + 1) % 3,
+            SettingKey::SmoothMode => s.smooth_mode = !s.smooth_mode,
             _ => {}
         });
+        if matches!(key, SettingKey::SmoothMode) {
+            self.hint = Some(SharedString::from(if self.data.settings.smooth_mode {
+                "流畅模式已开启：面板不透明、无阴影（渐变保留），更省 CPU"
+            } else {
+                "流畅模式已关闭：恢复玻璃质感与卡片柔影"
+            }));
+            cx.notify();
+        }
     }
 
     /// 应用设置里的回收站保留策略（改完立刻清一次，用户能马上看到条数变化）。
@@ -2811,7 +2821,8 @@ impl Render for TodoApp {
             Palette::dark()
         } else {
             Palette::light()
-        };
+        }
+        .smooth(self.data.settings.smooth_mode);
 
         // 标题栏必须真的渲染出来：窗口用的是自绘标题栏（appears_transparent），
         // 只设置 WindowOptions 而不渲染 TitleBar 元素的话，系统标题栏被隐藏后

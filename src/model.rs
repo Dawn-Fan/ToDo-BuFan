@@ -415,6 +415,10 @@ pub struct Settings {
     /// 默认开。关掉后不再自动弹，铃铛提醒中心照常可手动打开。
     #[serde(default = "default_true")]
     pub daily_digest: bool,
+    /// 流畅模式：开启后面板改回不透明、关掉卡片阴影，只保留便宜的渐变底色。
+    /// GPUI 每帧重合成整窗，半透明层 + 模糊阴影是最贵的部分；机器弱或嫌卡就开这个。
+    #[serde(default)]
+    pub smooth_mode: bool,
 }
 
 fn default_true() -> bool {
@@ -470,6 +474,7 @@ impl Default for Settings {
             autostart: false,
             close_to_taskbar: default_true(),
             daily_digest: default_true(),
+            smooth_mode: false,
         }
     }
 }

@@ -70,7 +70,7 @@ fn rail_item(
         } else {
             rgba(0x00000000).into()
         })
-        .when(active, |d| d.shadow(card_shadow(pal.is_dark)))
+        .when(active, |d| d.shadow(card_shadow(pal)))
         .hover(|s| s.bg(if active { pal.brand_soft } else { pal.hover }))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -132,7 +132,7 @@ fn rail_icon_button(
         } else {
             rgba(0x00000000).into()
         })
-        .when(active, |d| d.shadow(card_shadow(pal.is_dark)))
+        .when(active, |d| d.shadow(card_shadow(pal)))
         .hover(|s| s.bg(if active { pal.brand_soft } else { pal.hover }))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {

@@ -255,6 +255,14 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         pal,
         toggle_btn(1, SettingKey::ScrollbarMode, pal, cx),
     ));
+    body = body.child(setting_row(
+        20,
+        "流畅模式",
+        "开启后面板改回不透明、去掉卡片阴影，只保留渐变——机器弱或觉得卡时打开，能明显省每帧合成开销",
+        if s.smooth_mode { "开" } else { "关" }.to_string(),
+        pal,
+        toggle_btn(20, SettingKey::SmoothMode, pal, cx),
+    ));
 
     body = body.child(section("启动", pal));
     body = body.child(setting_row(

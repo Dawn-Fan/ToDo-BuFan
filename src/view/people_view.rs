@@ -305,7 +305,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .flex()
                 .flex_col()
                 .bg(pal.detail_bg)
-                .shadow(panel_shadow(pal.is_dark))
+                .shadow(panel_shadow(pal))
                 .border_l_1()
                 .border_color(pal.separator)
                 .overflow_y_scrollbar()
