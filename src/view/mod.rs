@@ -17,6 +17,7 @@ pub mod gantt_view;
 pub mod main_area;
 pub mod palette;
 pub mod people_view;
+pub mod pipeline_view;
 pub mod rail;
 pub mod settings_view;
 pub mod sidebar;

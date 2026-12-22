@@ -12,16 +12,18 @@ pub enum MainView {
     Tasks,
     Calendar,
     Gantt,
+    Pipeline,
     Stats,
     People,
 }
 
 impl MainView {
     /// 全部视图，按图标栏顺序。
-    pub const ALL: [MainView; 5] = [
+    pub const ALL: [MainView; 6] = [
         MainView::Tasks,
         MainView::Calendar,
         MainView::Gantt,
+        MainView::Pipeline,
         MainView::Stats,
         MainView::People,
     ];
@@ -32,6 +34,7 @@ impl MainView {
             MainView::Tasks => "tasks",
             MainView::Calendar => "calendar",
             MainView::Gantt => "gantt",
+            MainView::Pipeline => "pipeline",
             MainView::Stats => "stats",
             MainView::People => "people",
         }
@@ -43,6 +46,7 @@ impl MainView {
             MainView::Tasks => "任务",
             MainView::Calendar => "日历",
             MainView::Gantt => "甘特图",
+            MainView::Pipeline => "流水线",
             MainView::Stats => "统计",
             MainView::People => "人员",
         }
@@ -54,6 +58,7 @@ impl MainView {
             MainView::Tasks => "任务列表",
             MainView::Calendar => "日历",
             MainView::Gantt => "甘特图",
+            MainView::Pipeline => "流水线看板",
             MainView::Stats => "统计",
             MainView::People => "人员档案",
         }
@@ -65,6 +70,7 @@ impl MainView {
             MainView::Tasks => "按清单和分组管理待办",
             MainView::Calendar => "月历视图，看每天安排",
             MainView::Gantt => "时间轴、排期跨度与依赖关系",
+            MainView::Pipeline => "需求按阶段流转：讨论→接收→开发→测试→投产",
             MainView::Stats => "完成率、时间分布与清单负载",
             MainView::People => "人事与设备台账：联系方式、桌面账号、资产编号",
         }
@@ -91,6 +97,8 @@ impl MainView {
             "tasks" | "task" | "list" | "任务" | "任务列表" => Some(MainView::Tasks),
             "calendar" | "cal" | "日历" | "月历" | "month" => Some(MainView::Calendar),
             "gantt" | "chart" | "甘特" | "甘特图" => Some(MainView::Gantt),
+            // 刻意不接 "kanban"：既有测试钉死 parse("kanban")==None（列名保留给将来真正的看板拖拽视图）
+            "pipeline" | "board" | "流水线" | "流水线看板" | "交付" => Some(MainView::Pipeline),
             "stats" | "stat" | "statistics" | "统计" => Some(MainView::Stats),
             "people" | "person" | "staff" | "人员" | "人事" | "人员管理" => Some(MainView::People),
             _ => None,

@@ -33,6 +33,7 @@ fn icon_of(view: MainView) -> IconName {
         MainView::Tasks => IconName::ListTodo,
         MainView::Calendar => IconName::CalendarDays,
         MainView::Gantt => IconName::ChartGantt,
+        MainView::Pipeline => IconName::SquareKanban,
         MainView::Stats => IconName::ChartColumnBig,
         MainView::People => IconName::Users,
     }

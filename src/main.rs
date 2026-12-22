@@ -230,6 +230,21 @@ pub struct TodoApp {
     /// 二次确认待命：删除档案 / 删除自定义列都是不可逆的。
     pub pending_person_delete: Option<u64>,
     pub pending_field_delete: Option<String>,
+    // ── 流水线看板（v10）────────────────────────────────
+    /// 阶段管理面板是否展开（内联在看板顶部，不用弹窗）。
+    pub show_stage_manage: bool,
+    /// 正在就地改名的阶段 ID。
+    pub editing_stage: Option<u64>,
+    /// 阶段改名输入框（一格共用一个，进编辑态灌入当前名）。
+    pub stage_name_input: Entity<InputState>,
+    /// 新建阶段名称输入框。
+    pub new_stage_input: Entity<InputState>,
+    /// 是否展开「新建阶段」表单。
+    pub show_new_stage: bool,
+    /// 新建阶段选中的颜色。
+    pub new_stage_color: u32,
+    /// 二次确认待删的阶段 ID（删除不可逆，先把其任务退回未归类）。
+    pub pending_stage_delete: Option<u64>,
     pub scrollbar_mode: u8,
     /// 关闭行为的镜像。关闭钩子的闭包在实体建好之前就要注册，
     /// 里面读不到 `self.data.settings`，所以用共享 Cell 传值。
@@ -412,6 +427,10 @@ impl TodoApp {
         let list_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("清单名称"));
         let gantt_jump_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("跳到：下周一 / 2027-01-05"));
+        // 流水线：改名一格共用一个输入实体；新建阶段一个独立输入。
+        let stage_name_input = cx.new(|cx| InputState::new(window, cx));
+        let new_stage_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("新阶段名，例如：灰度中"));
 
         // 启动参数里的导航项可能已经不存在（比如清单被删了），降级到「所有」并给出提示
         let mut hint: Option<SharedString> = None;
@@ -547,6 +566,13 @@ impl TodoApp {
             new_field_secret: false,
             pending_person_delete: None,
             pending_field_delete: None,
+            show_stage_manage: false,
+            editing_stage: None,
+            stage_name_input,
+            new_stage_input,
+            show_new_stage: false,
+            new_stage_color: view::palette::LIST_COLORS[0],
+            pending_stage_delete: None,
             now: Local::now().timestamp(),
         };
         // 托盘线程只能通过原子标志说话，主线程这边用短周期定时器轮询。
@@ -1709,6 +1735,154 @@ impl TodoApp {
     pub fn recolor_list(&mut self, id: u64, color: u32, cx: &mut Context<Self>) {
         if let Some(l) = self.data.lists.iter_mut().find(|l| l.id == id) {
             l.color = color;
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    // ── 流水线看板处理（v10）─────────────────────────────
+    // 第一期用「卡片 ◀▶ 相邻移列」改阶段：gpui_kit 0.3.9 无原生拖拽，指针拖拽作 fast-follow。
+
+    /// 看板要显示的任务：全部未删除、尊重负责人范围过滤；**不**按智能清单过滤——
+    /// 交付看板看的是全流程，跟着「已过期」这类导航过滤会漏掉别的阶段。
+    pub fn pipeline_todos(&self) -> Vec<&Todo> {
+        self.data
+            .todos
+            .iter()
+            .filter(|t| !t.is_deleted())
+            .filter(|t| self.gantt_filter.accepts_owner(&t.owner))
+            .collect()
+    }
+
+    /// 卡片 ◀▶：沿阶段顺序相邻移动，成功则留痕 + 落盘。
+    pub fn board_move_stage(&mut self, todo_id: u64, dir: i64, cx: &mut Context<Self>) {
+        let now = Local::now().timestamp();
+        if self.data.move_stage_of_todo(todo_id, dir, now) {
+            self.persist();
+            cx.notify();
+        }
+    }
+
+    /// 直接设到某个阶段（详情下拉 / 将来拖拽落点都用它）。
+    pub fn board_set_stage(&mut self, todo_id: u64, stage: Option<u64>, cx: &mut Context<Self>) {
+        let now = Local::now().timestamp();
+        if self.data.set_stage(todo_id, stage, now) {
+            self.persist();
+            cx.notify();
+        }
+    }
+
+    /// 展开 / 收起阶段管理面板（内联，不是弹窗）。收起时清掉编辑与删除待命。
+    pub fn toggle_stage_manage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_stage_manage = !self.show_stage_manage;
+        if !self.show_stage_manage {
+            self.editing_stage = None;
+            self.show_new_stage = false;
+            self.pending_stage_delete = None;
+            self.blur_inputs(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 展开「新建阶段」表单。
+    pub fn start_new_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_new_stage = true;
+        self.editing_stage = None;
+        self.new_stage_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// 取消新建 / 改名表单。
+    pub fn cancel_stage_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_new_stage = false;
+        self.editing_stage = None;
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 提交新建阶段。重名 / 空名给提示、不关表单（让用户能直接改）。
+    pub fn create_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_stage_input.read(cx).value().trim().to_string();
+        match self.data.add_stage(&name, self.new_stage_color) {
+            Ok(_) => {
+                self.new_stage_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.show_new_stage = false;
+                self.persist();
+                self.hint = Some(SharedString::from(format!("已添加阶段「{name}」")));
+            }
+            Err(e) => self.hint = Some(SharedString::from(e)),
+        }
+        cx.notify();
+    }
+
+    /// 进入某阶段改名：把当前名灌进输入框。
+    pub fn start_rename_stage(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.data.stage_name(id).unwrap_or_default();
+        self.editing_stage = Some(id);
+        self.show_new_stage = false;
+        self.pending_stage_delete = None;
+        self.stage_name_input
+            .update(cx, |s, cx| s.set_value(name, window, cx));
+        cx.notify();
+    }
+
+    /// 提交改名。
+    pub fn commit_rename_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.editing_stage else {
+            return;
+        };
+        let name = self.stage_name_input.read(cx).value().trim().to_string();
+        match self.data.rename_stage(id, &name) {
+            Ok(()) => {
+                self.editing_stage = None;
+                self.persist();
+            }
+            Err(e) => self.hint = Some(SharedString::from(e)),
+        }
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 相邻排序（↑↓）。
+    pub fn reorder_stage(&mut self, id: u64, delta: i64, cx: &mut Context<Self>) {
+        if self.data.move_stage_order(id, delta) {
+            self.persist();
+            cx.notify();
+        }
+    }
+
+    /// 点删除：进入二次确认待命（同列只能待命一条）。
+    pub fn ask_delete_stage(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.pending_stage_delete = if self.pending_stage_delete == Some(id) {
+            None
+        } else {
+            Some(id)
+        };
+        self.editing_stage = None;
+        cx.notify();
+    }
+
+    /// 确认删除阶段：其任务退回未归类，返回受影响条数写进提示。
+    pub fn confirm_delete_stage(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.pending_stage_delete else {
+            return;
+        };
+        let name = self.data.stage_name(id).unwrap_or_default();
+        let moved = self.data.remove_stage(id);
+        self.pending_stage_delete = None;
+        self.persist();
+        self.hint = Some(SharedString::from(format!(
+            "已删除阶段「{name}」，{moved} 条退回未归类"
+        )));
+        cx.notify();
+    }
+
+    /// 改阶段颜色。
+    pub fn recolor_stage(&mut self, id: u64, color: u32, cx: &mut Context<Self>) {
+        if let Some(s) = self.data.stages.iter_mut().find(|s| s.id == id) {
+            s.color = color;
         }
         self.persist();
         cx.notify();

@@ -3,7 +3,7 @@
 //! 支持的写法：`--key=value` 与 `--key value` 两种形式等价。
 //!
 //! ```text
-//! --view=tasks|calendar|gantt|stats|people   启动后直接进入指定视图
+//! --view=tasks|calendar|gantt|pipeline|stats|people   启动后直接进入指定视图
 //! --nav=all|today|overdue|awaiting|next7|inbox|done|trash|list:<id>|tag:<名称>
 //! --data=<路径>                改用指定的数据文件（不写则用默认位置）
 //! --dark                       以深色主题启动
@@ -119,7 +119,7 @@ pub fn parse_priority_list(text: &str) -> Result<Vec<String>, String> {
 pub const USAGE: &str = "\
 用法：todo-bufan [参数]
 
-  --view=tasks|calendar|gantt|stats|people  启动后直接进入指定视图
+  --view=tasks|calendar|gantt|pipeline|stats|people  启动后直接进入指定视图
   --settings                  启动即打开设置面板
   --nav=<导航>                all | today | overdue | awaiting | next7 | inbox
                               | done | trash | list:<ID> | tag:<名称>
@@ -189,7 +189,7 @@ where
             "--view" => {
                 let v = take_value(key)?;
                 let view = ViewArg::parse(&v)
-                    .ok_or_else(|| format!("未知的视图「{v}」，可选 tasks / calendar / gantt / stats / people"))?;
+                    .ok_or_else(|| format!("未知的视图「{v}」，可选 tasks / calendar / gantt / pipeline / stats / people"))?;
                 out.view = Some(view);
             }
             "--nav" => {
@@ -283,7 +283,10 @@ mod tests {
     #[test]
     fn view_labels_are_distinct_and_chinese() {
         let labels = ViewArg::ALL.map(|v| v.formal_name());
-        assert_eq!(labels, ["任务列表", "日历", "甘特图", "统计", "人员档案"]);
+        assert_eq!(
+            labels,
+            ["任务列表", "日历", "甘特图", "流水线看板", "统计", "人员档案"]
+        );
         // 提示条里出现的是正式名，不能和图标栏小字混用
         assert_ne!(ViewArg::Tasks.formal_name(), ViewArg::Tasks.rail_label());
     }
