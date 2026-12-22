@@ -295,6 +295,8 @@ pub struct Bar {
     pub completed: bool,
     /// 优先级
     pub priority: crate::model::Priority,
+    /// 条形取色用的标签色（任务第一个有定义颜色的标签）；0 = 无标签，视图回落品牌蓝。
+    pub tag_color: u32,
     /// 任务标题
     pub title: String,
 }
@@ -659,6 +661,7 @@ pub fn build_bars(todos: &[&Todo], timeline: &Timeline) -> Vec<Bar> {
             overdue: t.is_overdue(),
             completed: t.completed,
             priority: t.priority,
+            tag_color: 0,
             title: t.title.clone(),
         });
     }

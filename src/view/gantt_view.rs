@@ -52,7 +52,27 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             &titles,
             app.data.settings.bar_title_chars,
         );
-    let bars = build_bars(&filtered, &timeline);
+    let mut bars = build_bars(&filtered, &timeline);
+    // 条形按标签色上色：取任务第一个有定义颜色的标签；无标签留 0（渲染回落品牌蓝）。
+    // 用 app 自己的标签调色板，和标签胶囊同色 → 协调。先建两张表，保持每帧线性。
+    {
+        let mut color_of: HashMap<&str, u32> = HashMap::new();
+        for td in &app.data.tags {
+            color_of.insert(td.name.as_str(), td.color);
+        }
+        let mut tags_of: HashMap<u64, &Vec<String>> = HashMap::new();
+        for t in &filtered {
+            tags_of.insert(t.id, &t.tags);
+        }
+        for b in &mut bars {
+            if let Some(tg) = tags_of.get(&b.todo_id) {
+                b.tag_color = tg
+                    .iter()
+                    .find_map(|n| color_of.get(n.as_str()).copied())
+                    .unwrap_or(0);
+            }
+        }
+    }
     // 每帧先把 bars 收成 id→&Bar 的表，后续查表 O(1)。条形上百根时，
     // 逐条 `bars.iter().find/any` 是 O(n²)，而拖动会每帧触发一次重渲染——
     // 这是拖拽 CPU 峰值的主要来源之一，换成哈希表后每帧线性。
@@ -606,8 +626,10 @@ fn grid_background(
                     pal.text_quaternary
                 } else if b.overdue {
                     pal.danger
+                } else if b.tag_color != 0 {
+                    rgb(b.tag_color).into()
                 } else {
-                    rgb(crate::priority_color(b.priority)).into()
+                    pal.brand
                 };
                 Some(Hit {
                     row: i,
@@ -721,8 +743,10 @@ fn bar_element(
         pal.text_quaternary
     } else if b.overdue {
         pal.danger
+    } else if b.tag_color != 0 {
+        rgb(b.tag_color).into()
     } else {
-        rgb(crate::priority_color(b.priority)).into()
+        pal.brand
     };
     let track = Hsla { a: 0.22, ..base };
     let ratio = (b.progress.min(100) as f32) / 100.0;
