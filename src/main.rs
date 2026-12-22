@@ -3448,12 +3448,12 @@ fn main() {
         .run(move |cx| {
             init(cx);
             apply_apple_theme(args.dark, MacAccentColor::Blue, cx);
-            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1600.0), px(1000.0)), cx);
             let mut titlebar = TitleBar::title_bar_options();
             titlebar.title = Some("Todo不烦".into());
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(1040.0), px(620.0))),
+                window_min_size: Some(size(px(1200.0), px(720.0))),
                 window_background: WindowBackgroundAppearance::Opaque,
                 titlebar: Some(titlebar),
                 app_id: Some("todo-bufan".into()),

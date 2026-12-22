@@ -17,7 +17,7 @@ use super::widgets::{circle_checkbox, color_picker, hint_bar};
 use crate::model::Requirement;
 use crate::{due_label, priority_color, truncate, TodoApp};
 
-const COL_W: f32 = 240.0;
+const MIN_COL: f32 = 220.0;
 const CARD_R: f32 = 11.0;
 const DETAIL_W: f32 = 330.0;
 
@@ -200,8 +200,8 @@ fn column(
     let count = cards.len();
 
     let mut col = div()
-        .w(px(COL_W))
-        .flex_none()
+        .flex_1()
+        .min_w(px(MIN_COL))
         .h_full()
         .flex()
         .flex_col()
@@ -369,7 +369,7 @@ fn req_card(r: &Requirement, app: &TodoApp, pal: &Palette, cx: &mut Context<Todo
                 .child(
                     div()
                         .h_full()
-                        .w(px((COL_W - 20.0) * ratio / 100.0))
+                        .w(relative(ratio / 100.0))
                         .rounded(px(R_CHIP))
                         .bg(pal.success),
                 ),
