@@ -84,8 +84,9 @@ impl Palette {
             rail_bg: rgba(0xFFFFFF9E).into(),
             sidebar_bg: rgba(0xFFFFFF8C).into(),
             // 主内容区近不透明，保证密集列表可读
-            panel_bg: rgba(0xFFFFFFFF).into(),
-            detail_bg: rgba(0xFFFFFFF2).into(),
+            // 主内容区也半透明，让根背景的渐变透出来（之前纯白盖死，渐变看不见）
+            panel_bg: rgba(0xFFFFFFF0).into(),
+            detail_bg: rgba(0xFFFFFFE6).into(),
             text: rgba(0x2A2C3EFF).into(),
             text_secondary: rgba(0x565A78FF).into(),
             text_tertiary: rgba(0x8A8FA8FF).into(),
@@ -104,9 +105,9 @@ impl Palette {
             success: rgb(SUCCESS).into(),
             grid: rgba(0xEDE9F5FF).into(),
             weekend: rgba(0xF1EDF8FF).into(),
-            // 淡紫 → 淡桃（linear_gradient 只接两个色标）
-            grad_top: rgba(0xEEF1FBFF).into(),
-            grad_bottom: rgba(0xFDEEE6FF).into(),
+            // 淡蓝紫 → 淡桃（明显可辨，之前太接近白）
+            grad_top: rgba(0xD8E1FEFF).into(),
+            grad_bottom: rgba(0xFBE0D2FF).into(),
         }
     }
 
@@ -116,8 +117,8 @@ impl Palette {
             is_dark: true,
             rail_bg: rgba(0x262A4880).into(),
             sidebar_bg: rgba(0x24274473).into(),
-            panel_bg: rgba(0x22243CFF).into(),
-            detail_bg: rgba(0x242744E6).into(),
+            panel_bg: rgba(0x22243CCC).into(),
+            detail_bg: rgba(0x242744CC).into(),
             text: rgba(0xECEEF8FF).into(),
             text_secondary: rgba(0xB8BCD6FF).into(),
             text_tertiary: rgba(0x8C90AEFF).into(),
@@ -135,9 +136,9 @@ impl Palette {
             success: rgb(SUCCESS).into(),
             grid: rgba(0x2E3252FF).into(),
             weekend: rgba(0x282B46FF).into(),
-            // 深靛 → 暗梅
-            grad_top: rgba(0x141629FF).into(),
-            grad_bottom: rgba(0x251A2CFF).into(),
+            // 深靛 → 暗梅（更明显）
+            grad_top: rgba(0x1A1E3EFF).into(),
+            grad_bottom: rgba(0x331E38FF).into(),
         }
     }
 }

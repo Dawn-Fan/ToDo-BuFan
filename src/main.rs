@@ -1516,13 +1516,10 @@ impl TodoApp {
         self.set_todo_time(id, start, due, cx);
     }
 
-    /// 点月历格子：只换日期，保留原来的时分；原来没有时间则给兜底时刻。
+    /// 点月历格子：只换被编辑那一端的**日期**，保留原来的时分；另一端原样不动。
     ///
-    /// 两端行为刻意不同：
-    /// - 编辑**截止**时点日期 = 整段平移（开始跟着挪同样天数）。
-    ///   常见意图是「这件事改到下周了」，工期不该被悄悄改掉。
-    /// - 编辑**开始**时点日期 = 只动开始。
-    ///   意图是「晚点开工」，截止不能被牵连。
+    /// 改截止 = 只挪截止，开始保持（用户反馈：改截止把开始也带着走是缺陷）。
+    /// 若新截止早于开始，由 `set_todo_time` 里的 `normalize_time_pair` 兜底并提示。
     pub fn time_pop_pick_day(&mut self, id: u64, day: NaiveDate, cx: &mut Context<Self>) {
         let Some(todo) = self.data.todo_by_id(id) else {
             return;
@@ -1533,8 +1530,7 @@ impl TodoApp {
                 let Some(new_due) = gantt::keep_time_on(day, due.or(start), 18) else {
                     return;
                 };
-                let new_start = gantt::shift_start_for_new_due(start, due, new_due);
-                self.set_todo_time(id, new_start, Some(new_due), cx);
+                self.set_todo_time(id, start, Some(new_due), cx);
             }
             PopTarget::Start => {
                 let Some(new_start) = gantt::keep_time_on(day, start.or(due), 9) else {
@@ -1638,8 +1634,8 @@ impl TodoApp {
             None => return,
         };
         let (new_start, new_due) = if self.time_pop_target == PopTarget::Due {
-            // 编辑截止时开始按同样的天数一起挪，保住工期
-            (gantt::shift_start_for_new_due(start, old_due, ts), Some(ts))
+            // 改截止只动截止，开始原样保留（不再整段平移；倒挂由 normalize_time_pair 兜底）
+            (start, Some(ts))
         } else {
             (Some(ts), old_due)
         };
