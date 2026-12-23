@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use super::palette::{card_shadow, panel_shadow, Palette, LIST_COLORS, R_CHIP};
 use super::widgets::{circle_checkbox, color_picker, hint_bar};
-use crate::model::Requirement;
+use crate::model::{Priority, Requirement, Todo};
 use crate::pipeline_hit::ColRect;
 use crate::{due_label, priority_color, truncate, TodoApp};
 
@@ -340,7 +340,7 @@ fn req_card(r: &Requirement, app: &TodoApp, pal: &Palette, cx: &mut Context<Todo
         .on_click(cx.listener(move |this, _, _w, cx| this.select_requirement(id, cx)));
 
     let mut head = div().flex().items_start().gap(px(7.0));
-    if r.priority != crate::model::Priority::None {
+    if r.priority != Priority::None {
         head = head.child(
             div()
                 .size(px(8.0))
@@ -599,6 +599,20 @@ fn requirement_detail(app: &TodoApp, rid: u64, pal: &Palette, cx: &mut Context<T
     );
     for t in tasks.iter() {
         let tid = t.id;
+        if app.editing_dev_task == Some(tid) {
+            panel = panel.child(dev_task_editor(t, app, pal, cx));
+            continue;
+        }
+        let owner_tag = if t.owner.trim().is_empty() {
+            Empty.into_any_element()
+        } else {
+            div()
+                .text_size(px(10.5))
+                .flex_none()
+                .text_color(pal.text_tertiary)
+                .child(truncate(t.owner.trim(), 5))
+                .into_any_element()
+        };
         panel = panel.child(
             div()
                 .id(("devtask", tid))
@@ -626,9 +640,21 @@ fn requirement_detail(app: &TodoApp, rid: u64, pal: &Palette, cx: &mut Context<T
                         .overflow_hidden()
                         .child(truncate(&t.title, 22)),
                 )
-                .child(icon_btn(("devunlink", tid), IconName::X, pal, cx, move |this, _w, cx| {
-                    this.set_task_requirement(tid, None, cx)
-                })),
+                .child(owner_tag)
+                .child(icon_btn(
+                    ("devedit", tid),
+                    IconName::Pencil,
+                    pal,
+                    cx,
+                    move |this, window, cx| this.start_edit_dev_task(tid, window, cx),
+                ))
+                .child(icon_btn(
+                    ("devunlink", tid),
+                    IconName::X,
+                    pal,
+                    cx,
+                    move |this, _w, cx| this.set_task_requirement(tid, None, cx),
+                )),
         );
     }
     panel = panel.child(
@@ -664,6 +690,214 @@ fn requirement_detail(app: &TodoApp, rid: u64, pal: &Palette, cx: &mut Context<T
     );
 
     panel.into_any_element()
+}
+
+/// 开发任务就地编辑卡：标题 / 负责人 / 优先级 / 期望完成 / 备注。
+/// 负责人、优先级点击即时生效；标题/期望完成/备注点「保存」写回。深层字段走「完整编辑」。
+fn dev_task_editor(
+    t: &Todo,
+    app: &TodoApp,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+) -> AnyElement {
+    let tid = t.id;
+    let owners = app.data.owners.clone();
+    let cur_owner = t.owner.clone();
+
+    let label = |txt: &'static str| {
+        div()
+            .text_size(px(10.5))
+            .w(px(46.0))
+            .flex_none()
+            .text_color(pal.text_tertiary)
+            .child(txt)
+    };
+
+    // 负责人芯片（含「无」清空）
+    let mut chiprow = div().flex().flex_wrap().gap(px(5.0)).flex_1().min_w(px(0.0));
+    chiprow = chiprow.child(tiny_chip(
+        "chip-owner-none",
+        "无",
+        cur_owner.trim().is_empty(),
+        pal,
+        cx,
+        move |this, cx| this.set_dev_task_owner(tid, String::new(), cx),
+    ));
+    for (i, name) in owners.iter().enumerate() {
+        let n = name.clone();
+        let on = cur_owner == *name;
+        chiprow = chiprow.child(tiny_chip(("chip-owner", i), n.clone(), on, pal, cx, move |this, cx| {
+            this.set_dev_task_owner(tid, n.clone(), cx)
+        }));
+    }
+
+    // 优先级分段
+    let prirow = div().flex().items_center().gap(px(5.0)).flex_1().min_w(px(0.0));
+    let prirow = prirow
+        .child(tiny_chip("chip-pri-high", "高", t.priority == Priority::High, pal, cx, move |this, cx| {
+            this.set_dev_task_priority(tid, Priority::High, cx)
+        }))
+        .child(tiny_chip("chip-pri-mid", "中", t.priority == Priority::Medium, pal, cx, move |this, cx| {
+            this.set_dev_task_priority(tid, Priority::Medium, cx)
+        }))
+        .child(tiny_chip("chip-pri-low", "低", t.priority == Priority::Low, pal, cx, move |this, cx| {
+            this.set_dev_task_priority(tid, Priority::Low, cx)
+        }))
+        .child(tiny_chip("chip-pri-none", "无", t.priority == Priority::None, pal, cx, move |this, cx| {
+            this.set_dev_task_priority(tid, Priority::None, cx)
+        }));
+
+    div()
+        .id(("devedit", tid))
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .p(px(10.0))
+        .rounded(px(9.0))
+        .bg(pal.panel_bg)
+        .border_1()
+        .border_color(pal.brand)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(label("标题"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Input::new(&app.dev_title_input).appearance(true).bordered(true)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6.0))
+                .child(label("负责人"))
+                .child(chiprow),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(label("优先级"))
+                .child(prirow),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(label("期望完成"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Input::new(&app.dev_due_input).appearance(true).bordered(true)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6.0))
+                .child(label("备注"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Input::new(&app.dev_notes_input).appearance(true).bordered(true)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .pt(px(2.0))
+                .child(
+                    div()
+                        .id(("devsave", tid))
+                        .h(px(26.0))
+                        .px(px(13.0))
+                        .rounded(px(R_CHIP))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .bg(pal.brand)
+                        .text_size(px(11.5))
+                        .text_color(rgb(0xFFFFFF))
+                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                            this.commit_edit_dev_task(window, cx)
+                        }))
+                        .child("保存"),
+                )
+                .child(
+                    div()
+                        .id(("devcancel", tid))
+                        .h(px(26.0))
+                        .px(px(11.0))
+                        .rounded(px(R_CHIP))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .bg(pal.chip_bg)
+                        .text_size(px(11.5))
+                        .text_color(pal.text_secondary)
+                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                            this.cancel_edit_dev_task(window, cx)
+                        }))
+                        .child("取消"),
+                )
+                .child(
+                    div()
+                        .id(("devfull", tid))
+                        .flex_1()
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(pal.brand)
+                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                            this.open_task_full_edit(tid, window, cx)
+                        }))
+                        .child("完整编辑（子任务/标签/依赖）↗"),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 编辑卡里的小芯片（负责人 / 优先级）。
+fn tiny_chip(
+    id: impl Into<ElementId> + 'static,
+    text: impl Into<SharedString>,
+    on: bool,
+    pal: &Palette,
+    cx: &mut Context<TodoApp>,
+    on_click: impl Fn(&mut TodoApp, &mut Context<TodoApp>) + 'static,
+) -> impl IntoElement {
+    let shown: SharedString = text.into();
+    div()
+        .id(id)
+        .h(px(24.0))
+        .px(px(9.0))
+        .rounded(px(R_CHIP))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .flex_none()
+        .bg(if on { pal.brand_soft } else { pal.chip_bg })
+        .border_1()
+        .border_color(if on { pal.brand } else { pal.border })
+        .text_size(px(11.0))
+        .text_color(if on { pal.brand } else { pal.text_secondary })
+        .on_click(cx.listener(move |this, _ev, _w, cx| on_click(this, cx)))
+        .child(shown)
 }
 
 /// 一行可编辑字段：非编辑态显示文本 + ✎；编辑态显示输入框 + ✓/✕。

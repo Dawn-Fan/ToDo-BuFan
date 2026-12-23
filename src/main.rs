@@ -279,6 +279,13 @@ pub struct TodoApp {
     pub req_field_input: Entity<InputState>,
     /// 正在编辑的需求字段：(需求 ID, 字段名)。
     pub editing_req_field: Option<(u64, &'static str)>,
+    // ── 开发任务就地编辑（需求详情内）──────────────────
+    /// 正在展开编辑的开发任务 ID。
+    pub editing_dev_task: Option<u64>,
+    /// 编辑态的标题 / 期望完成 / 备注三个输入（负责人、优先级点击即时生效，不需输入）。
+    pub dev_title_input: Entity<InputState>,
+    pub dev_due_input: Entity<InputState>,
+    pub dev_notes_input: Entity<InputState>,
     pub scrollbar_mode: u8,
     /// 关闭行为的镜像。关闭钩子的闭包在实体建好之前就要注册，
     /// 里面读不到 `self.data.settings`，所以用共享 Cell 传值。
@@ -475,6 +482,10 @@ impl TodoApp {
         let dev_task_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("开发任务标题，回车添加"));
         let req_field_input = cx.new(|cx| InputState::new(window, cx));
+        // 开发任务就地编辑：标题 / 期望完成 / 备注各一个输入。
+        let dev_title_input = cx.new(|cx| InputState::new(window, cx));
+        let dev_due_input = cx.new(|cx| InputState::new(window, cx).placeholder("期望完成，如 2027-01-05 18:00"));
+        let dev_notes_input = cx.new(|cx| InputState::new(window, cx).placeholder("备注 / 验收要点"));
 
         // 启动参数里的导航项可能已经不存在（比如清单被删了），降级到「所有」并给出提示
         let mut hint: Option<SharedString> = None;
@@ -627,6 +638,10 @@ impl TodoApp {
             dev_task_input,
             req_field_input,
             editing_req_field: None,
+            editing_dev_task: None,
+            dev_title_input,
+            dev_due_input,
+            dev_notes_input,
             now: Local::now().timestamp(),
         };
         // 托盘线程只能通过原子标志说话，主线程这边用短周期定时器轮询。
@@ -2018,6 +2033,91 @@ impl TodoApp {
         self.editing_req_field = None;
         self.blur_inputs(window, cx);
         cx.notify();
+    }
+
+    // ── 开发任务就地编辑（需求详情内）────────────────────
+
+    /// 展开某条开发任务：把标题 / 期望完成 / 备注灌进输入框。负责人、优先级点击即时生效。
+    pub fn start_edit_dev_task(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.data.todo_by_id(id) else {
+            return;
+        };
+        let title = t.title.clone();
+        let notes = t.notes.clone();
+        let due = t
+            .due_at
+            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+            .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default();
+        self.editing_dev_task = Some(id);
+        self.editing_req_field = None;
+        self.dev_title_input
+            .update(cx, |s, cx| s.set_value(title, window, cx));
+        self.dev_due_input
+            .update(cx, |s, cx| s.set_value(due, window, cx));
+        self.dev_notes_input
+            .update(cx, |s, cx| s.set_value(notes, window, cx));
+        cx.notify();
+    }
+
+    pub fn cancel_edit_dev_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_dev_task = None;
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 保存就地编辑：写回标题 / 备注 / 期望完成，进度与清单计数随 normalize 联动。
+    pub fn commit_edit_dev_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.editing_dev_task else {
+            return;
+        };
+        let title = self.dev_title_input.read(cx).value().trim().to_string();
+        let notes = self.dev_notes_input.read(cx).value().to_string();
+        let due_raw = self.dev_due_input.read(cx).value().trim().to_string();
+        let due = if due_raw.is_empty() {
+            None
+        } else {
+            model::parse_due(&due_raw)
+        };
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            if !title.is_empty() {
+                t.title = title;
+            }
+            t.notes = notes;
+            t.due_at = due;
+        }
+        self.data.normalize();
+        self.persist();
+        self.editing_dev_task = None;
+        self.blur_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 开发任务负责人（点芯片即时生效，同步进花名册）。
+    pub fn set_dev_task_owner(&mut self, id: u64, owner: String, cx: &mut Context<Self>) {
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            t.owner = owner.clone();
+        }
+        if !owner.trim().is_empty() {
+            self.data.note_owner(&owner);
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// 开发任务优先级（点击即时生效）。
+    pub fn set_dev_task_priority(&mut self, id: u64, pri: Priority, cx: &mut Context<Self>) {
+        if let Some(t) = self.data.todo_by_id_mut(id) {
+            t.priority = pri;
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// 「完整编辑」：跳到任务视图并选中该开发任务（子任务 / 标签 / 依赖 / 附件在那儿改）。
+    pub fn open_task_full_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_dev_task = None;
+        self.focus_todo(id, window, cx);
     }
 
     /// 展开 / 收起阶段管理面板（内联，不是弹窗）。收起时清掉编辑与删除待命。
