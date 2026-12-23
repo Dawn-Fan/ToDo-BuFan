@@ -15,6 +15,7 @@ use gpui_kit::*;
 use super::palette::{card_shadow, panel_shadow, Palette, LIST_COLORS, R_CHIP};
 use super::widgets::{circle_checkbox, color_picker, hint_bar};
 use crate::model::Requirement;
+use crate::pipeline_hit::ColRect;
 use crate::{due_label, priority_color, truncate, TodoApp};
 
 const MIN_COL: f32 = 220.0;
@@ -203,12 +204,35 @@ fn column(
         .flex_1()
         .min_w(px(MIN_COL))
         .h_full()
+        .relative()
         .flex()
         .flex_col()
         .rounded(px(CARD_R))
         .bg(pal.chip_bg)
         .border_1()
         .border_color(pal.border);
+
+    // 跨列拖拽命中用：把本列的真实绘制矩形（窗口坐标，含横向滚动偏移）在 prepaint
+    // 阶段回填到共享表。放最前 → 后续 header/卡片画在其上，卡片照常可点，本 canvas 只报坐标不拦交互。
+    let bounds_sink = app.pipeline_col_bounds.clone();
+    let bounds_stage = stage;
+    col = col.child(
+        canvas(
+            move |b, _w, _cx| {
+                let rect = ColRect {
+                    stage: bounds_stage,
+                    x: f32::from(b.origin.x),
+                    y: f32::from(b.origin.y),
+                    w: f32::from(b.size.width),
+                    h: f32::from(b.size.height),
+                };
+                bounds_sink.borrow_mut().insert(bounds_stage, rect);
+            },
+            |_b, _s, _w, _cx| {},
+        )
+        .absolute()
+        .inset_0(),
+    );
 
     col = col.child(
         div()
@@ -279,6 +303,18 @@ fn req_card(r: &Requirement, app: &TodoApp, pal: &Palette, cx: &mut Context<Todo
     let (done, total) = app.data.requirement_progress(id);
     let ratio = if total > 0 { (done * 100 / total) as f32 } else { 0.0 };
     let selected = app.selected_requirement == Some(id);
+    // 正在拖这张卡 → 淡出成占位，拖影交给 overlay 画。
+    let dragging_this = app
+        .pipeline_preview
+        .borrow()
+        .map(|p| p.moved && p.req_id == id)
+        .unwrap_or(false);
+    // 拖影主色：取本卡当前阶段色（未归类回落品牌蓝）。
+    let accent: Hsla = r
+        .stage_id
+        .and_then(|sid| app.data.stage_by_id(sid))
+        .map(|s| rgb(s.color).into())
+        .unwrap_or(pal.brand);
 
     let card = div()
         .id(("reqcard", id))
@@ -294,6 +330,13 @@ fn req_card(r: &Requirement, app: &TodoApp, pal: &Palette, cx: &mut Context<Todo
         .border_color(if selected { pal.brand } else { pal.separator })
         .shadow(card_shadow(pal))
         .cursor_pointer()
+        .when(dragging_this, |d| d.opacity(0.3))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                this.start_pipeline_drag(id, ev.position, accent, cx);
+            }),
+        )
         .on_click(cx.listener(move |this, _, _w, cx| this.select_requirement(id, cx)));
 
     let mut head = div().flex().items_start().gap(px(7.0));
@@ -423,6 +466,8 @@ fn arrow(
         .justify_center()
         .cursor_pointer()
         .hover(|s| s.bg(pal.hover))
+        // 箭头吃掉鼠标按下 → 卡片外层 on_mouse_down 不会被触发（避免点箭头顺带起拖）。
+        .on_mouse_down(MouseButton::Left, |_ev, _w, _cx| {})
         .on_click(cx.listener(move |this, _, _w, cx| on_click(this, cx)))
         .child(svg().path(icon.path()).size(px(15.0)).text_color(pal.text_secondary))
 }

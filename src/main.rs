@@ -22,6 +22,8 @@ mod logic;
 mod model;
 mod nl_time;
 mod people;
+mod pipeline_drag;
+mod pipeline_hit;
 mod single_instance;
 mod theme;
 mod tray;
@@ -29,6 +31,7 @@ mod view;
 mod views;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration as StdDuration;
@@ -119,10 +122,20 @@ impl PopTarget {
 pub struct GanttDrag {
     pub todo_id: u64,
     pub mode: gantt::DragMode,
-    /// 起拖时的鼠标 X（窗口坐标）
+    /// 鼠标按下时的窗口客户区 X 坐标。
     pub grab_x: f32,
-    /// 当前累计位移（秒），已按档位吸附：日档整小时、周 / 月档整天
+    /// 拖拽产生的时间位移（秒）。overlay 每帧只更新它。
     pub delta_secs: i64,
+}
+
+/// 看板一次跨列拖拽的状态。
+///
+/// `hover` 只在 overlay 里跟着鼠标移动同步，松手时 `commit_pipeline_drag` 按它落阶段。
+/// 外层 `None` = 指针不在任何列上（取消）；`Some(None)` = 悬停未归类列；`Some(Some(id))` = 阶段列。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PipelineDrag {
+    pub req_id: u64,
+    pub hover: Option<Option<u64>>,
 }
 
 pub struct TodoApp {
@@ -194,6 +207,16 @@ pub struct TodoApp {
     pub gantt_drag_moved: Option<u64>,
     /// 甘特图「跳到指定日期」输入框
     pub gantt_jump_input: Entity<InputState>,
+    /// 看板跨列拖拽的当前拖拽（None = 没在拖）
+    pub pipeline_drag: Option<PipelineDrag>,
+    /// 拖拽预览（overlay 与主视图共享；`None` 时 overlay 渲染空、不拦命中）
+    pub pipeline_preview: Rc<RefCell<Option<pipeline_drag::PipelinePreview>>>,
+    /// overlay 实体弱引用，按下起拖时 notify 它，与 gantt_overlay 同构
+    pub pipeline_overlay: Option<WeakEntity<pipeline_drag::PipelineDragOverlay>>,
+    /// 每列在 prepaint 阶段回填的真实绘制矩形（stage 键），松手时据此命中落点列
+    pub pipeline_col_bounds: Rc<RefCell<HashMap<Option<u64>, pipeline_hit::ColRect>>>,
+    /// 刚拖完的需求 id，让紧随其后的那次 click 认账并跳过（别顺带选中详情面板）
+    pub pipeline_drag_moved: Option<u64>,
     /// 侧边栏是否收起
     pub sidebar_collapsed: bool,
     /// 已展开的目录型附件 ID
@@ -274,6 +297,7 @@ pub struct TodoApp {
 struct AppRoot {
     app: Entity<TodoApp>,
     overlay: Entity<drag_overlay::GanttDragOverlay>,
+    pipeline_overlay: Entity<pipeline_drag::PipelineDragOverlay>,
 }
 
 impl Render for AppRoot {
@@ -283,6 +307,7 @@ impl Render for AppRoot {
             .size_full()
             .child(self.app.clone().cached(StyleRefinement::default().size_full()))
             .child(self.overlay.clone())
+            .child(self.pipeline_overlay.clone())
     }
 }
 
@@ -339,6 +364,8 @@ impl TodoApp {
     fn new(window: &mut Window, cx: &mut Context<Self>, args: &LaunchArgs) -> Self {
         let mut data = load_data();
         let gantt_preview = Rc::new(RefCell::new(None));
+        let pipeline_preview = Rc::new(RefCell::new(None));
+        let pipeline_col_bounds = Rc::new(RefCell::new(HashMap::new()));
         // 自启动的真实状态在注册表里，不在我们存的那个布尔里。
         // 用户可能手动删了 Run 键、换了 exe 位置、或上次写入被拦。
         // 不回读的话界面会长期显示「已开启」而实际不会自启。
@@ -559,6 +586,11 @@ impl TodoApp {
             gantt_scroll: UniformListScrollHandle::new(),
             gantt_drag_moved: None,
             gantt_jump_input,
+            pipeline_drag: None,
+            pipeline_preview,
+            pipeline_overlay: None,
+            pipeline_col_bounds,
+            pipeline_drag_moved: None,
             sidebar_collapsed: false,
             expanded_attachments: Vec::new(),
             focus_handle: cx.focus_handle(),
@@ -1796,6 +1828,11 @@ impl TodoApp {
 
     /// 选中需求（看板右侧详情面板）。
     pub fn select_requirement(&mut self, id: u64, cx: &mut Context<Self>) {
+        // 刚拖完这张卡 → 这次 click 是拖拽的收尾，别顺带弹详情（同甘特 GANTT-33）。
+        if self.pipeline_drag_moved == Some(id) {
+            self.pipeline_drag_moved = None;
+            return;
+        }
         self.selected_requirement = Some(id);
         self.show_settings = false;
         cx.notify();
@@ -2458,6 +2495,84 @@ impl TodoApp {
             )
             .into(),
         );
+        cx.notify();
+    }
+
+    /// 看板：按下卡片起拖（P1 跨列改阶段）。
+    ///
+    /// 与甘特按下起拖同构：置状态 + 填预览 + notify 主视图（让原卡淡出）+ notify overlay
+    /// （开始每帧重画拖影）。拖影尺寸取源列的实际宽度（列矩形已由 prepaint 回填），
+    /// 列宽之外再夹一下，别让拖影比屏幕还宽。命中判定交给 overlay。
+    pub fn start_pipeline_drag(
+        &mut self,
+        req_id: u64,
+        pos: Point<Pixels>,
+        accent: Hsla,
+        cx: &mut Context<Self>,
+    ) {
+        // 重入保护：上一次拖拽尚未收尾时不叠新的（同甘特按下起拖）。
+        if self.pipeline_drag.is_some() {
+            return;
+        }
+        let stage = self.data.req_by_id(req_id).and_then(|r| r.stage_id);
+        let gw = {
+            let cols = self.pipeline_col_bounds.borrow();
+            cols.get(&stage)
+                .map(|c| c.w)
+                .unwrap_or(240.0)
+                .clamp(180.0, 320.0)
+        };
+        let gh = 96.0;
+        let px = f32::from(pos.x);
+        let py = f32::from(pos.y);
+        let gx = px - gw * 0.5;
+        let gy = py - gh * 0.5;
+        self.pipeline_drag = Some(PipelineDrag { req_id, hover: None });
+        *self.pipeline_preview.borrow_mut() = Some(pipeline_drag::PipelinePreview {
+            req_id,
+            gx,
+            gy,
+            gw,
+            gh,
+            accent,
+            hover: None,
+            moved: false,
+            start_x: px,
+            start_y: py,
+        });
+        cx.notify();
+        if let Some(overlay) = self.pipeline_overlay.as_ref().and_then(|w| w.upgrade()) {
+            overlay.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// 看板：松手提交落点列的阶段变更。
+    ///
+    /// `hover` 是 overlay 在移动中同步过来的落点列；空（拖出看板）则只清状态、不改阶段。
+    /// 成功后记下 `pipeline_drag_moved`，让紧随其后的 click 认账跳过选中（避免拖完顺带弹详情）。
+    pub fn commit_pipeline_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.pipeline_drag.take() else {
+            return;
+        };
+        let Some(target) = drag.hover else {
+            cx.notify();
+            return;
+        };
+        let now = Local::now().timestamp();
+        let title = self
+            .data
+            .req_by_id(drag.req_id)
+            .map(|r| truncate(&r.title, 14))
+            .unwrap_or_default();
+        if self.data.set_requirement_stage(drag.req_id, target, now) {
+            // 让紧随其后的 click 知道自己其实是拖拽的收尾，别再叠加选中。
+            self.pipeline_drag_moved = Some(drag.req_id);
+            let to = target
+                .and_then(|sid| self.data.stage_name(sid))
+                .unwrap_or_else(|| "未归类".to_string());
+            self.hint = Some(format!("已把「{title}」移到 {to}").into());
+            self.persist();
+        }
         cx.notify();
     }
 
@@ -3466,6 +3581,12 @@ fn main() {
                 let preview = view.read(cx).gantt_preview.clone();
                 let overlay = cx.new(|_| drag_overlay::GanttDragOverlay::new(view.clone(), preview));
                 view.update(cx, |this, _| this.gantt_overlay = Some(overlay.downgrade()));
+                let pipeline_preview = view.read(cx).pipeline_preview.clone();
+                let pipeline_cols = view.read(cx).pipeline_col_bounds.clone();
+                let pipeline_overlay = cx.new(|_| {
+                    pipeline_drag::PipelineDragOverlay::new(view.clone(), pipeline_preview, pipeline_cols)
+                });
+                view.update(cx, |this, _| this.pipeline_overlay = Some(pipeline_overlay.downgrade()));
                 // 主题刚应用完就把滚动条模式盖上去，否则月档的横向滚动条
                 // 在默认的 Scrolling 模式下不滚就看不见（见 apply_scrollbar_mode）
                 view.update(cx, |this, cx| this.apply_scrollbar_mode(cx));
@@ -3497,7 +3618,7 @@ fn main() {
                         }
                     })
                     .detach();
-                cx.new(|_| AppRoot { app: view, overlay })
+                cx.new(|_| AppRoot { app: view, overlay, pipeline_overlay })
             })
             .expect("无法创建窗口");
             cx.activate(true);
