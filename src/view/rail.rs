@@ -256,8 +256,13 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
             }),
         );
 
-    // 四个视图：顺序由 MainView::ALL 决定，图标栏不再单独排一遍
-    let rail = MainView::ALL.into_iter().fold(rail, |rail, view| {
+    // 四个视图：顺序由 MainView::ALL 决定，图标栏不再单独排一遍。
+    // 流水线被设置关掉时直接不渲染这个按钮（省得点进去是空页）。
+    let pipeline_on = app.data.settings.pipeline_enabled;
+    let rail = MainView::ALL
+        .into_iter()
+        .filter(|v| *v != MainView::Pipeline || pipeline_on)
+        .fold(rail, |rail, view| {
         rail.child(rail_item(
             view.key(),
             icon_of(view),

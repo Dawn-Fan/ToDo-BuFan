@@ -263,6 +263,16 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
         pal,
         toggle_btn(20, SettingKey::SmoothMode, pal, cx),
     ));
+    body = body.child(setting_row(
+        21,
+        "流水线看板",
+        "关闭后隐藏图标栏的「流水线」、不再渲染看板列与拖拽层，省每帧开销；需求数据不受影响，随时可再开",
+        if s.pipeline_enabled { "开" } else { "关" }.to_string(),
+        pal,
+        mini_btn(("set_pipeline", 21usize), "切换", pal, cx, |this, cx| {
+            this.toggle_pipeline_enabled(cx);
+        }),
+    ));
 
     body = body.child(section("启动", pal));
     body = body.child(setting_row(

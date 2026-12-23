@@ -545,6 +545,9 @@ pub struct Settings {
     /// GPUI 每帧重合成整窗，半透明层 + 模糊阴影是最贵的部分；机器弱或嫌卡就开这个。
     #[serde(default)]
     pub smooth_mode: bool,
+    /// 流水线看板开关：关掉后图标栏隐藏「流水线」、看板视图/拖拽 overlay 都不渲染，省性能。
+    #[serde(default = "default_true")]
+    pub pipeline_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -601,6 +604,7 @@ impl Default for Settings {
             close_to_taskbar: default_true(),
             daily_digest: default_true(),
             smooth_mode: false,
+            pipeline_enabled: true,
         }
     }
 }
@@ -3230,6 +3234,15 @@ mod tests {
         data.normalize();
         assert_eq!(data.requirements[0].list_id, INBOX_LIST_ID, "无效清单回落收集箱");
         assert_eq!(rid, 1);
+    }
+
+    #[test]
+    fn pipeline_enabled_defaults_true_when_absent() {
+        // 老文件没有 pipeline_enabled 字段 → 默认开（看板是既有功能，不该升级后凭空消失）。
+        assert!(AppData::default().settings.pipeline_enabled);
+        let json = r#"{"version":10,"lists":[],"tags":[],"todos":[],"next_id":1,"next_list_id":2,"next_subtask_id":1,"next_attachment_id":1}"#;
+        let data = parse_data(json);
+        assert!(data.settings.pipeline_enabled, "缺字段应默认开启流水线");
     }
 
     #[test]

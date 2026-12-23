@@ -920,6 +920,10 @@ impl TodoApp {
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        // 流水线被设置关掉时不进入（图标栏已隐藏，这里兜住 CLI / 默认视图 / 其它入口）
+        if mode == ViewMode::Pipeline && !self.data.settings.pipeline_enabled {
+            return;
+        }
         self.view_mode = mode;
         self.hint = None;
         self.reminder_open = false;
@@ -1821,6 +1825,16 @@ impl TodoApp {
             Nav::List(_) => format!("流水线 · {}", self.nav_title()),
             _ => "流水线".to_string(),
         }
+    }
+
+    /// 设置里的「流水线看板」开关：关掉时若正停在看板，切回任务视图，避免停在空白页。
+    pub fn toggle_pipeline_enabled(&mut self, cx: &mut Context<Self>) {
+        self.data.settings.pipeline_enabled = !self.data.settings.pipeline_enabled;
+        if !self.data.settings.pipeline_enabled && self.view_mode == ViewMode::Pipeline {
+            self.view_mode = ViewMode::Tasks;
+        }
+        self.persist();
+        cx.notify();
     }
 
     /// 需求卡片 ◀▶：沿阶段顺序相邻移动，成功则留痕 + 落盘。
