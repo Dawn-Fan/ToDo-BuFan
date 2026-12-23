@@ -53,7 +53,7 @@ pub fn render(app: &TodoApp, pal: &Palette, cx: &mut Context<TodoApp>) -> impl I
                 .text_size(px(15.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.brand)
-                .child("流水线"),
+                .child(app.pipeline_scope_label()),
         )
         .child(
             div()

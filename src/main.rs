@@ -1800,12 +1800,27 @@ impl TodoApp {
     /// 看板要显示的需求：全部未删除、尊重负责人范围过滤；**不**按智能清单过滤——
     /// 交付看板看的是全流程，跟着「已过期」这类导航过滤会漏掉别的阶段。
     pub fn pipeline_requirements(&self) -> Vec<&Requirement> {
+        // 跟随侧栏清单：选中具体清单时只看该清单的需求（其开发任务本就继承同一清单）；
+        // 「所有 / 收集箱 / 智能清单」等一律显示全部，避免把交付全流程误切窄。
+        let list_filter = match &self.nav {
+            Nav::List(id) => Some(*id),
+            _ => None,
+        };
         self.data
             .requirements
             .iter()
             .filter(|r| !r.is_deleted())
             .filter(|r| self.gantt_filter.accepts_owner(&r.owner))
+            .filter(|r| list_filter.is_none_or(|lid| r.list_id == lid))
             .collect()
+    }
+
+    /// 看板标题：选中具体清单时回显「流水线 · 清单名」，否则「流水线」。
+    pub fn pipeline_scope_label(&self) -> String {
+        match &self.nav {
+            Nav::List(_) => format!("流水线 · {}", self.nav_title()),
+            _ => "流水线".to_string(),
+        }
     }
 
     /// 需求卡片 ◀▶：沿阶段顺序相邻移动，成功则留痕 + 落盘。
